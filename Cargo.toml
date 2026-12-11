@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/latent-build",
+    "crates/latent-core",
+    "crates/latent-color",
+    "crates/latent-raw",
+    "crates/latent-render",
+    "crates/latent-catalog",
+    "crates/latent-app",
+    "crates/latent-capi",
+    "crates/latent-cli",
+    "crates/latent-dng-fixture",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "UNLICENSED"
+publish = false
+
+# Single source of truth for dependency versions (spec section 3: "Pin dependencies").
+# Every third-party crate used anywhere in the workspace is declared here with an exact
+# (`=`) version; member crates inherit it with `<dep>.workspace = true`.
+#
+# This list is deliberately short for phase 1 so that THIRD_PARTY_LICENSES.md can be
+# kept complete and audited by hand. Photo IDs are deterministic BLAKE3 derivations
+# rather than random UUIDs, which removes the need for an RNG/uuid dependency.
+[workspace.dependencies]
+latent-core = { path = "crates/latent-core", version = "0.1.0" }
+latent-build = { path = "crates/latent-build", version = "0.1.0" }
+latent-color = { path = "crates/latent-color", version = "0.1.0" }
+latent-raw = { path = "crates/latent-raw", version = "0.1.0" }
+latent-render = { path = "crates/latent-render", version = "0.1.0" }
+latent-catalog = { path = "crates/latent-catalog", version = "0.1.0" }
+latent-app = { path = "crates/latent-app", version = "0.1.0" }
+latent-dng-fixture = { path = "crates/latent-dng-fixture", version = "0.1.0" }
+
+blake3 = "=1.8.9"
+thiserror = "=2.0.21"
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+png = "=0.18.1"
+
+# Build-time only (never linked into a shipped artifact).
+cc = "=1.13.0"
+pkg-config = "=0.3.34"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+debug = 1
+strip = false
+
+[profile.bench]
+inherits = "release"
+
+[profile.test]
+opt-level = 1

@@ -1,0 +1,11 @@
+[package]
+name = "latent-dng-fixture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Generates small, fully synthetic but structurally valid DNG files for tests. Contains no third-party or third-party-camera data."
+
+[dependencies]
+

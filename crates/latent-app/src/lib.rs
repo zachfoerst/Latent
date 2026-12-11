@@ -1,0 +1,1285 @@
+//! The shared Latent application API.
+//!
+//! Spec section 3 requires one application API used by the desktop UI, mobile sync and a
+//! future MCP server, and forbids integrations writing to the database directly. This
+//! crate is that API: everything above it (the Qt shell via `latent-capi`, the CLI, and
+//! later sync) goes through [`Library`] and never touches `latent-catalog`.
+//!
+//! Phase 1 covers the Foundation milestone only: import a folder in place, list what was
+//! imported, produce a real decode for a photo, and produce a labelled embedded preview
+//! for the grid. Editing, export and sync are backlog.
+
+#![deny(missing_docs)]
+#![warn(clippy::all)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use latent_catalog::{Catalog, ImportDecision, ImportLogEntry, ImportMode, PhotoInput, PhotoRecord};
+use latent_color::display::DisplayProfile;
+use latent_color::{ExposureMode, RenderIntent};
+use latent_core::error::{Error, Result};
+use latent_core::meta::{ImportOutcome, PreviewKind};
+use latent_core::{hash_file, ContentHash, PhotoId};
+use latent_render::{
+    embedded_preview, identify, looks_like_raw, render, RenderOptions, RenderReport, RenderResult,
+};
+
+// Re-exported so that consumers of the application API (the C ABI, the CLI, later sync) can
+// record the same engine identity, order the grid and configure a decode without depending
+// on the catalog or decoder crates directly.
+pub use latent_catalog::{sqlite_version, ImportLogEntry as CatalogImportLogEntry, SortOrder, ENGINE_VERSION};
+pub use latent_render::{
+    camera_count, camera_list, decoder_summary, dng_version_text, libraw_version, DecodeOptions,
+    Demosaic, HighlightMode, OutputSpace, RawFileInfo,
+};
+
+/// Where Latent keeps its catalog and disposable caches when the caller has no opinion.
+///
+/// On macOS this is `~/Library/Application Support/Latent`. The catalog lives on a local
+/// disk by design: spec section 7 warns that a live SQLite database on a network
+/// filesystem is unsafe. Originals may live anywhere, including a NAS — Latent only ever
+/// reads them.
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("LATENT_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
+    home.join("Library").join("Application Support").join("Latent")
+}
+
+/// Path of the default catalog file.
+pub fn default_catalog_path() -> PathBuf {
+    default_data_dir().join("default.latent")
+}
+
+/// Directory for disposable preview payloads belonging to the default catalog.
+pub fn default_asset_dir() -> PathBuf {
+    default_data_dir().join("default.previews")
+}
+
+/// How to walk a folder during import.
+#[derive(Clone, Copy, Debug)]
+pub struct ImportOptions {
+    /// Descend into subdirectories.
+    pub recursive: bool,
+    /// Include entries whose name starts with `.`.
+    pub include_hidden: bool,
+    /// Extract and cache each imported file's embedded preview. Off makes import faster
+    /// but leaves the grid without thumbnails.
+    pub extract_previews: bool,
+    /// Attempt files whose extension is not in the known-RAW list. Off by default so a
+    /// folder full of sidecars and documents does not produce thousands of logged
+    /// failures; those files are counted as skipped instead.
+    pub attempt_unknown_extensions: bool,
+    /// Decode every imported file at preview quality to confirm the pixel data is really
+    /// readable, not just the headers.
+    ///
+    /// Off by default because it costs a full decompression per file. Without it, import
+    /// validates headers only, which means a file truncated *after* its IFD — a damaged
+    /// card, an interrupted copy — is catalogued successfully and only fails when it is
+    /// first rendered. With it, such a file is reported at import time in
+    /// [`ImportReport::decode_failures`] while still being catalogued, because the file
+    /// does exist and hiding it would be worse.
+    pub verify_decode: bool,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        ImportOptions {
+            recursive: true,
+            include_hidden: false,
+            extract_previews: true,
+            attempt_unknown_extensions: false,
+            verify_decode: false,
+        }
+    }
+}
+
+/// One file Latent declined to import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportFailure {
+    /// The file.
+    pub path: PathBuf,
+    /// Why, in words the user can act on.
+    pub reason: String,
+}
+
+/// The result of an import run.
+#[derive(Clone, Debug, Default)]
+pub struct ImportReport {
+    /// Regular files found by the walk (before the extension filter).
+    pub visited: usize,
+    /// Files newly added to the catalog.
+    pub imported: Vec<ImportedPhoto>,
+    /// Files already present, by path or by identical content.
+    pub duplicates: Vec<DuplicatePhoto>,
+    /// Files that were attempted and rejected at header level, so no catalog row exists.
+    pub failures: Vec<ImportFailure>,
+    /// Files that were catalogued but whose pixel data could not be decoded. The row is
+    /// kept — the file does exist — and the reason is reported here and in the import log.
+    pub decode_failures: Vec<ImportFailure>,
+    /// Files that imported fine but whose embedded preview Latent could not use, e.g. an
+    /// H.265 or JPEG XL preview. The photo is fine; only the grid thumbnail is missing.
+    pub preview_failures: Vec<ImportFailure>,
+    /// Files not attempted because their extension is not a known RAW type.
+    pub skipped_not_raw: usize,
+    /// Embedded previews successfully cached.
+    pub previews_cached: usize,
+    /// Previews the file did not have, or Latent cannot display.
+    pub previews_unavailable: usize,
+    /// Wall-clock time for the whole run.
+    pub elapsed: Duration,
+}
+
+/// A photo that was newly added.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedPhoto {
+    /// Stable id assigned.
+    pub photo_id: PhotoId,
+    /// The original, untouched, where it already was.
+    pub path: PathBuf,
+    /// Content hash of its bytes.
+    pub content_hash: ContentHash,
+    /// Byte size.
+    pub file_size: u64,
+    /// Camera as recorded in the file.
+    pub camera: String,
+    /// Pixel dimensions of the visible image.
+    pub dimensions: (u32, u32),
+}
+
+/// A file that was already catalogued.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DuplicatePhoto {
+    /// The file that was skipped.
+    pub path: PathBuf,
+    /// Id of the existing row.
+    pub photo_id: PhotoId,
+    /// True when the match was on identical bytes at a different path, false when the
+    /// exact same path was already catalogued.
+    pub same_content_different_path: bool,
+}
+
+impl ImportReport {
+    /// Total files that produced a catalog row, new or existing.
+    pub fn accounted(&self) -> usize {
+        self.imported.len() + self.duplicates.len() + self.failures.len()
+    }
+
+    /// Files catalogued but known to be undecodable, if verification was on.
+    pub fn has_decode_failures(&self) -> bool {
+        !self.decode_failures.is_empty()
+    }
+
+    /// Human-readable summary. Every number here is a count of something that really
+    /// happened; nothing is estimated.
+    pub fn summary(&self) -> String {
+        format!(
+            "scanned {} entries: {} imported, {} already catalogued, {} failed, {} skipped as non-RAW; \
+             {} previews cached, {} unavailable{}; elapsed {:?}",
+            self.visited,
+            self.imported.len(),
+            self.duplicates.len(),
+            self.failures.len(),
+            self.skipped_not_raw,
+            self.previews_cached,
+            self.previews_unavailable,
+            if self.decode_failures.is_empty() {
+                String::new()
+            } else {
+                format!("; {} catalogued but UNDECODABLE", self.decode_failures.len())
+            },
+            self.elapsed,
+        )
+    }
+
+    /// Flatten the run into the per-file outcomes the UI shows, in walk order.
+    pub fn outcomes(&self) -> Vec<ImportOutcome> {
+        let mut out = Vec::with_capacity(self.accounted() + self.skipped_not_raw);
+        for p in &self.imported {
+            out.push(ImportOutcome::Imported {
+                photo_id: p.photo_id.to_hex(),
+                path: p.path.display().to_string(),
+            });
+        }
+        for d in &self.duplicates {
+            out.push(ImportOutcome::Duplicate {
+                photo_id: d.photo_id.to_hex(),
+                path: d.path.display().to_string(),
+            });
+        }
+        for f in self
+            .failures
+            .iter()
+            .chain(self.decode_failures.iter())
+            .chain(self.preview_failures.iter())
+        {
+            out.push(ImportOutcome::Failed {
+                path: f.path.display().to_string(),
+                reason: f.reason.clone(),
+            });
+        }
+        out
+    }
+}
+
+/// A catalog row shaped for the grid, without the diagnostics fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhotoSummary {
+    /// Stable id.
+    pub photo_id: PhotoId,
+    /// File name.
+    pub file_name: String,
+    /// Absolute path of the original.
+    pub path: PathBuf,
+    /// Camera string for display.
+    pub camera: String,
+    /// Capture time in Unix seconds, if recorded.
+    pub captured_at_unix: Option<i64>,
+    /// Pixel dimensions.
+    pub dimensions: (u32, u32),
+    /// Megapixels, for display.
+    pub megapixels: f64,
+    /// False when the original could not be found at the last availability check.
+    pub online: bool,
+    /// True when a cached preview payload exists.
+    pub has_preview: bool,
+    /// RAW bit depth, for display.
+    pub raw_bits: u32,
+}
+
+impl PhotoSummary {
+    fn from_record(record: &PhotoRecord, has_preview: bool) -> Self {
+        PhotoSummary {
+            photo_id: record.photo_id,
+            file_name: record.file_name.clone(),
+            path: record.file_path.clone(),
+            camera: record.metadata.camera(),
+            captured_at_unix: record.metadata.timestamp_unix,
+            dimensions: (record.metadata.width, record.metadata.height),
+            megapixels: record.metadata.megapixels(),
+            online: record.online,
+            has_preview,
+            raw_bits: record.metadata.raw_bits,
+        }
+    }
+}
+
+/// A display image plus the full account of how it was produced.
+#[derive(Clone, Debug)]
+pub struct RenderedPhoto {
+    /// Display-referred 8-bit RGB.
+    pub image: latent_core::image::ImageRgb8,
+    /// Where it came from. Always [`PreviewKind::LatentRender`] from [`Library::render`].
+    pub provenance: PreviewKind,
+    /// The full report.
+    pub report: RenderReport,
+}
+
+/// A thumbnail for the grid, with its provenance attached.
+#[derive(Clone, Debug)]
+pub struct Thumbnail {
+    /// Encoded payload, JPEG in phase 1.
+    pub bytes: Vec<u8>,
+    /// Payload format, e.g. "JPEG".
+    pub format: String,
+    /// Width.
+    pub width: u32,
+    /// Height.
+    pub height: u32,
+    /// Always [`PreviewKind::EmbeddedCameraPreview`] in phase 1: grid thumbnails come from
+    /// the camera's own preview, and the UI is required to say so.
+    pub provenance: PreviewKind,
+    /// The label the UI must display alongside this image.
+    pub provenance_label: &'static str,
+}
+
+/// How to render a photo.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderRequest {
+    /// Decoder configuration: demosaic method, resolution, highlight handling, output
+    /// space. Exposed whole rather than as a `preview_quality` boolean so that a caller can
+    /// ask for, say, full resolution with the fast demosaic, and so the render report can
+    /// always say exactly what was requested.
+    pub decode: DecodeOptions,
+    /// Exposure offset in stops.
+    pub exposure_stops: f32,
+    /// Reference-white mode.
+    pub exposure_mode: ExposureMode,
+    /// Little CMS render intent.
+    pub intent: RenderIntent,
+}
+
+impl Default for RenderRequest {
+    fn default() -> Self {
+        RenderRequest {
+            decode: DecodeOptions::full_quality(),
+            exposure_stops: 0.0,
+            exposure_mode: ExposureMode::Auto,
+            intent: RenderIntent::default(),
+        }
+    }
+}
+
+impl RenderRequest {
+    /// A fast, low-quality request for interactive previews. Never use for export: it
+    /// decodes at half resolution with bilinear demosaicing.
+    pub fn preview() -> Self {
+        RenderRequest {
+            decode: DecodeOptions::preview(),
+            ..Default::default()
+        }
+    }
+
+    /// True when this request asks for a reduced-resolution decode.
+    pub fn is_preview_quality(&self) -> bool {
+        self.decode.half_size
+    }
+
+    fn to_render_options(&self) -> RenderOptions {
+        RenderOptions {
+            decode: self.decode,
+            exposure_mode: self.exposure_mode,
+            exposure_stops: self.exposure_stops,
+            intent: self.intent,
+        }
+    }
+}
+
+/// An open Latent library: a catalog plus the display profile renders are aimed at.
+pub struct Library {
+    catalog: Catalog,
+    display: DisplayProfile,
+    /// Problems found while cataloguing files that were otherwise imported fine. Drained
+    /// into the [`ImportReport`] at the end of each import run.
+    pending_decode_failures: Vec<ImportFailure>,
+    pending_preview_failures: Vec<ImportFailure>,
+}
+
+impl Library {
+    /// Open (creating if needed) a catalog at `catalog_path` with previews in `asset_dir`.
+    ///
+    /// `display_icc` is the ICC profile of the display renders should target. `None` means
+    /// no profile could be obtained, and Latent then renders against sRGB and *says so* in
+    /// every report and in the UI status bar.
+    pub fn open(
+        catalog_path: &Path,
+        asset_dir: &Path,
+        display_icc: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        let catalog = Catalog::open(catalog_path, asset_dir)?;
+        let display = match display_icc {
+            Some(icc) => DisplayProfile::from_display_icc(icc)?,
+            None => DisplayProfile::srgb_fallback(),
+        };
+        Ok(Library {
+            catalog,
+            display,
+            pending_decode_failures: Vec::new(),
+            pending_preview_failures: Vec::new(),
+        })
+    }
+
+    /// The display profile renders are aimed at, described.
+    pub fn display_profile_label(&self) -> String {
+        self.display.label()
+    }
+
+    /// Replace the display profile, e.g. when the user moves the window to another monitor.
+    pub fn set_display_icc(&mut self, icc: Vec<u8>) -> Result<()> {
+        self.display = DisplayProfile::from_display_icc(icc)?;
+        Ok(())
+    }
+
+    /// Engine version recorded with everything this library writes.
+    pub fn engine_version(&self) -> &'static str {
+        ENGINE_VERSION
+    }
+
+    /// Photos in the catalog, ready for the grid.
+    pub fn photos(&self, sort: SortOrder) -> Result<Vec<PhotoSummary>> {
+        let records = self.catalog.photos(sort)?;
+        let mut out = Vec::with_capacity(records.len());
+        for r in &records {
+            let has_preview = self.catalog.preview(&r.photo_id)?.is_some();
+            out.push(PhotoSummary::from_record(r, has_preview));
+        }
+        Ok(out)
+    }
+
+    /// Number of photos in the catalog.
+    pub fn photo_count(&self) -> Result<usize> {
+        self.catalog.photo_count()
+    }
+
+    /// Recent import-log entries, newest first.
+    pub fn recent_imports(&self, limit: usize) -> Result<Vec<ImportLogEntry>> {
+        self.catalog.recent_imports(limit)
+    }
+
+    /// Import every RAW file under `dir`. Add-in-place only: originals are read, never
+    /// written, moved or renamed.
+    ///
+    /// A per-file failure does not abort the run — it is recorded and reported, because a
+    /// single damaged card must not stop the rest of the import (spec section 4).
+    pub fn import_folder(&mut self, dir: &Path, options: &ImportOptions) -> Result<ImportReport> {
+        if !dir.is_dir() {
+            return Err(Error::io(dir, "not a directory"));
+        }
+        let started = Instant::now();
+        let mut report = ImportReport::default();
+        self.pending_decode_failures.clear();
+        self.pending_preview_failures.clear();
+
+        let mut files = Vec::new();
+        collect_files(dir, options, &mut files)?;
+        files.sort();
+        report.visited = files.len();
+
+        for path in &files {
+            if !options.attempt_unknown_extensions && !looks_like_raw(path) {
+                report.skipped_not_raw += 1;
+                continue;
+            }
+            match self.import_file(path, options) {
+                Ok(outcome) => match outcome {
+                    ImportOutcome::Imported { photo_id, .. } => {
+                        let parsed = PhotoId::parse(&photo_id).expect("id we just produced");
+                        report.imported.push(self.describe_imported(&parsed, path)?);
+                    }
+                    ImportOutcome::Duplicate { photo_id, path: existing } => {
+                        let parsed = PhotoId::parse(&photo_id).expect("id from the catalog");
+                        report.duplicates.push(DuplicatePhoto {
+                            path: path.clone(),
+                            photo_id: parsed,
+                            same_content_different_path: path.as_path() != Path::new(&existing),
+                        });
+                    }
+                    ImportOutcome::Failed { reason, .. } => {
+                        report.failures.push(ImportFailure {
+                            path: path.clone(),
+                            reason,
+                        });
+                    }
+                },
+                Err(e) => {
+                    report.failures.push(ImportFailure {
+                        path: path.clone(),
+                        reason: e.to_string(),
+                    });
+                }
+            }
+        }
+
+        report.decode_failures = std::mem::take(&mut self.pending_decode_failures);
+        report.preview_failures = std::mem::take(&mut self.pending_preview_failures);
+        // Count previews from the catalog rather than from a counter incremented during
+        // the walk, so the reported number cannot drift from what is actually stored.
+        report.previews_cached = self.count_previews(&report.imported);
+        report.previews_unavailable = report
+            .imported
+            .iter()
+            .filter(|p| !self.has_preview(&p.photo_id))
+            .count();
+        report.elapsed = started.elapsed();
+        Ok(report)
+    }
+
+    fn count_previews(&self, imported: &[ImportedPhoto]) -> usize {
+        imported
+            .iter()
+            .filter(|p| self.has_preview(&p.photo_id))
+            .count()
+    }
+
+    fn has_preview(&self, id: &PhotoId) -> bool {
+        self.catalog.preview(id).map(|p| p.is_some()).unwrap_or(false)
+    }
+
+    fn describe_imported(&self, id: &PhotoId, path: &Path) -> Result<ImportedPhoto> {
+        let record = self
+            .catalog
+            .photo(id)?
+            .ok_or_else(|| Error::NotFound(format!("photo {id} disappeared during import")))?;
+        let hash = ContentHash::from_hex(record.content_hash.clone());
+        Ok(ImportedPhoto {
+            photo_id: *id,
+            path: path.to_path_buf(),
+            content_hash: hash,
+            file_size: record.file_size,
+            camera: record.metadata.camera(),
+            dimensions: (record.metadata.width, record.metadata.height),
+        })
+    }
+
+    /// Import a single file. Public because the CLI and the tests drive it directly.
+    pub fn import_file(&mut self, path: &Path, options: &ImportOptions) -> Result<ImportOutcome> {
+        // Identify before hashing: identification reads a few kilobytes of headers, while
+        // hashing reads the whole file. Doing it in this order means a folder full of
+        // non-image files costs almost nothing.
+        let (metadata, file_info) = match identify(path) {
+            Ok(v) => v,
+            Err(e) => {
+                if e.is_per_file() {
+                    self.catalog.log_import_failure(path, &e.to_string())?;
+                    return Ok(ImportOutcome::Failed {
+                        path: path.display().to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+                return Err(e);
+            }
+        };
+
+        let content_hash = hash_file(path)?;
+        let fs_meta = fs::metadata(path).map_err(|e| Error::io(path, e))?;
+        let file_size = fs_meta.len();
+        let file_mtime_unix = fs_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+
+        let cam_xyz = format_camera_matrix(&file_info.cam_xyz);
+
+        let input = PhotoInput {
+            path,
+            file_size,
+            file_mtime_unix,
+            import_mode: ImportMode::AddInPlace,
+            content_hash: &content_hash,
+            metadata: &metadata,
+            data_maximum: file_info.data_maximum,
+            raw_count: file_info.raw_count,
+            is_foveon: file_info.is_foveon,
+            cam_xyz,
+            engine_version: ENGINE_VERSION,
+        };
+
+        match self.catalog.insert_photo(&input)? {
+            ImportDecision::Inserted(id) => {
+                if options.extract_previews {
+                    // A file with no preview at all is normal, not a failure: the photo is
+                    // catalogued and the grid shows a labelled placeholder. A preview that
+                    // exists but cannot be displayed is worth reporting.
+                    if let Err(e) = self.cache_preview(&id, path) {
+                        self.pending_preview_failures.push(ImportFailure {
+                            path: path.to_path_buf(),
+                            reason: e.to_string(),
+                        });
+                    }
+                }
+                if options.verify_decode {
+                    if let Err(e) = latent_render::decode_to_working_space(
+                        path,
+                        &latent_render::DecodeOptions::preview(),
+                    ) {
+                        let reason = e.to_string();
+                        let _ = self.catalog.log_import_failure(path, &reason);
+                        self.pending_decode_failures.push(ImportFailure {
+                            path: path.to_path_buf(),
+                            reason,
+                        });
+                    }
+                }
+                Ok(ImportOutcome::Imported {
+                    photo_id: id.to_hex(),
+                    path: path.display().to_string(),
+                })
+            }
+            ImportDecision::DuplicateContent {
+                photo_id,
+                existing_path,
+            } => Ok(ImportOutcome::Duplicate {
+                photo_id: photo_id.to_hex(),
+                path: existing_path.display().to_string(),
+            }),
+            ImportDecision::DuplicatePath { photo_id } => Ok(ImportOutcome::Duplicate {
+                photo_id: photo_id.to_hex(),
+                path: path.display().to_string(),
+            }),
+        }
+    }
+
+    /// Extract and store the embedded camera preview. Returns whether one was stored.
+    ///
+    /// A file with no preview at all is `Ok(false)` — normal, and the grid shows a labelled
+    /// placeholder. An unreadable or undisplayable preview is `Err`, which the caller reports
+    /// rather than swallowing, because silently showing nothing is how a photographer ends up
+    /// wondering whether the import worked.
+    fn cache_preview(&mut self, id: &PhotoId, path: &Path) -> Result<bool> {
+        let Some(preview) = embedded_preview(path)? else {
+            return Ok(false);
+        };
+        self.catalog.save_preview(
+            id,
+            preview.provenance.storage_key(),
+            &preview.format,
+            preview.width,
+            preview.height,
+            &preview.bytes,
+            ENGINE_VERSION,
+        )?;
+        Ok(true)
+    }
+
+    /// A cached thumbnail for the grid, if one exists.
+    ///
+    /// Returns `Ok(None)` when there is no cached preview; the caller shows a placeholder
+    /// rather than inventing an image.
+    pub fn thumbnail(&self, id: &PhotoId) -> Result<Option<Thumbnail>> {
+        let Some(record) = self.catalog.preview(id)? else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.catalog.load_preview(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(Thumbnail {
+            bytes,
+            format: record.format.clone(),
+            width: record.width,
+            height: record.height,
+            provenance: PreviewKind::EmbeddedCameraPreview,
+            provenance_label: PreviewKind::EmbeddedCameraPreview.label(),
+        }))
+    }
+
+    /// Decode a photo through the real pipeline and render it to the display profile.
+    ///
+    /// This is the only path that produces a [`PreviewKind::LatentRender`] image, and it
+    /// always reads the original again rather than reusing a cached preview.
+    pub fn render(&self, id: &PhotoId, request: &RenderRequest) -> Result<RenderedPhoto> {
+        let record = self
+            .catalog
+            .photo(id)?
+            .ok_or_else(|| Error::NotFound(format!("no photo with id {id} in this catalog")))?;
+        self.render_path(&record.file_path, request)
+    }
+
+    /// Render a file that is not necessarily in the catalog. Used by the CLI and by tests.
+    pub fn render_path(&self, path: &Path, request: &RenderRequest) -> Result<RenderedPhoto> {
+        let RenderResult { image, report } =
+            render(path, &self.display, &request.to_render_options())?;
+        Ok(RenderedPhoto {
+            image,
+            provenance: report.provenance,
+            report,
+        })
+    }
+
+    /// Re-check which catalogued originals are currently reachable, and update the catalog.
+    ///
+    /// This only reads file metadata. Nothing is deleted or unlinked when a file is
+    /// missing: an unmounted drive is a normal state, and Latent must not treat it as a
+    /// reason to forget the photo.
+    pub fn refresh_availability(&mut self) -> Result<AvailabilityReport> {
+        let records = self.catalog.photos(SortOrder::ImportOrderAsc)?;
+        let mut report = AvailabilityReport::default();
+        for r in &records {
+            let exists = r.file_path.is_file();
+            if exists != r.online {
+                self.catalog.set_online(&r.photo_id, exists)?;
+            }
+            if exists {
+                report.online += 1;
+            } else {
+                report.missing.push(r.file_path.clone());
+            }
+        }
+        report.checked = records.len();
+        Ok(report)
+    }
+
+    /// Everything a diagnostics panel or a bug report needs, without any file paths or
+    /// personal metadata beyond what the caller already has.
+    pub fn diagnostics(&self) -> Result<String> {
+        let integrity = self.catalog.integrity_check()?;
+        let (major, minor) = latent_color::lcms_version();
+        Ok(format!(
+            "Latent {engine}\n\
+             decoder: {decoder}\n\
+             colour management: Little CMS {major}.{minor}\n\
+             working space: {ws} ({wsv})\n\
+             display transform: {dt}\n\
+             display profile: {display}\n\
+             catalog: {cat}\n\
+             asset directory: {assets}\n\
+             schema version: {schema}\n\
+             {integrity}\n",
+            engine = ENGINE_VERSION,
+            decoder = decoder_summary(),
+            ws = latent_color::WORKING_SPACE_NAME,
+            wsv = latent_color::WORKING_SPACE_VERSION,
+            dt = latent_color::DISPLAY_TRANSFORM_NAME,
+            display = self.display_profile_label(),
+            cat = self
+                .catalog
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(in memory)".to_string()),
+            assets = self.catalog.asset_dir().display(),
+            schema = integrity.schema_version,
+            integrity = integrity.summary(),
+        ))
+    }
+
+    /// Mutable catalog access, for tests that need to seed a preview row directly.
+    #[doc(hidden)]
+    pub fn catalog_mut_for_test(&mut self) -> &mut Catalog {
+        &mut self.catalog
+    }
+
+    /// Read-only access to the catalog, for the CLI's inspection commands.
+    ///
+    /// Deliberately returns `&Catalog` and not `&mut`: writes go through [`Library`] so
+    /// that every path that changes the catalog is visible in one place.
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+}
+
+/// Outcome of an availability sweep.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AvailabilityReport {
+    /// Rows checked.
+    pub checked: usize,
+    /// Files present.
+    pub online: usize,
+    /// Paths that could not be found.
+    pub missing: Vec<PathBuf>,
+}
+
+/// Walk `dir` collecting regular files.
+///
+/// Symlinks are not followed, so a link pointing outside the folder — or at a network
+/// mount — cannot pull files into an import the user did not choose.
+fn collect_files(dir: &Path, options: &ImportOptions, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = fs::read_dir(dir).map_err(|e| Error::io(dir, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io(dir, e))?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !options.include_hidden && name.starts_with('.') {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|e| Error::io(&path, e))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if options.recursive {
+                collect_files(&path, options, out)?;
+            }
+        } else if file_type.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Render the decoder's camera matrix as a stable string, for diagnostics.
+fn format_camera_matrix(cam_xyz: &[[f32; 3]; 4]) -> String {
+    let mut parts = Vec::with_capacity(12);
+    for row in cam_xyz.iter().take(4) {
+        for v in row.iter().take(3) {
+            parts.push(format!("{v:.6}"));
+        }
+    }
+    parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latent_dng_fixture::{Cfa, FixtureSpec, Pattern};
+
+    struct TempLibrary {
+        dir: PathBuf,
+        library: Library,
+    }
+
+    impl TempLibrary {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("latent-app-test-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("assets")).unwrap();
+            let library = Library::open(
+                &dir.join("test.latent"),
+                &dir.join("assets"),
+                None,
+            )
+            .expect("library opens");
+            TempLibrary { dir, library }
+        }
+
+        fn photos_dir(&self) -> PathBuf {
+            let p = self.dir.join("photos");
+            fs::create_dir_all(&p).unwrap();
+            p
+        }
+    }
+
+    impl Drop for TempLibrary {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn write_fixture(dir: &Path, name: &str, level: u16) -> PathBuf {
+        let path = dir.join(name);
+        let spec = FixtureSpec {
+            width: 32,
+            height: 24,
+            cfa: Cfa::Grbg,
+            pattern: Pattern::NeutralRamp { bands: 4, max: level },
+            white_level: 16383,
+            ..Default::default()
+        };
+        latent_dng_fixture::write_dng(&path, &spec).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_default_fallback_display_profile_is_announced_as_a_fallback() {
+        let t = TempLibrary::new("fallback-label");
+        assert!(
+            t.library.display_profile_label().contains("fallback"),
+            "rendering against sRGB because no profile was found must be visible: {}",
+            t.library.display_profile_label()
+        );
+    }
+
+    #[test]
+    fn a_file_with_no_embedded_preview_is_reported_as_having_none() {
+        // The synthetic fixtures carry no preview IFD, which is the case this test pins:
+        // import must succeed, must say the preview is unavailable, and must NOT invent a
+        // thumbnail. The positive side of the preview path (a real JPEG payload being
+        // stored, hashed, labelled and read back) is covered by the latent-catalog tests.
+        let mut t = TempLibrary::new("no-preview");
+        let photos = t.photos_dir();
+        let file = write_fixture(&photos, "a.dng", 8000);
+
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.imported.len(), 1, "{}", report.summary());
+        assert_eq!(report.failures, vec![]);
+        assert_eq!(report.decode_failures, vec![]);
+        assert_eq!(report.preview_failures, vec![]);
+        assert_eq!(report.skipped_not_raw, 0);
+        assert_eq!(report.previews_cached, 0);
+        assert_eq!(
+            report.previews_unavailable, 1,
+            "the report must say the preview is unavailable rather than staying silent"
+        );
+        assert!(report.summary().contains("1 unavailable"), "{}", report.summary());
+
+        let id = report.imported[0].photo_id;
+        assert!(
+            t.library.thumbnail(&id).unwrap().is_none(),
+            "no thumbnail must be fabricated for a file that has none"
+        );
+        assert!(file.exists(), "the original must still be there");
+    }
+
+    #[test]
+    fn a_stored_preview_carries_its_provenance_label_through_to_the_caller() {
+        // Exercises the labelled-thumbnail contract using the catalog's own preview store,
+        // which is the path a real camera JPEG takes. The label is the mechanism that stops
+        // a camera preview from being passed off as a Latent render.
+        let mut t = TempLibrary::new("preview-label");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        let id = report.imported[0].photo_id;
+
+        t.library
+            .catalog_mut_for_test()
+            .save_preview(
+                &id,
+                PreviewKind::EmbeddedCameraPreview.storage_key(),
+                "JPEG",
+                160,
+                120,
+                b"\xff\xd8\xff\xe0payload",
+                ENGINE_VERSION,
+            )
+            .unwrap();
+
+        let thumb = t.library.thumbnail(&id).unwrap().expect("a stored preview is returned");
+        assert_eq!(thumb.provenance, PreviewKind::EmbeddedCameraPreview);
+        assert_eq!(thumb.format, "JPEG");
+        assert_eq!((thumb.width, thumb.height), (160, 120));
+        assert!(
+            thumb.provenance_label.contains("not a Latent render"),
+            "a camera preview must be labelled as not a Latent render, got {:?}",
+            thumb.provenance_label
+        );
+    }
+
+    #[test]
+    fn import_is_idempotent_and_reports_duplicates_instead_of_duplicating() {
+        let mut t = TempLibrary::new("idempotent");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        write_fixture(&photos, "b.dng", 4000);
+
+        let opts = ImportOptions::default();
+        let first = t.library.import_folder(&photos, &opts).unwrap();
+        assert_eq!(first.imported.len(), 2, "{}", first.summary());
+
+        let second = t.library.import_folder(&photos, &opts).unwrap();
+        assert_eq!(second.imported.len(), 0, "re-import must add nothing");
+        assert_eq!(second.duplicates.len(), 2);
+        assert!(second.duplicates.iter().all(|d| !d.same_content_different_path));
+        assert_eq!(t.library.photo_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn an_unsupported_file_is_reported_clearly_and_does_not_abort_the_run() {
+        let mut t = TempLibrary::new("unsupported");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "good.dng", 8000);
+        // A file with a RAW extension but text contents: the decoder must reject it by
+        // content, and the run must continue to the good file.
+        fs::write(photos.join("broken.dng"), b"this is not a RAW file at all").unwrap();
+
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.imported.len(), 1, "{}", report.summary());
+        assert_eq!(report.failures.len(), 1);
+        let failure = &report.failures[0];
+        assert_eq!(failure.path.file_name().unwrap(), "broken.dng");
+        assert!(
+            !failure.reason.is_empty(),
+            "a rejected file must come with a reason"
+        );
+        assert!(
+            failure.reason.contains("broken.dng"),
+            "the reason should name the file: {}",
+            failure.reason
+        );
+
+        // The failure must also be in the durable import log.
+        let log = t.library.recent_imports(10).unwrap();
+        assert!(log.iter().any(|e| e.outcome == "failed"
+            && e.file_path.file_name().unwrap() == "broken.dng"));
+    }
+
+    #[test]
+    fn header_only_import_catalogues_a_truncated_file_and_says_it_was_not_verified() {
+        // This is the honest description of the default behaviour, and the reason the
+        // --verify option exists: identify reads only the headers, so a file truncated
+        // after its IFD passes. Import must not claim to have validated pixel data it
+        // never read.
+        let mut t = TempLibrary::new("truncated-header-only");
+        let photos = t.photos_dir();
+        let good = write_fixture(&photos, "good.dng", 8000);
+        let bytes = fs::read(&good).unwrap();
+        fs::write(photos.join("truncated.dng"), &bytes[..bytes.len() / 2]).unwrap();
+
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.imported.len(), 2, "{}", report.summary());
+        assert_eq!(report.failures.len(), 0);
+        assert_eq!(
+            report.decode_failures.len(),
+            0,
+            "without verification, no decode was attempted so nothing can be reported"
+        );
+
+        // Rendering is where the damage shows up, with a clear message.
+        let id = report
+            .imported
+            .iter()
+            .find(|p| p.path.file_name().unwrap() == "truncated.dng")
+            .unwrap()
+            .photo_id;
+        let err = t.library.render(&id, &RenderRequest::default()).unwrap_err();
+        assert!(
+            matches!(err, latent_core::error::Error::MalformedInput { .. }),
+            "a truncated file must be reported as malformed at render time, got: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_decode_catches_a_truncated_file_at_import_time() {
+        let mut t = TempLibrary::new("verify-decode");
+        let photos = t.photos_dir();
+        let good = write_fixture(&photos, "good.dng", 8000);
+        let bytes = fs::read(&good).unwrap();
+        fs::write(photos.join("truncated.dng"), &bytes[..bytes.len() / 2]).unwrap();
+
+        let report = t
+            .library
+            .import_folder(
+                &photos,
+                &ImportOptions {
+                    verify_decode: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Both files still get a catalog row: the truncated file does exist, and hiding it
+        // would be worse than reporting it.
+        assert_eq!(report.imported.len(), 2, "{}", report.summary());
+        assert_eq!(report.failures.len(), 0, "headers were fine, so nothing was rejected");
+        assert_eq!(report.decode_failures.len(), 1, "{}", report.summary());
+        let bad = &report.decode_failures[0];
+        assert_eq!(bad.path.file_name().unwrap(), "truncated.dng");
+        assert!(
+            bad.reason.contains("truncated or corrupt"),
+            "the reason should say what is wrong, got: {}",
+            bad.reason
+        );
+        assert!(report.summary().contains("UNDECODABLE"), "{}", report.summary());
+
+        // And it is in the durable import log too, so it survives a restart.
+        let log = t.library.recent_imports(20).unwrap();
+        assert!(
+            log.iter().any(|e| e.outcome == "failed"
+                && e.file_path.file_name().unwrap() == "truncated.dng"),
+            "a verified decode failure must be recorded in the import log"
+        );
+    }
+
+    #[test]
+    fn non_raw_files_are_counted_as_skipped_not_as_failures() {
+        let mut t = TempLibrary::new("skipped");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        fs::write(photos.join("notes.txt"), b"hello").unwrap();
+        fs::write(photos.join("a.xmp"), b"<x:xmpmeta/>").unwrap();
+
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.skipped_not_raw, 2);
+        assert_eq!(report.failures.len(), 0, "sidecars are not failures");
+
+        // With the flag on, they are attempted and reported honestly instead.
+        let mut t2 = TempLibrary::new("skipped-attempted");
+        let photos2 = t2.photos_dir();
+        write_fixture(&photos2, "a.dng", 8000);
+        fs::write(photos2.join("notes.txt"), b"hello").unwrap();
+        let report2 = t2.library.import_folder(
+            &photos2,
+            &ImportOptions {
+                attempt_unknown_extensions: true,
+                ..Default::default()
+            },
+        ).unwrap();
+        assert_eq!(report2.skipped_not_raw, 0);
+        assert_eq!(report2.failures.len(), 1);
+        assert_eq!(report2.imported.len(), 1);
+    }
+
+    #[test]
+    fn hidden_files_and_symlinks_are_left_alone() {
+        let mut t = TempLibrary::new("hidden");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        write_fixture(&photos, ".hidden.dng", 8000);
+
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.imported.len(), 1, "hidden files are skipped by default");
+
+        let report = t.library.import_folder(
+            &photos,
+            &ImportOptions {
+                include_hidden: true,
+                ..Default::default()
+            },
+        ).unwrap();
+        // Both files are now seen again: a.dng matches by path and .hidden.dng has byte
+        // identical content, so it matches by hash. Neither adds a row, which is the
+        // correct non-lossy outcome for a duplicate.
+        assert_eq!(report.imported.len(), 0);
+        assert_eq!(report.duplicates.len(), 2);
+        assert_eq!(t.library.photo_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn recursion_can_be_turned_off() {
+        let mut t = TempLibrary::new("recursive");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "top.dng", 8000);
+        let sub = photos.join("2026-01-01");
+        fs::create_dir_all(&sub).unwrap();
+        write_fixture(&sub, "nested.dng", 4000);
+
+        let flat = t.library.import_folder(
+            &photos,
+            &ImportOptions {
+                recursive: false,
+                ..Default::default()
+            },
+        ).unwrap();
+        assert_eq!(flat.imported.len(), 1);
+
+        let deep = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        assert_eq!(deep.imported.len(), 1, "the nested file should now be picked up");
+        assert_eq!(t.library.photo_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn rendering_a_catalogued_photo_produces_a_labelled_latent_render() {
+        let mut t = TempLibrary::new("render");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        let id = report.imported[0].photo_id;
+
+        let rendered = t.library.render(&id, &RenderRequest::default()).unwrap();
+        assert_eq!(rendered.provenance, PreviewKind::LatentRender);
+        assert!(rendered.image.width() > 0);
+        assert_eq!(
+            rendered.image.data().len() as usize,
+            (rendered.image.width() * rendered.image.height() * 3) as usize
+        );
+        let text = rendered.report.describe();
+        assert!(text.contains("LibRaw demosaic"), "{text}");
+        assert!(text.contains("ACEScg"), "{text}");
+        assert!(text.contains("ProPhoto"), "{text}");
+        // The working space must still hold out-of-range scene light before tone mapping,
+        // which is the check that the pipeline is not clipping early.
+        assert!(
+            rendered.report.scene_linear_range.1 > 0.0,
+            "scene-linear max is {}, expected some signal",
+            rendered.report.scene_linear_range.1
+        );
+    }
+
+    #[test]
+    fn rendering_an_unknown_id_is_a_clear_not_found() {
+        let t = TempLibrary::new("render-missing");
+        let bogus = PhotoId::derive("nope", "nope", Path::new("/nope"));
+        let err = t.library.render(&bogus, &RenderRequest::default()).unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "got {err}");
+    }
+
+    #[test]
+    fn preview_quality_renders_smaller_images_faster() {
+        let mut t = TempLibrary::new("preview-quality");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        let id = report.imported[0].photo_id;
+
+        let full = t.library.render(&id, &RenderRequest::default()).unwrap();
+        let request = RenderRequest::preview();
+        assert!(request.is_preview_quality(), "the request should describe itself");
+        let half = t.library.render(&id, &request).unwrap();
+        assert!(half.report.decode.half_size, "the preview path must say it was half size");
+        assert!(!full.report.decode.half_size);
+        assert!(
+            half.image.pixel_count() < full.image.pixel_count(),
+            "half-size decode produced {} pixels vs {}",
+            half.image.pixel_count(),
+            full.image.pixel_count()
+        );
+    }
+
+    #[test]
+    fn availability_sweep_marks_missing_files_without_deleting_them() {
+        let mut t = TempLibrary::new("availability");
+        let photos = t.photos_dir();
+        let a = write_fixture(&photos, "a.dng", 8000);
+        write_fixture(&photos, "b.dng", 4000);
+        t.library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        assert_eq!(t.library.photo_count().unwrap(), 2);
+
+        // Simulate an unmounted volume by moving one original out of reach. The catalog row
+        // must survive: Latent must not forget a photo because a drive went away.
+        let parked = t.dir.join("parked.dng");
+        fs::rename(&a, &parked).unwrap();
+
+        let report = t.library.refresh_availability().unwrap();
+        assert_eq!(report.checked, 2);
+        assert_eq!(report.online, 1);
+        assert_eq!(report.missing.len(), 1);
+        assert_eq!(t.library.photo_count().unwrap(), 2, "the row must not be deleted");
+
+        let summaries = t.library.photos(SortOrder::FileNameAsc).unwrap();
+        assert!(summaries.iter().any(|s| !s.online));
+        assert!(summaries.iter().any(|s| s.online));
+
+        fs::rename(&parked, &a).unwrap();
+        let report = t.library.refresh_availability().unwrap();
+        assert_eq!(report.online, 2);
+        assert!(t.library.photos(SortOrder::FileNameAsc).unwrap().iter().all(|s| s.online));
+    }
+
+    #[test]
+    fn diagnostics_name_the_real_libraries_in_use() {
+        let t = TempLibrary::new("diagnostics");
+        let text = t.library.diagnostics().unwrap();
+        assert!(text.contains("LibRaw"), "{text}");
+        assert!(text.contains("Little CMS"), "{text}");
+        assert!(text.contains("ACEScg"), "{text}");
+        assert!(text.contains("integrity_check=ok"), "{text}");
+        assert!(text.contains("schema version: 1"), "{text}");
+    }
+
+    #[test]
+    fn walking_a_folder_that_does_not_exist_is_an_io_error() {
+        let mut t = TempLibrary::new("no-dir");
+        let err = t
+            .library
+            .import_folder(&t.dir.join("missing"), &ImportOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, Error::Io { .. }), "got {err}");
+    }
+
+    #[test]
+    fn the_camera_matrix_is_recorded_for_diagnostics() {
+        let mut t = TempLibrary::new("cam-xyz");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        let id = report.imported[0].photo_id;
+        let record = t.library.catalog().photo(&id).unwrap().unwrap();
+        assert_eq!(
+            record.cam_xyz.split(' ').count(),
+            12,
+            "expected 12 matrix values, got {:?}",
+            record.cam_xyz
+        );
+    }
+
+    #[test]
+    fn the_camera_matrix_formatter_handles_zeros() {
+        let m = [[0.0f32; 3]; 4];
+        assert_eq!(format_camera_matrix(&m).split(' ').count(), 12);
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "latent-capi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "C ABI facade over latent-app, consumed by the Qt desktop shell (and, later, SwiftUI on iOS)."
+
+[lib]
+name = "latent_capi"
+# staticlib so the Qt shell links Latent in directly and no dylib has to be found at
+# runtime; cdylib is also produced to keep the option of a drop-in dynamic library open.
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+latent-app.workspace = true
+latent-color.workspace = true
+latent-catalog.workspace = true
+latent-core.workspace = true
+
+[dev-dependencies]
+latent-dng-fixture.workspace = true

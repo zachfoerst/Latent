@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+
+# Rust
+/target
+**/*.rs.bk
+/Cargo.lock.tmp
+
+# CMake / Qt
+/desktop/build/
+/build/
+compile_commands.json
+
+# Local catalogs, caches and render output are never committed
+*.latent
+*.latentsidecar
+/scratch/
+/out/
+
+# Real photographs are NEVER committed (spec section 12).
+# Keep this exception list explicit rather than blanket-ignoring images.
+!/tests/fixtures/*.png

@@ -1,0 +1,16 @@
+[package]
+name = "latent-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "SQLite catalog: schema, migrations, transactional import and photo queries."
+
+[dependencies]
+latent-core.workspace = true
+rusqlite.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+latent-dng-fixture.workspace = true

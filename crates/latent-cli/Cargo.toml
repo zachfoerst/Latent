@@ -1,0 +1,24 @@
+[package]
+name = "latent-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Headless Latent driver: catalog inspection, import, real decode/render to PNG, and benchmarking."
+
+[[bin]]
+name = "latent"
+path = "src/main.rs"
+
+[dependencies]
+latent-app.workspace = true
+latent-core.workspace = true
+latent-catalog.workspace = true
+latent-color.workspace = true
+latent-render.workspace = true
+latent-raw.workspace = true
+# A regular dependency, not a dev-dependency: `latent fixtures` generates synthetic DNG
+# test files as a shipped command, so the generator is part of the binary.
+latent-dng-fixture.workspace = true
+png.workspace = true

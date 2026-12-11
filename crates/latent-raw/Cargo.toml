@@ -1,0 +1,16 @@
+[package]
+name = "latent-raw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "LibRaw binding: a narrow C++ shim over LibRaw's C++ API, exposed to Rust as plain C functions."
+
+[dependencies]
+latent-core.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+latent-build.workspace = true
+pkg-config.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "latent-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Render pipeline: RAW decode -> scene-linear working space -> colour-managed display image."
+
+[dependencies]
+latent-core.workspace = true
+latent-color.workspace = true
+latent-raw.workspace = true
