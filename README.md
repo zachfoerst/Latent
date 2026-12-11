@@ -26,10 +26,11 @@ tests, not promised in prose.
 | Unsupported / malformed files reported clearly | **Real** | `tests/decoder_pipeline.rs`, `tests/originals_untouched.rs` |
 | Originals never modified | **Real, tested** | Hashes, sizes, mtimes, permissions and the *containing directory listing* compared before/after; also tested against a `chmod 444` original |
 | Non-destructive edits: exposure, white balance, contrast, saturation, crop | **Real** | `latent edit`; Adjustments dock; `latent-app/tests/editing_and_export.rs` |
-| Reset, undo/redo, before/after, edits persisted with a processing version | **Real** | Catalog schema v2 (`edits`, `edit_history`); cursor seeded from the persisted revision, so undo/redo survive restarts; reopen and cross-session regression tests |
+| Reset, undo/redo, before/after, edits persisted with a processing version | **Real** | Shared `latent-edit/v1` state, revision log and persisted desktop cursor in `sync.sqlite` |
 | Full-resolution JPEG / TIFF export with an embedded sRGB profile | **Real** | `latent export`; ICC read-back tests plus an independent parser check against real-camera exports |
 | Real Latent-render thumbnails for files with no embedded preview | **Real** | Preference `render_thumbnails_on_import`; stored as `previews.kind='latent-render'` and labelled as such in the grid |
-| Sync, AI, GPU rendering, output profiles beyond sRGB | **Not built** | `docs/BACKLOG.md` |
+| Paired iPhone edits in Qt and full-resolution exports | **Real** | The Mac app reloads the selected photo when the sync endpoint receives a new revision. See [edit-store ownership](docs/decisions/0006-one-edit-store.md). |
+| AI, GPU rendering, output profiles beyond sRGB | **Not built** | `docs/BACKLOG.md` |
 
 ### The one number that proves the colour pipeline
 
@@ -111,8 +112,8 @@ core statically.
 # Benchmark one RAW: per-stage timings and resident memory
 ./target/release/latent bench /tmp/photos/fixture-hue-sweep.dng --iterations 3
 
-# Edits: parameters committed to the catalog, never baked into the original
-./target/release/latent edit <id|file> set --exposure 0.75 --temperature 0.25 --crop 0.1,0.1,0.8,0.8
+# Edits use the shared edit store. Temperature is a relative mired offset.
+./target/release/latent edit <id|file> set --exposure 0.75 --temperature 25 --crop 0.1,0.1,0.8,0.8
 ./target/release/latent edit <id|file> show|history|undo|redo|reset
 
 # Full-resolution export with the embedded sRGB profile (container from flags or extension)
@@ -137,7 +138,10 @@ desktop/build/Latent.app/Contents/MacOS/Latent --catalog /tmp/demo.latent --asse
 ```
 
 Default catalog location: `~/Library/Application Support/Latent/default.latent`, with previews
-in `default.previews/`. Override with `--catalog` / `--assets`, or `LATENT_DATA_DIR`.
+in `default.previews/` and edit state in `sync/sync.sqlite`. Override with `--catalog` / `--assets`, or `LATENT_DATA_DIR`.
+
+Run `target/release/latent-syncd share <photo>` and `target/release/latent-syncd serve` for a paired iPhone. For a custom library, give Qt and the daemon the same catalog path in its own directory. Set `LATENT_SYNC_STATE_DIR` in both environments when using a custom sync state directory. The Adjustments dock shows the incoming revision and device, and the Export menu uses that state on the original RAW. [Pairing instructions](ios/README.md) · [Desktop verification](docs/PHASE2_REPORT.md)
+
 
 The catalog file must live on a **local disk**. Originals may live anywhere Latent can read,
 including a NAS; they are referenced, never copied into the catalog.
@@ -148,7 +152,7 @@ including a NAS; they are referenced, never copied into the catalog.
 cargo test --release --workspace
 ```
 
-222 tests as of phase 2: unit tests for the colour transforms, catalog migrations and
+The release workspace suite includes unit tests for the colour transforms, catalog migrations and
 FFI struct layouts; integration tests that decode real (synthetic) DNG files through LibRaw and
 assert the originals are byte-identical afterwards; edit/export tests that commit, undo, redo,
 reopen and decode exported pixels back with an independent decoder. See `docs/TEST_FIXTURES.md`
@@ -223,7 +227,7 @@ expected and is the first target for the tile/GPU work in the backlog.
    does not re-read that monitor's profile (P2-6).
 7. **Edits adjust, they do not yet grade.** The phase-2 controls are parameter adjustments on
    the phase-1 display transform; there are no looks, curves or HSL (P4-2), and export offers
-   sRGB only. Sync, AI, and Windows remain backlog.
+   sRGB only. AI and Windows support remain on the backlog.
 8. **Synthetic fixtures cannot validate camera coverage.** They exercise the decode path; they
    say nothing about whether a Lumix S9 or a Ricoh GR IV decodes correctly. That needs the
    owner's own files (spec section 12). `latent capabilities --cameras` prints what the linked

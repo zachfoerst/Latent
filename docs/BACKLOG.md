@@ -26,15 +26,7 @@ downsamples it with a box area filter (`ImageRgb8::downscale_box`), and stores i
 rendered tile never passes for a camera preview. Covered by `latent-app` tests.
 
 ### P2-2 Basic editing with undo/redo and persistence — done (phase 2)
-Shipped: exposure, white balance (temperature/tint), contrast, saturation and crop as
-parameters in `latent-core::edits` (versioned `EDIT_SCHEMA_VERSION`), persisted in the catalog
-(`edits` + append-only `edit_history`, schema v2) and re-applied at render time; reset,
-undo/redo over the persisted history (cursor seeded from the persisted current revision, so it
-survives restarts), before/after, and crop by dragging on the image. The desktop shell gained
-an Adjustments dock with debounced preview renders (drag previews write nothing; release
-commits one revision). The ordering rule holds by construction: edits are one flat parameter
-state applied in a fixed pipeline order, so adding a stage later cannot discard or reorder
-existing parameters.
+Qt, the CLI and the iPhone share `latent-edit/v1`. The Mac stores edit revisions, the undo timeline and cursor in `sync.sqlite`. Qt supports preview during drag, commit on release, crop, reset and hold-to-compare. [Store and migration](decisions/0006-one-edit-store.md)
 
 ### P2-3 JPEG and TIFF export with an embedded output profile — done for sRGB (phase 2)
 Shipped: full-resolution JPEG (`jpeg-encoder`) and uncompressed TIFF at 8 or 16 bits per
@@ -105,16 +97,13 @@ Phase 3 delivered P3-1…P3-3 (see `docs/PHASE3_REPORT.md`). What remains:
 ### P3-4 Acceptance walkthrough on real hardware
 Spec §2. Run the seven-step walkthrough on a physical iPhone + the 16 GB Mac, including
 Wi-Fi disconnect/reconnect and the matched-profile comparison against the desktop export
-(needs phase 2's JPEG/TIFF export, see P3-10).
+using the full-resolution JPEG/TIFF exporter.
 
-### P3-5 Desktop integration of synced edits
-Reconcile phase 2's edit model with `latent-edit/v1` and route desktop edits through
-`ServerStore::apply_local_edit` (docs/decisions/0005-edit-params-v1.md); add share/unshare,
-pairing approval and conflict resolution to the Qt shell via the Rust API.
+### P3-5 Desktop integration of synced edits — editing complete
+Qt reads incoming device revisions and publishes Mac edits and undo/redo. Share/unshare, pairing approval and conflict resolution are available through `latent-syncd`. Their Qt interfaces remain open.
 
-### P3-6 Kelvin temperature labels
-Expose LibRaw `cam_mul` from the shim, store the as-shot CCT in smart-preview metadata and
-show Kelvin in both UIs (parameter semantics unchanged).
+### P3-6 Kelvin temperature labels — Mac complete
+Qt estimates as-shot Kelvin from LibRaw camera data and falls back to mireds. Adding the estimate to smart-preview metadata and displaying it on the iPhone remains open.
 
 ### P3-7 Smaller smart previews
 Lossy wavelet/transform codec on log-encoded data (target 1–3 MB at 2048 px), with the
@@ -126,9 +115,8 @@ wgpu/Metal compute pass for `EditKernel`, validated against the CPU reference.
 ### P3-9 Mac sync key in the Keychain
 Move the Mac's static Noise key from `sync.sqlite` to the macOS Keychain.
 
-### P3-10 Full-resolution export of synced edits
-`latent-syncd render-full` renders PNG through the edit kernel; replace with phase 2's
-JPEG/TIFF export with embedded profile once it lands.
+### P3-10 Full-resolution export of synced edits — done
+Qt and `latent export` produce JPEG, TIFF8 and TIFF16 from the original RAW with the synced parameters and embedded sRGB. The endpoint's `render-full` PNG command remains available for comparison.
 
 ### P3-11 Phone niceties
 Undo/redo on the phone, Display P3 output, background sync, multiple Macs, before/after

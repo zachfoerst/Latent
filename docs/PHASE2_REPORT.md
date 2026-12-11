@@ -1,5 +1,49 @@
 # Phase 2 report — non-destructive editing on the Foundation milestone
 
+## Shared desktop and iPhone edits — December 11, 2026
+
+The Mac editor now reads and writes `latent-edit/v1` through the same local store that `latent-syncd` serves. The full-resolution JPEG and TIFF exporters render those parameters from the original through `EditKernel` and Little CMS. The retired `latent-core::edits` model was removed. Decision [0006](decisions/0006-one-edit-store.md) covers the catalog paths, SQLite transactions, migration, and the Mac's Kelvin estimate and mired fallback.
+
+### Verification
+
+On the owner's six 8152 × 5432 Panasonic RW2s, the CLI imported all six in place and shared P1022703.RW2. Qt was already displaying that photo when a Rust client paired over loopback, downloaded its actual smart preview and sent a crop, +0.75 EV and +15 mireds through the phone outbox. The endpoint recorded the approved device as author of revision 3. Qt refreshed without reselection. Its panel showed +0.75 EV, an estimated 5190 K (as shot approximately 4820 K), an 80% × 80% crop, and the device ID. The screenshot and client source are local validation artifacts outside Git.
+
+| Export from revision 3 | Dimensions | Bytes | Profile reported by macOS |
+|---|---:|---:|---|
+| JPEG q92 | 6522 × 4346 | 7,418,925 | sRGB built-in |
+| TIFF 8-bit | 6522 × 4346 | 85,034,576 | sRGB built-in |
+| TIFF 16-bit | 6522 × 4346 | 170,068,412 | sRGB built-in |
+
+The 16-bit container expands display-encoded 8-bit values. Separate CLI processes undid the synced revision to identity and redid it to the exact uploaded document. SHA-256 checks on all six originals passed after export.
+
+```sh
+cargo test --release --workspace
+./desktop/build.sh
+cargo build --release -p latent-cli -p latent-syncd
+cargo test --release -p latent-syncd --test consistency -- --nocapture
+```
+
+The release workspace suite passed **257 tests, 0 failures**. The matched sRGB fixture compared desktop and phone with all six parameters active at three exposure settings. The largest difference was one 8-bit channel level. The cross-connection export regression also checks the synced TIFF's pixels against the expected full render, JPEG luminance, concurrent edits to different and overlapping fields, and protection against exporting over an original.
+
+Local validation directory on the test Mac: `/private/tmp/latent-phase2.tlxZ92`. The import listing, server log, paired client source (`phone.rs`), complete UI capture (`phone-edit.png`), export logs and executable walkthrough (`bash verify.sh` from the repository with `LATENT_DATA_DIR` set) were kept outside the repository. The import, share and walkthrough commands were:
+
+```sh
+export LATENT_DATA_DIR=/private/tmp/latent-phase2.tlxZ92
+shasum -a 256 /Users/zacharyfoerst/Desktop/Testshotslatent/* > "$LATENT_DATA_DIR/originals.sha256"
+target/release/latent import /Users/zacharyfoerst/Desktop/Testshotslatent
+target/release/latent-syncd share P1022703.RW2
+bash "$LATENT_DATA_DIR/verify.sh"
+```
+
+The walkthrough launches the endpoint with `serve --port 53814 --no-bonjour`, opens Qt on the same catalog, runs the phone client, captures the Qt window, stops those processes, exports all three formats, runs undo and redo, inspects each file with `sips`, and verifies the saved hashes. It uses the same pairing, client-store, sync and server code as the app. A physical iPhone, the 16 GB Mac acceptance run, iPhone Kelvin labels, and Qt pairing/conflict administration remain open.
+
+### Changes beyond the initial draft
+
+The integrated implementation uses a banded kernel and Little CMS transform, keeps as-shot Kelvin outside the serialized model, and persists the desktop timeline with sync revisions. The final integration completed CLI and ABI callers, Qt refresh and source labels, custom sync paths, legacy migration, transaction snapshots, stale-gesture field merging and exporter regression coverage. Cropping an already cropped view maps the drag into original-frame coordinates.
+
+## Historical phase-2 delivery before edit-model reconciliation
+
+
 Spec section 13 step 2 / backlog P2. Phase 1 (`docs/PHASE1_REPORT.md`) delivered import,
 catalog, decode and a colour-managed view; phase 2 adds the editing milestone on top of it,
 with the edit parameter definitions in the shared Rust core so the iPhone app (spec §10)

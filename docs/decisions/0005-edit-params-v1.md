@@ -1,6 +1,6 @@
 # Decision record 0005: edit parameter model `latent-edit/v1`, and what desktop phase 2 must reconcile
 
-Status: **adopted by mobile and sync. Provisional for desktop until phase 2 reconciles it.**
+Status: **Adopted by mobile, sync and desktop.** Decision [0006](0006-one-edit-store.md) records the desktop implementation and migration.
 Date: 2026-12-11. Code: `crates/latent-edit`.
 
 Phase 3 ran in parallel with desktop phase 2, which is building its own edit parameters,

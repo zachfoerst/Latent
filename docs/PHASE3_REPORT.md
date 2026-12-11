@@ -80,7 +80,9 @@ These show the owner's photos, which are not redistributable, so they are **not 
 - `/private/tmp/claude-501/-Volumes-Models-Orca-home-orca-workspaces-Latent-latent-mobile/46e890ba-dc3d-4503-a008-dacb6dc9ced1/scratchpad/screenshots/ios-library.png`
 - `/private/tmp/claude-501/-Volumes-Models-Orca-home-orca-workspaces-Latent-latent-mobile/46e890ba-dc3d-4503-a008-dacb6dc9ced1/scratchpad/screenshots/ios-editor-synced-edit.png`
 
-## Not yet (explicit)
+## Open at the phase-3 milestone
+
+The subsequent desktop integration completed Qt display, Mac Kelvin labels and full-resolution JPEG/TIFF export of synced edits. [Desktop integration report](PHASE2_REPORT.md)
 
 - **No physical-iPhone run.** It needs the owner's Apple ID or team for signing (steps in `ios/README.md`). Phone render times have been measured only in the simulator: 68 ms for the first full-screen render including the preview decode, 6–8 ms for re-renders.
 - **The Qt desktop does not show synced edits yet.** Phase 2 owns desktop editing. Synced edits live in `sync.sqlite` and are visible and editable through `latent-syncd` (`edits`, `edit`, `render`, `render-full`). Full-resolution **JPEG/TIFF** export of synced edits depends on phase 2's exporter; `render-full` writes PNG.
