@@ -149,6 +149,11 @@ pub struct RawFileInfo {
     /// camera-profile work; Latent's colour pipeline uses documented matrices instead, so
     /// a bad entry here cannot silently tint an image.
     pub cam_xyz: [[f32; 3]; 4],
+    /// The camera's recorded white-balance multipliers, when the file has any: the gains
+    /// that make the as-shot illuminant neutral. With `cam_xyz` they yield the as-shot
+    /// colour temperature, which is what lets a UI label the relative v1 temperature
+    /// slider in Kelvin (docs/decisions/0005-edit-params-v1.md).
+    pub cam_mul: Option<[f32; 4]>,
     /// Number of RAW images inside the container.
     pub raw_count: u32,
     /// True for Foveon (three-layer) sensors, which are not Bayer and are not supported
@@ -252,6 +257,7 @@ impl RawFile {
         let info = RawFileInfo {
             metadata: convert_info(&raw_info),
             cam_xyz: raw_info.cam_xyz,
+            cam_mul: if raw_info.has_cam_mul != 0 { Some(raw_info.cam_mul) } else { None },
             raw_count: raw_info.raw_count,
             is_foveon: raw_info.is_foveon != 0,
             data_maximum: raw_info.data_maximum,

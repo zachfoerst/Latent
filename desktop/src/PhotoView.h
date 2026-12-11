@@ -45,9 +45,6 @@ public:
     void setCropMode(bool on);
     bool cropMode() const { return m_cropMode; }
 
-    /// Show the committed crop rectangle as an overlay; an empty rect hides it.
-    void setCropRect(const QRectF &normalized);
-
     double zoom() const { return m_zoom; }
     bool hasImage() const { return !m_image.isNull(); }
     QString report() const { return m_report; }
@@ -90,7 +87,6 @@ private:
     bool m_busy = false;
     bool m_fittedOnce = false;
     bool m_cropMode = false;
-    QRectF m_cropNorm;
     QPoint m_cropStart;
     QRect m_cropDrag;
     bool m_cropDragging = false;

@@ -126,13 +126,20 @@ public:
     /// The photo's current edit state (identity when it was never edited).
     bool edit(const QString &photoId, LatentEditState *out, QString *error) const;
     /// Commit a new edit state; returns the new revision through `revision`.
-    bool setEdit(const QString &photoId, const LatentEditState &state, qint64 *revision,
+    bool setEdit(const QString &photoId, const LatentEditState &state, const LatentEditState &base, qint64 *revision,
                  QString *error);
     bool resetEdit(const QString &photoId, qint64 *revision, QString *error);
     /// `applied` is false when there was nothing to undo/redo (not an error).
     bool undo(const QString &photoId, LatentEditState *out, bool *applied, QString *error);
     bool redo(const QString &photoId, LatentEditState *out, bool *applied, QString *error);
     bool editPosition(const QString &photoId, LatentEditPosition *out, QString *error);
+    /// Revision and origin of the applied state (desktop, or the phone that made it).
+    bool editInfo(const QString &photoId, LatentEditInfo *out, QString *error) const;
+    /// The shared edit store's change counter; moves when anything (e.g. a phone edit
+    /// applied by latent-syncd) changes an edit. Returns -1 on error.
+    qint64 editChangeSeq() const;
+    /// As-shot colour temperature in Kelvin, or 0 when the file records none usable.
+    double asShotKelvin(const QString &photoId) const;
 
     /// Full-resolution export of the photo with its current edits applied.
     bool exportImage(const QString &photoId, const QString &dest, int format, int jpegQuality,
@@ -153,6 +160,7 @@ private:
 };
 
 /// Paths the shell uses when the user has not chosen a catalog.
+double kelvinLabel(double asShot, double miredOffset);
 QString defaultCatalogPath();
 QString defaultAssetDir();
 

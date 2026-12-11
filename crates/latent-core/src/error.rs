@@ -71,6 +71,10 @@ pub enum Error {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    /// A stored edit document could not be parsed as a schema this build understands.
+    #[error("stored edit document is unreadable: {0}")]
+    UnreadableEdit(String),
+
     /// The requested entity is not in the catalog.
     #[error("not found: {0}")]
     NotFound(String),

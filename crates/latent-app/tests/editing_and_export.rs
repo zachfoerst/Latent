@@ -12,7 +12,7 @@ use std::path::Path;
 
 use common::{mid_grey_spec, neutral_ramp_spec, primary_patches_spec, write_fixture, TestLibrary};
 use latent_app::prefs::Preferences;
-use latent_app::{CropRect, EditState, ExportFormat, RenderRequest, TiffDepth};
+use latent_app::{Crop, EditParams, ExportFormat, RenderRequest, TiffDepth};
 use latent_color::ExposureMode;
 use latent_core::meta::PreviewKind;
 use latent_render::export::{read_icc_from_jpeg, read_icc_from_tiff, read_tiff_tags};
@@ -43,16 +43,16 @@ fn an_unedited_photo_renders_identically_to_an_identity_edit() {
         .render(
             &id,
             &RenderRequest {
-                edits_override: Some(EditState::identity()),
+                edits_override: Some(EditParams::default()),
                 ..Default::default()
             },
         )
         .unwrap();
     assert_eq!(plain.image, with_identity.image);
     assert!(
-        plain.report.edits.is_identity(),
+        plain.report.edits.is_neutral(),
         "the report must say no edits were applied: {}",
-        plain.report.edits.describe()
+        plain.report.edits.to_json()
     );
 }
 
@@ -63,9 +63,9 @@ fn exposure_edits_persist_and_change_the_render() {
 
     let request = |stops: f32| RenderRequest {
         exposure_mode: ExposureMode::Fixed(1.0),
-        edits_override: Some(EditState {
-            exposure_stops: stops,
-            ..EditState::identity()
+        edits_override: Some(EditParams {
+            exposure: stops,
+            ..EditParams::default()
         }),
         ..Default::default()
     };
@@ -82,16 +82,16 @@ fn exposure_edits_persist_and_change_the_render() {
     t.library
         .set_edit(
             &id,
-            &EditState {
-                exposure_stops: 1.0,
-                ..EditState::identity()
+            &EditParams {
+                exposure: 1.0,
+                ..EditParams::default()
             },
         )
         .unwrap();
     let dir = t.dir.path.clone();
     let reopened = latent_app::Library::open(&dir.join("test.latent"), &dir.join("assets"), None)
         .expect("reopens");
-    assert_eq!(reopened.edit(&id).unwrap().exposure_stops, 1.0);
+    assert_eq!(reopened.edit(&id).unwrap().exposure, 1.0);
     let stored = reopened
         .render(&id, &RenderRequest {
             exposure_mode: ExposureMode::Fixed(1.0),
@@ -121,10 +121,10 @@ fn white_balance_shifts_the_channel_balance_in_the_documented_directions() {
                 &id,
                 &RenderRequest {
                     exposure_mode: ExposureMode::Fixed(1.0),
-                    edits_override: Some(EditState {
+                    edits_override: Some(EditParams {
                         temperature: temp,
                         tint,
-                        ..EditState::identity()
+                        ..EditParams::default()
                     }),
                     ..Default::default()
                 },
@@ -132,9 +132,9 @@ fn white_balance_shifts_the_channel_balance_in_the_documented_directions() {
             .unwrap()
     };
     let neutral = channel_means(&render(&t, 0.0, 0.0).image);
-    let warm = channel_means(&render(&t, 0.8, 0.0).image);
-    let cool = channel_means(&render(&t, -0.8, 0.0).image);
-    let magenta = channel_means(&render(&t, 0.0, 0.8).image);
+    let warm = channel_means(&render(&t, 80.0, 0.0).image);
+    let cool = channel_means(&render(&t, -80.0, 0.0).image);
+    let magenta = channel_means(&render(&t, 0.0, 80.0).image);
 
     assert!(
         warm.0 / warm.2 > neutral.0 / neutral.2,
@@ -153,7 +153,7 @@ fn white_balance_shifts_the_channel_balance_in_the_documented_directions() {
 }
 
 #[test]
-fn saturation_minus_one_produces_a_monochrome_render() {
+fn saturation_minus_one_hundred_produces_a_monochrome_render() {
     let mut t = TestLibrary::new("saturation-edit");
     let photos = t.photos();
     write_fixture(&photos, "patches.dng", primary_patches_spec());
@@ -166,9 +166,9 @@ fn saturation_minus_one_produces_a_monochrome_render() {
             &id,
             &RenderRequest {
                 exposure_mode: ExposureMode::Fixed(1.0),
-                edits_override: Some(EditState {
-                    saturation: -1.0,
-                    ..EditState::identity()
+                edits_override: Some(EditParams {
+                    saturation: -100.0,
+                    ..EditParams::default()
                 }),
                 ..Default::default()
             },
@@ -181,7 +181,7 @@ fn saturation_minus_one_produces_a_monochrome_render() {
     }
     assert!(
         worst <= 2,
-        "saturation -1 must be monochrome; worst channel spread {worst}"
+        "saturation -100 must be monochrome; worst channel spread {worst}"
     );
 
     let vivid = t
@@ -190,9 +190,9 @@ fn saturation_minus_one_produces_a_monochrome_render() {
             &id,
             &RenderRequest {
                 exposure_mode: ExposureMode::Fixed(1.0),
-                edits_override: Some(EditState {
-                    saturation: 0.6,
-                    ..EditState::identity()
+                edits_override: Some(EditParams {
+                    saturation: 60.0,
+                    ..EditParams::default()
                 }),
                 ..Default::default()
             },
@@ -220,9 +220,9 @@ fn contrast_moves_mid_tones_apart_and_reset_returns_to_identity() {
                 &id,
                 &RenderRequest {
                     exposure_mode: ExposureMode::Fixed(1.0),
-                    edits_override: Some(EditState {
+                    edits_override: Some(EditParams {
                         contrast,
-                        ..EditState::identity()
+                        ..EditParams::default()
                     }),
                     ..Default::default()
                 },
@@ -230,7 +230,7 @@ fn contrast_moves_mid_tones_apart_and_reset_returns_to_identity() {
             .unwrap()
     };
     let flat = render(&mut t, 0.0);
-    let punchy = render(&mut t, 0.7);
+    let punchy = render(&mut t, 70.0);
     // The ramp fixture has both dark and bright bands; contrast must widen their gap.
     let band = |img: &latent_core::image::ImageRgb8, frac: f64| -> f64 {
         let x = (f64::from(img.width()) * frac) as usize;
@@ -246,11 +246,11 @@ fn contrast_moves_mid_tones_apart_and_reset_returns_to_identity() {
     );
 
     t.library
-        .set_edit(&id, &EditState { contrast: 0.7, ..EditState::identity() })
+        .set_edit(&id, &EditParams { contrast: 0.7, ..EditParams::default() })
         .unwrap();
     let revision = t.library.reset_edit(&id).unwrap();
     assert!(revision >= 2);
-    assert!(t.library.edit(&id).unwrap().is_identity());
+    assert!(t.library.edit(&id).unwrap().is_neutral());
     let after_reset = t.library.render(&id, &RenderRequest {
         exposure_mode: ExposureMode::Fixed(1.0),
         ..Default::default()
@@ -268,10 +268,9 @@ fn crop_changes_the_output_dimensions_and_persists() {
         .render(
             &id,
             &RenderRequest {
-                edits_override: Some(EditState {
-                    crop: CropRect { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
-                    crop_enabled: true,
-                    ..EditState::identity()
+                edits_override: Some(EditParams {
+                    crop: Crop { x: 0.25, y: 0.25, w: 0.5, h: 0.5 },
+                    ..EditParams::default()
                 }),
                 ..Default::default()
             },
@@ -283,23 +282,22 @@ fn crop_changes_the_output_dimensions_and_persists() {
     t.library
         .set_edit(
             &id,
-            &EditState {
-                crop: CropRect { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
-                crop_enabled: true,
-                ..EditState::identity()
+            &EditParams {
+                crop: Crop { x: 0.25, y: 0.25, w: 0.5, h: 0.5 },
+                ..EditParams::default()
             },
         )
         .unwrap();
     let stored = t.library.render(&id, &RenderRequest::default()).unwrap();
     assert_eq!(stored.image, cropped.image);
 
-    // Switching the crop off keeps the rectangle but stops applying it.
+    // Clearing the crop persists the full frame.
     let mut state = t.library.edit(&id).unwrap();
-    state.crop_enabled = false;
+    state.crop = Crop::default();
     t.library.set_edit(&id, &state).unwrap();
     let off = t.library.render(&id, &RenderRequest::default()).unwrap();
     assert_eq!(off.image.width(), full.image.width());
-    assert_eq!(t.library.edit(&id).unwrap().crop.width, 0.5, "the parked crop must survive");
+    assert_eq!(t.library.edit(&id).unwrap().crop, Crop::default());
 }
 
 #[test]
@@ -312,36 +310,36 @@ fn undo_and_redo_walk_the_persisted_history() {
     assert!(!pos.can_undo() && !pos.can_redo());
 
     t.library
-        .set_edit(&id, &EditState { exposure_stops: 1.0, ..EditState::identity() })
+        .set_edit(&id, &EditParams { exposure: 1.0, ..EditParams::default() })
         .unwrap();
     t.library
-        .set_edit(&id, &EditState { exposure_stops: 2.0, ..EditState::identity() })
+        .set_edit(&id, &EditParams { exposure: 2.0, ..EditParams::default() })
         .unwrap();
-    assert_eq!(t.library.edit(&id).unwrap().exposure_stops, 2.0);
+    assert_eq!(t.library.edit(&id).unwrap().exposure, 2.0);
 
     let undone = t.library.undo(&id).unwrap().expect("undo works");
-    assert_eq!(undone.exposure_stops, 1.0);
-    assert_eq!(t.library.edit(&id).unwrap().exposure_stops, 1.0);
+    assert_eq!(undone.exposure, 1.0);
+    assert_eq!(t.library.edit(&id).unwrap().exposure, 1.0);
 
     let undone = t.library.undo(&id).unwrap().expect("second undo works");
-    assert!(undone.is_identity(), "undoing the first edit returns to identity");
+    assert!(undone.is_neutral(), "undoing the first edit returns to identity");
     assert!(t.library.undo(&id).unwrap().is_none(), "cannot undo past identity");
 
     let redone = t.library.redo(&id).unwrap().expect("redo works");
-    assert_eq!(redone.exposure_stops, 1.0);
+    assert_eq!(redone.exposure, 1.0);
     let redone = t.library.redo(&id).unwrap().expect("second redo works");
-    assert_eq!(redone.exposure_stops, 2.0);
+    assert_eq!(redone.exposure, 2.0);
     assert!(t.library.redo(&id).unwrap().is_none(), "cannot redo past the newest state");
 
     // Editing after an undo discards the forward history.
     t.library.undo(&id).unwrap();
     t.library
-        .set_edit(&id, &EditState { contrast: 0.5, ..EditState::identity() })
+        .set_edit(&id, &EditParams { contrast: 0.5, ..EditParams::default() })
         .unwrap();
     assert!(t.library.redo(&id).unwrap().is_none(), "redo must be gone after a new edit");
     let history = t.library.edit_history(&id).unwrap();
     assert_eq!(history.len(), 2, "history: +1 stop, then contrast");
-    assert_eq!(history[1].state.contrast, 0.5);
+    assert_eq!(history[1].params.contrast, 0.5);
 }
 
 #[test]
@@ -349,10 +347,10 @@ fn undo_and_redo_survive_reopening_the_library() {
     let mut t = TestLibrary::new("undo-redo-reopen");
     let id = import_one(&mut t, "a.dng");
     t.library
-        .set_edit(&id, &EditState { exposure_stops: 1.0, ..EditState::identity() })
+        .set_edit(&id, &EditParams { exposure: 1.0, ..EditParams::default() })
         .unwrap();
     t.library
-        .set_edit(&id, &EditState { exposure_stops: 2.0, ..EditState::identity() })
+        .set_edit(&id, &EditParams { exposure: 2.0, ..EditParams::default() })
         .unwrap();
     t.library.undo(&id).unwrap().expect("undo to +1 stop");
 
@@ -366,8 +364,8 @@ fn undo_and_redo_survive_reopening_the_library() {
     assert_eq!(pos.cursor, 1, "the new session must resume at +1 stop");
     assert!(pos.can_redo(), "redo must survive a restart");
     let redone = session2.redo(&id).unwrap().expect("redo in the new session");
-    assert_eq!(redone.exposure_stops, 2.0);
-    assert_eq!(session2.edit(&id).unwrap().exposure_stops, 2.0);
+    assert_eq!(redone.exposure, 2.0);
+    assert_eq!(session2.edit(&id).unwrap().exposure, 2.0);
 }
 
 #[test]
@@ -375,10 +373,10 @@ fn a_commit_after_an_undo_in_a_new_session_discards_the_forward_history() {
     let mut t = TestLibrary::new("undo-truncate-reopen");
     let id = import_one(&mut t, "a.dng");
     t.library
-        .set_edit(&id, &EditState { exposure_stops: 1.0, ..EditState::identity() })
+        .set_edit(&id, &EditParams { exposure: 1.0, ..EditParams::default() })
         .unwrap();
     t.library
-        .set_edit(&id, &EditState { exposure_stops: 2.0, ..EditState::identity() })
+        .set_edit(&id, &EditParams { exposure: 2.0, ..EditParams::default() })
         .unwrap();
     t.library.undo(&id).unwrap().expect("undo to +1 stop");
 
@@ -387,13 +385,13 @@ fn a_commit_after_an_undo_in_a_new_session_discards_the_forward_history() {
         latent_app::Library::open(&dir.join("test.latent"), &dir.join("assets"), None)
             .expect("reopens");
     session2
-        .set_edit(&id, &EditState { contrast: 0.5, ..EditState::identity() })
+        .set_edit(&id, &EditParams { contrast: 0.5, ..EditParams::default() })
         .unwrap();
 
     let history = session2.edit_history(&id).unwrap();
     assert_eq!(history.len(), 2, "the undone +2 stop state must be gone");
-    assert_eq!(history[0].state.exposure_stops, 1.0);
-    assert_eq!(history[1].state.contrast, 0.5);
+    assert_eq!(history[0].params.exposure, 1.0);
+    assert_eq!(history[1].params.contrast, 0.5);
     let revisions: Vec<i64> = history.iter().map(|r| r.revision).collect();
     let mut unique = revisions.clone();
     unique.sort_unstable();
@@ -407,7 +405,7 @@ fn before_and_after_differ_exactly_by_the_stored_edits() {
     let mut t = TestLibrary::new("before-after");
     let id = import_one(&mut t, "a.dng");
     t.library
-        .set_edit(&id, &EditState { exposure_stops: 1.5, ..EditState::identity() })
+        .set_edit(&id, &EditParams { exposure: 1.5, ..EditParams::default() })
         .unwrap();
 
     let before = t
@@ -423,8 +421,8 @@ fn before_and_after_differ_exactly_by_the_stored_edits() {
     let after = t.library.render(&id, &RenderRequest::default()).unwrap();
     assert_ne!(before.image, after.image);
     assert!(mean_luma(&after.image) > mean_luma(&before.image));
-    assert!(after.report.edits.exposure_stops > 0.0);
-    assert!(before.report.edits.is_identity());
+    assert!(after.report.edits.exposure > 0.0);
+    assert!(before.report.edits.is_neutral());
 }
 
 #[test]
@@ -435,13 +433,13 @@ fn an_edit_override_does_not_write_to_the_catalog() {
         .render(
             &id,
             &RenderRequest {
-                edits_override: Some(EditState { contrast: 0.9, ..EditState::identity() }),
+                edits_override: Some(EditParams { contrast: 0.9, ..EditParams::default() }),
                 ..Default::default()
             },
         )
         .unwrap();
     assert!(
-        t.library.edit(&id).unwrap().is_identity(),
+        t.library.edit(&id).unwrap().is_neutral(),
         "a slider drag must not commit; only an explicit set_edit writes"
     );
     assert!(t.library.edit_history(&id).unwrap().is_empty());
@@ -580,11 +578,10 @@ fn export_applies_stored_edits_and_crop() {
     t.library
         .set_edit(
             &id,
-            &EditState {
-                exposure_stops: 1.0,
-                crop: CropRect { x: 0.0, y: 0.0, width: 0.5, height: 0.5 },
-                crop_enabled: true,
-                ..EditState::identity()
+            &EditParams {
+                exposure: 1.0,
+                crop: Crop { x: 0.0, y: 0.0, w: 0.5, h: 0.5 },
+                ..EditParams::default()
             },
         )
         .unwrap();
@@ -594,14 +591,14 @@ fn export_applies_stored_edits_and_crop() {
         .export_photo(&id, &dest, ExportFormat::Tiff { bits: TiffDepth::Eight })
         .unwrap();
     let full = t.library.render(&id, &RenderRequest {
-        edits_override: Some(EditState {
-            exposure_stops: 1.0,
-            ..EditState::identity()
+        edits_override: Some(EditParams {
+            exposure: 1.0,
+            ..EditParams::default()
         }),
         ..Default::default()
     }).unwrap();
     assert_eq!(out.width, full.image.width() / 2, "the stored crop must apply to exports");
-    assert_eq!(out.edits.exposure_stops, 1.0);
+    assert_eq!(out.edits.exposure, 1.0);
 }
 
 #[test]
@@ -665,4 +662,66 @@ fn export_refuses_an_unknown_photo() {
         !t.dir.join("x.jpg").exists(),
         "a failed export must not leave a file behind"
     );
+}
+
+#[test]
+fn phone_changes_reach_an_open_library_and_both_exporters() {
+    use latent_app::Field;
+    use latent_sync::{protocol::Op, server_store::NewAsset, ServerStore};
+
+    let mut t = TestLibrary::new("synced-export");
+    let id = import_one(&mut t, "a.dng");
+    let asset = id.to_hex();
+    let mut endpoint = ServerStore::open(t.library.edit_store_path()).unwrap();
+    endpoint.share_asset(&NewAsset {
+        asset_id: asset.clone(), file_name: "a.dng".into(), camera: "test".into(),
+        capture_time_unix: None, preview_path: t.dir.join("a.lsp"), preview_hash: "test".into(),
+        preview_size: 1, preview_width: 128, preview_height: 96, source_width: 512, source_height: 384,
+    }).unwrap();
+    let base = t.library.edit(&id).unwrap();
+    let phone = EditParams {
+        exposure: 1.25, crop: Crop { w: 0.5, h: 0.5, ..Default::default() }, ..base
+    };
+    let seq = t.library.edit_change_seq().unwrap();
+    let op = Op {
+        asset_id: asset.clone(), op_id: latent_sync::client::random_id(), base_revision: 0,
+        changes: base.diff(&phone).into_iter().map(|f| (f.name().into(), phone.get_field(f))).collect(),
+        resolves: vec![], device_time_unix: 0,
+    };
+    assert_eq!(endpoint.apply_op("test-phone", &op).unwrap().status, "applied");
+    assert!(t.library.edit_change_seq().unwrap() > seq);
+    let state = t.library.edit_state(&id).unwrap();
+    assert_eq!((state.current, state.origin.as_str()), (phone, "test-phone"));
+    let expected = t.library.render(&id, &RenderRequest {
+        edits_override: Some(phone), precision: latent_app::DisplayPrecision::High, ..Default::default()
+    }).unwrap();
+    for (name, format) in [("view.jpg", ExportFormat::Jpeg { quality: 98 }),
+                            ("view.tif", ExportFormat::Tiff { bits: TiffDepth::Eight })] {
+        let path = t.dir.join(name);
+        let export = t.library.export_photo(&id, &path, format).unwrap();
+        assert_eq!((export.width, export.height, export.edits), (256, 192, phone));
+        let bytes = fs::read(path).unwrap();
+        if name.ends_with("tif") {
+            let offset = read_tiff_tags(&bytes).unwrap()[&273].2 as usize;
+            let rgb = expected.image.data();
+            assert_eq!(&bytes[offset..offset + rgb.len()], rgb);
+        } else {
+            assert!((decode_jpeg_luma(&bytes) - mean_luma(&expected.image)).abs() < 2.0);
+        }
+    }
+    // A desktop gesture started before the phone upload keeps the newly arrived crop.
+    let mac = EditParams { tint: 12.5, ..base };
+    t.library.set_edit_from(&id, Some(&base), &mac).unwrap();
+    let (merged, _) = endpoint.edit_state(&asset).unwrap();
+    assert_eq!(merged, EditParams { tint: 12.5, ..phone });
+    assert!(t.library.set_edit_from(&id, Some(&base), &EditParams { exposure: -0.5, ..base }).is_err());
+    let (changes, _) = endpoint.changes_since(seq).unwrap();
+    assert_eq!(EditParams::from_json(&changes[0].params).unwrap().get_field(Field::Tint), mac.get_field(Field::Tint));
+    assert_eq!(t.library.undo(&id).unwrap(), Some(phone));
+    assert_eq!(t.library.edit_state(&id).unwrap().origin, "desktop");
+
+    let original = t.photos().join("a.dng");
+    let bytes = fs::read(&original).unwrap();
+    assert!(t.library.export_photo(&id, &original, ExportFormat::Jpeg { quality: 90 }).is_err());
+    assert_eq!(fs::read(original).unwrap(), bytes);
 }

@@ -16,7 +16,7 @@
 use latent_core::error::{Error, Result};
 
 /// Schema version this build of Latent writes.
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// One schema migration.
 pub struct Migration {
@@ -149,7 +149,76 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         description: "non-destructive edits, edit history and preferences",
         sql: MIGRATION_2_SQL,
     },
+    Migration {
+        version: 3,
+        description: "edits become latent-edit/v1 JSON documents (shared with mobile and sync)",
+        sql: MIGRATION_3_SQL,
+    },
 ];
+
+/// Phase 2 reconciliation (decision 0005): the phase-2 edit rows become `latent-edit/v1`
+/// JSON documents, the same bytes the phone and the sync endpoint exchange. The normalised
+/// ±1 sliders map onto v1's ±100 range by position and exposure keeps its stops; that is a
+/// slider-position mapping, not a colorimetric one, because v1 defines temperature, tint,
+/// contrast and saturation with different maths (documented in PHASE2_REPORT.md). A crop
+/// that was parked (`crop_enabled = 0`) becomes the full frame, since v1's crop is atomic.
+/// The old columns are dropped so nothing can read a value in the old units.
+///
+/// The tables are not where edits live any more: `latent_app::Library::open` imports these
+/// documents into the edit store (`sync.sqlite`) once and deletes the rows
+/// (`docs/decisions/0006-one-edit-store.md`).
+pub static MIGRATION_3_SQL: &str = r#"
+ALTER TABLE edits ADD COLUMN doc TEXT NOT NULL DEFAULT '';
+ALTER TABLE edit_history ADD COLUMN doc TEXT NOT NULL DEFAULT '';
+
+UPDATE edits SET doc =
+    '{"schema":"latent-edit/v1",'
+    || '"exposure":' || exposure_stops
+    || ',"temperature":' || (temperature * 100.0)
+    || ',"tint":' || (tint * 100.0)
+    || ',"contrast":' || (contrast * 100.0)
+    || ',"saturation":' || (saturation * 100.0)
+    || ',"crop":' || CASE WHEN crop_enabled <> 0
+         THEN '{"x":' || crop_x || ',"y":' || crop_y
+              || ',"w":' || crop_width || ',"h":' || crop_height || '}'
+         ELSE '{"x":0.0,"y":0.0,"w":1.0,"h":1.0}' END
+    || '}';
+
+UPDATE edit_history SET doc =
+    '{"schema":"latent-edit/v1",'
+    || '"exposure":' || exposure_stops
+    || ',"temperature":' || (temperature * 100.0)
+    || ',"tint":' || (tint * 100.0)
+    || ',"contrast":' || (contrast * 100.0)
+    || ',"saturation":' || (saturation * 100.0)
+    || ',"crop":' || CASE WHEN crop_enabled <> 0
+         THEN '{"x":' || crop_x || ',"y":' || crop_y
+              || ',"w":' || crop_width || ',"h":' || crop_height || '}'
+         ELSE '{"x":0.0,"y":0.0,"w":1.0,"h":1.0}' END
+    || '}';
+
+ALTER TABLE edits DROP COLUMN exposure_stops;
+ALTER TABLE edits DROP COLUMN temperature;
+ALTER TABLE edits DROP COLUMN tint;
+ALTER TABLE edits DROP COLUMN contrast;
+ALTER TABLE edits DROP COLUMN saturation;
+ALTER TABLE edits DROP COLUMN crop_x;
+ALTER TABLE edits DROP COLUMN crop_y;
+ALTER TABLE edits DROP COLUMN crop_width;
+ALTER TABLE edits DROP COLUMN crop_height;
+ALTER TABLE edits DROP COLUMN crop_enabled;
+
+ALTER TABLE edit_history DROP COLUMN exposure_stops;
+ALTER TABLE edit_history DROP COLUMN temperature;
+ALTER TABLE edit_history DROP COLUMN tint;
+ALTER TABLE edit_history DROP COLUMN contrast;
+ALTER TABLE edit_history DROP COLUMN saturation;
+ALTER TABLE edit_history DROP COLUMN crop_x;
+ALTER TABLE edit_history DROP COLUMN crop_y;
+ALTER TABLE edit_history DROP COLUMN crop_width;
+ALTER TABLE edit_history DROP COLUMN crop_height;
+ALTER TABLE edit_history DROP COLUMN crop_enabled;
+"#;
 
 /// Phase 2: non-destructive edit state, its history, and performance preferences.
 ///

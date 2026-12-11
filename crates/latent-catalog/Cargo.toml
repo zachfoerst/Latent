@@ -9,6 +9,7 @@ description = "SQLite catalog: schema, migrations, transactional import and phot
 
 [dependencies]
 latent-core.workspace = true
+latent-edit.workspace = true
 rusqlite.workspace = true
 blake3.workspace = true
 

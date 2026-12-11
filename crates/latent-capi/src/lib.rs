@@ -32,7 +32,7 @@ use std::ptr;
 use latent_app::{
     ImportReport, Library, PhotoSummary, RenderRequest, RenderedPhoto, Thumbnail,
 };
-use latent_core::edits::EditState;
+use latent_edit::EditParams;
 use latent_catalog::SortOrder;
 use latent_color::ExposureMode;
 use latent_color::RenderIntent;
@@ -40,7 +40,7 @@ use latent_core::PhotoId;
 
 /// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
 /// against a core whose version does not match.
-pub const ABI_VERSION: i32 = 1;
+pub const ABI_VERSION: i32 = 2;
 
 /// Success.
 pub const LATENT_OK: i32 = 0;
@@ -1057,63 +1057,67 @@ pub unsafe extern "C" fn latent_library_refresh_availability(
 // Edits
 // ---------------------------------------------------------------------------
 
-/// An edit state, mirroring `latent_core::edits::EditState`.
+/// An edit state in `latent-edit/v1` units, mirroring `latent_edit::EditParams` for the
+/// shell. ABI version 2 changed the units of `temperature`..`saturation` from the phase-2
+/// normalised ±1 range to v1's ±100 slider range (temperature is now mireds relative to the
+/// as-shot balance), which is exactly the kind of change the ABI version exists for.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LatentEditState {
-    /// Exposure offset in stops.
+    /// Exposure offset in stops, -5..+5.
     pub exposure_stops: f32,
-    /// -1 cool .. +1 warm.
+    /// -100..+100; +1 moves the assumed illuminant one mired bluer (renders warmer).
     pub temperature: f32,
-    /// -1 green .. +1 magenta.
+    /// -100..+100; positive renders more magenta.
     pub tint: f32,
-    /// -1 .. +1 pivot contrast.
+    /// -100..+100 pivot contrast.
     pub contrast: f32,
-    /// -1 .. +1 saturation.
+    /// -100..+100 saturation; -100 is monochrome.
     pub saturation: f32,
-    /// Crop rectangle in image-space fractions.
+    /// Crop rectangle in oriented-frame fractions.
     pub crop_x: f32,
-    /// Crop rectangle in image-space fractions.
+    /// Crop rectangle in oriented-frame fractions.
     pub crop_y: f32,
-    /// Crop rectangle in image-space fractions.
+    /// Crop rectangle in oriented-frame fractions.
     pub crop_width: f32,
-    /// Crop rectangle in image-space fractions.
+    /// Crop rectangle in oriented-frame fractions.
     pub crop_height: f32,
-    /// Non-zero when the crop applies.
+    /// Non-zero when the crop applies (i.e. the rectangle is not the full frame).
     pub crop_enabled: i32,
 }
 
 impl LatentEditState {
-    fn to_core(self) -> EditState {
-        EditState {
-            schema_version: latent_core::edits::EDIT_SCHEMA_VERSION,
-            exposure_stops: self.exposure_stops,
+    fn to_core(self) -> EditParams {
+        EditParams {
+            exposure: self.exposure_stops,
             temperature: self.temperature,
             tint: self.tint,
             contrast: self.contrast,
             saturation: self.saturation,
-            crop: latent_core::edits::CropRect {
-                x: self.crop_x,
-                y: self.crop_y,
-                width: self.crop_width,
-                height: self.crop_height,
+            // v1's crop is atomic: "no crop" is the full frame. A shell that clears the
+            // crop says so with crop_enabled = 0, whatever rectangle it still holds.
+            crop: if self.crop_enabled != 0 {
+                latent_edit::Crop { x: self.crop_x, y: self.crop_y, w: self.crop_width, h: self.crop_height }
+            } else {
+                latent_edit::Crop::default()
             },
-            crop_enabled: self.crop_enabled != 0,
         }
+        .sanitised()
     }
 
-    fn from_core(e: &EditState) -> Self {
+    fn from_core(e: &EditParams) -> Self {
+        let e = e.sanitised();
         LatentEditState {
-            exposure_stops: e.exposure_stops,
+            exposure_stops: e.exposure,
             temperature: e.temperature,
             tint: e.tint,
             contrast: e.contrast,
             saturation: e.saturation,
             crop_x: e.crop.x,
             crop_y: e.crop.y,
-            crop_width: e.crop.width,
-            crop_height: e.crop.height,
-            crop_enabled: i32::from(e.crop_enabled),
+            crop_width: e.crop.w,
+            crop_height: e.crop.h,
+            crop_enabled: i32::from(!e.crop.is_full()),
         }
     }
 }
@@ -1164,6 +1168,7 @@ pub unsafe extern "C" fn latent_library_set_edit(
     handle: *mut c_void,
     photo_id: *const c_char,
     state: *const LatentEditState,
+    base: *const LatentEditState,
     out_revision: *mut i64,
 ) -> i32 {
     match guard("latent_library_set_edit", || {
@@ -1173,7 +1178,7 @@ pub unsafe extern "C" fn latent_library_set_edit(
         }
         let id = parse_id_arg(photo_id)?;
         let revision = lib
-            .set_edit(&id, &unsafe { *state }.to_core())
+            .set_edit_from(&id, unsafe { base.as_ref() }.map(|b| b.to_core()).as_ref(), &unsafe { *state }.to_core())
             .map_err(|e| e.to_string())?;
         if !out_revision.is_null() {
             unsafe { *out_revision = revision };
@@ -1285,6 +1290,103 @@ pub unsafe extern "C" fn latent_library_edit_position(
         Ok(()) => LATENT_OK,
         Err(code) => code,
     }
+}
+
+/// Where the applied edit state came from, for a sync-aware UI.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentEditInfo {
+    /// Applied parameters read in the same snapshot as the revision.
+    pub state: LatentEditState,
+    /// Edit-store revision now current (0 = never edited).
+    pub revision: i64,
+    /// Origin of the applied state: `desktop`, or the id of the device that made it.
+    /// Empty when the photo is unedited.
+    pub origin: [c_char; LATENT_TEXT_MAX],
+    /// Non-zero when the applied state was made on another device (a phone edit).
+    pub from_device: i32,
+}
+
+/// Revision and origin of the photo's applied edit state.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_edit_info(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out: *mut LatentEditInfo,
+) -> i32 {
+    match guard("latent_library_edit_info", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let id = parse_id_arg(photo_id)?;
+        let e = lib.edit_state(&id).map_err(|e| e.to_string())?;
+        let origin = e.origin;
+        unsafe {
+            (*out).state = LatentEditState::from_core(&e.current);
+            (*out).revision = e.revision;
+            write_fixed((*out).origin.as_mut_ptr(), LATENT_TEXT_MAX, &origin);
+            (*out).from_device = i32::from(!origin.is_empty() && origin != "desktop");
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// The edit store's change counter. It moves whenever any edit, share or conflict changes,
+/// from any process (this app, `latent-syncd` applying a phone edit). Poll it cheaply and
+/// re-read the selected photo's edits when it moves.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_edit_change_seq(handle: *mut c_void, out: *mut i64) -> i32 {
+    match guard("latent_library_edit_change_seq", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let seq = lib.edit_change_seq().map_err(|e| e.to_string())?;
+        unsafe { *out = seq };
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// As-shot colour temperature of the photo in Kelvin, from the camera's recorded white
+/// balance multipliers. [`LATENT_ABSENT`] when the file records none usable (or the light
+/// is far off the Planckian locus); the shell then labels temperature relatively.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_as_shot_kelvin(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out_kelvin: *mut f64,
+) -> i32 {
+    match guard("latent_library_as_shot_kelvin", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        match lib.as_shot_kelvin(&id).map_err(|e| e.to_string())? {
+            Some(k) => {
+                if !out_kelvin.is_null() {
+                    unsafe { *out_kelvin = k };
+                }
+                Ok(Some(()))
+            }
+            None => Ok(None),
+        }
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// The Kelvin label for a v1 temperature slider value given the as-shot temperature
+/// (display only; the parameter stays relative). See `latent_edit::wb::kelvin_label`.
+#[no_mangle]
+pub extern "C" fn latent_kelvin_label(as_shot_kelvin: f64, temperature: f64) -> f64 {
+    latent_edit::wb::kelvin_label(as_shot_kelvin, temperature)
 }
 
 // ---------------------------------------------------------------------------
@@ -1602,6 +1704,18 @@ mod tests {
     fn fixed_to_string(buf: &[c_char]) -> String {
         let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn qt_state_round_trip_preserves_fractional_wire_values_and_atomic_crop() {
+        let params = EditParams {
+            exposure: 0.1234, temperature: -53.4321, tint: 7.25, contrast: 22.5, saturation: 79.0,
+            crop: latent_edit::Crop { x: 0.12, y: 0.10, w: 0.7, h: 0.8 },
+        };
+        let mut state = LatentEditState::from_core(&params);
+        assert_eq!(state.to_core(), params);
+        state.crop_enabled = 0;
+        assert!(state.to_core().crop.is_full());
     }
 
     #[test]

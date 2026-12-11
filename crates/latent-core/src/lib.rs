@@ -8,14 +8,12 @@
 #![deny(missing_docs)]
 #![warn(clippy::all)]
 
-pub mod edits;
 pub mod error;
 pub mod hash;
 pub mod id;
 pub mod image;
 pub mod meta;
 
-pub use edits::{CropRect, EditState, EDIT_SCHEMA_VERSION};
 pub use error::{Error, Result};
 pub use hash::{hash_bytes, hash_file, ContentHash};
 pub use id::PhotoId;

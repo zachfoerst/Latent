@@ -16,7 +16,6 @@ pub mod editing;
 pub mod exporting;
 pub mod prefs;
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -36,7 +35,7 @@ use latent_render::{
 // on the catalog or decoder crates directly.
 pub use latent_catalog::{sqlite_version, ImportLogEntry as CatalogImportLogEntry, SortOrder, ENGINE_VERSION};
 pub use latent_color::display::DisplayPrecision;
-pub use latent_core::edits::{CropRect, EditState, EDIT_SCHEMA_VERSION};
+pub use latent_edit::{Crop, EditParams, Field, EDIT_SCHEMA};
 pub use latent_render::export::{ExportFormat, TiffDepth};
 pub use exporting::ExportReport;
 pub use prefs::Preferences;
@@ -330,7 +329,7 @@ pub struct RenderRequest {
     /// Edit state to apply instead of the photo's stored one. `None` means "use what is
     /// stored", which is what the detail view wants; the editing panel passes an explicit
     /// state so a slider drag does not write to the catalog on every tick.
-    pub edits_override: Option<EditState>,
+    pub edits_override: Option<EditParams>,
 }
 
 impl Default for RenderRequest {
@@ -368,7 +367,7 @@ impl RenderRequest {
             exposure_stops: self.exposure_stops,
             intent: self.intent,
             precision: self.precision,
-            edits: EditState::identity(),
+            edits: EditParams::default(),
         }
     }
 }
@@ -381,9 +380,10 @@ pub struct Library {
     /// into the [`ImportReport`] at the end of each import run.
     pending_decode_failures: Vec<ImportFailure>,
     pending_preview_failures: Vec<ImportFailure>,
-    /// Undo/redo cursors per photo. In-memory by design: the history they walk is durable,
-    /// the position within a session is not. See [`editing`].
-    edit_cursors: HashMap<PhotoId, usize>,
+    /// The edit store (`sync.sqlite`): every photo's `latent-edit/v1` state, revision
+    /// history and undo timeline, shared with `latent-syncd`. See [`editing`].
+    edit_store: latent_sync::ServerStore,
+    edit_store_path: PathBuf,
 }
 
 impl Library {
@@ -397,18 +397,47 @@ impl Library {
         asset_dir: &Path,
         display_icc: Option<Vec<u8>>,
     ) -> Result<Self> {
+        Self::open_with_edit_store(
+            catalog_path,
+            asset_dir,
+            display_icc,
+            &editing::default_edit_store_path(catalog_path),
+        )
+    }
+
+    /// [`Library::open`] with an explicit edit store (`sync.sqlite`). `latent-syncd` uses
+    /// this when its `--state` directory is not next to the catalog. Any phase-2 edits still
+    /// in the catalog are imported into the store here, once.
+    pub fn open_with_edit_store(
+        catalog_path: &Path,
+        asset_dir: &Path,
+        display_icc: Option<Vec<u8>>,
+        edit_store_path: &Path,
+    ) -> Result<Self> {
         let catalog = Catalog::open(catalog_path, asset_dir)?;
         let display = match display_icc {
             Some(icc) => DisplayProfile::from_display_icc(icc)?,
             None => DisplayProfile::srgb_fallback(),
         };
-        Ok(Library {
+        if let Some(dir) = edit_store_path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir).map_err(|e| Error::Io {
+                    path: dir.to_path_buf(),
+                    detail: e.to_string(),
+                })?;
+            }
+        }
+        let edit_store = latent_sync::ServerStore::open(edit_store_path).map_err(editing::store_err)?;
+        let mut lib = Library {
             catalog,
             display,
             pending_decode_failures: Vec::new(),
             pending_preview_failures: Vec::new(),
-            edit_cursors: HashMap::new(),
-        })
+            edit_store,
+            edit_store_path: edit_store_path.to_path_buf(),
+        };
+        lib.import_legacy_edits()?;
+        Ok(lib)
     }
 
     /// The display profile renders are aimed at, described.
@@ -654,14 +683,12 @@ impl Library {
             path,
             &latent_render::DecodeOptions::preview(),
         )?;
-        let output = latent_color::display::render_with_edits(
-            &working.image,
-            &self.display,
-            ExposureMode::Auto,
-            &EditState::identity(),
-            RenderIntent::RelativeColorimetric,
-            DisplayPrecision::Display8,
-        )?;
+        let options = latent_render::RenderOptions {
+            exposure_mode: ExposureMode::Auto,
+            precision: DisplayPrecision::Display8,
+            ..Default::default()
+        };
+        let output = latent_render::render_working(working, &self.display, &options, path)?;
         let jpeg = latent_render::export::encode_thumbnail_jpeg(
             &output.image,
             prefs.thumbnail_max_edge,
@@ -755,7 +782,7 @@ impl Library {
     /// Render a file that is not necessarily in the catalog. Used by the CLI and by tests.
     pub fn render_path(&self, path: &Path, request: &RenderRequest) -> Result<RenderedPhoto> {
         let mut options = request.to_render_options();
-        options.edits = request.edits_override.unwrap_or_else(EditState::identity);
+        options.edits = request.edits_override.unwrap_or_default();
         let RenderResult { image, report } = render(path, &self.display, &options)?;
         Ok(RenderedPhoto {
             image,
@@ -802,11 +829,13 @@ impl Library {
              display transform: {dt}\n\
              display profile: {display}\n\
              catalog: {cat}\n\
+             edit store: {edit_store}\n\
              asset directory: {assets}\n\
              schema version: {schema}\n\
              preferences: {prefs}\n\
              preview cache: {cache}\n\
              {integrity}\n",
+            edit_store = self.edit_store_path.display(),
             engine = ENGINE_VERSION,
             decoder = decoder_summary(),
             ws = latent_color::WORKING_SPACE_NAME,
@@ -1368,7 +1397,7 @@ mod tests {
         assert!(text.contains("Little CMS"), "{text}");
         assert!(text.contains("ACEScg"), "{text}");
         assert!(text.contains("integrity_check=ok"), "{text}");
-        assert!(text.contains("schema version: 2"), "{text}");
+        assert!(text.contains("schema version: 3"), "{text}");
     }
 
     #[test]

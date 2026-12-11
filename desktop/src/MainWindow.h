@@ -88,6 +88,8 @@ private:
 
     QFutureWatcher<RenderedImage> *m_watcher = nullptr;
     QString m_activePhotoId;
+    qint64 m_changeSeq = -1;
+    qint64 m_revision = 0;
 
     LatentEditState m_storedEdit{};
     /// The panel's live state, used for debounced previews and for before/after.

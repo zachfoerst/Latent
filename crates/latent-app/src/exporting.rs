@@ -14,12 +14,13 @@
 //!   the transform rendered against, read back from Little CMS, not a nominal claim.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use latent_color::display::DisplayProfile;
 use latent_color::display::DisplayPrecision;
-use latent_color::{srgb_profile_bytes, ExposureMode, RenderIntent};
-use latent_core::edits::EditState;
+use latent_color::srgb_profile_bytes;
+use latent_edit::EditParams;
 use latent_core::error::{Error, Result};
 use latent_core::PhotoId;
 use latent_render::export::{export_image, ExportFormat};
@@ -41,7 +42,7 @@ pub struct ExportReport {
     /// Pixel dimensions of the exported image, after any crop.
     pub height: u32,
     /// The edit state that was applied.
-    pub edits: EditState,
+    pub edits: EditParams,
     /// Description of the profile embedded in the file.
     pub embedded_profile: String,
     /// Precision the display transform ran at.
@@ -90,8 +91,13 @@ impl Library {
         source: &Path,
         dest: &Path,
         format: ExportFormat,
-        edits: &EditState,
+        edits: &EditParams,
     ) -> Result<ExportReport> {
+        // Reject an existing RAW even when a different catalog photo was selected or a
+        // symlink names the destination. Identification only reads the file header.
+        if dest.exists() && latent_render::identify(dest).is_ok() {
+            return Err(Error::io(dest, "the export destination is an original image"));
+        }
         let working = decode_to_working_space(source, &DecodeOptions::full_quality())?;
 
         // sRGB is the default output space (spec section 2). The profile embedded in the
@@ -102,31 +108,36 @@ impl Library {
             latent_color::ProfileSource::Explicit,
         )?;
 
-        let output = latent_color::display::render_with_edits(
-            &working.image,
-            &display,
-            ExposureMode::Auto,
-            edits,
-            RenderIntent::RelativeColorimetric,
-            DisplayPrecision::High,
-        )?;
+        let options = latent_render::RenderOptions {
+            edits: edits.sanitised(),
+            precision: DisplayPrecision::High,
+            ..Default::default()
+        };
+        let result = latent_render::render_working(working, &display, &options, source)?;
 
-        let bytes = export_image(&output.image, format, &icc)?;
+        let bytes = export_image(&result.image, format, &icc)?;
         if let Some(parent) = dest.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
                     .map_err(|e| Error::io(parent, format!("cannot create export directory: {e}")))?;
             }
         }
-        fs::write(dest, &bytes).map_err(|e| Error::io(dest, format!("cannot write export: {e}")))?;
+        let temporary = dest.with_file_name(format!(".latent-export-{}.tmp", latent_sync::client::random_id()));
+        let mut file = fs::File::create_new(&temporary).map_err(|e| Error::io(&temporary, e.to_string()))?;
+        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(err) = written.and_then(|_| fs::rename(&temporary, dest)) {
+            let _ = fs::remove_file(&temporary);
+            return Err(Error::io(dest, format!("cannot publish export: {err}")));
+        }
 
         Ok(ExportReport {
             path: dest.to_path_buf(),
             bytes: bytes.len() as u64,
             format: format.describe(),
-            width: output.image.width(),
-            height: output.image.height(),
-            edits: edits.clamped(),
+            width: result.image.width(),
+            height: result.image.height(),
+            edits: edits.sanitised(),
             embedded_profile: display.label(),
             precision: "High (16-bit linear into Little CMS)",
         })

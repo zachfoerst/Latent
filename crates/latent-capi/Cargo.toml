@@ -15,6 +15,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 latent-app.workspace = true
+latent-edit.workspace = true
 latent-color.workspace = true
 latent-catalog.workspace = true
 latent-core.workspace = true

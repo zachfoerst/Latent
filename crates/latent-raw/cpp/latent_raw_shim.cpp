@@ -121,6 +121,14 @@ typedef struct LatentRawInfo {
      * trusting this, so a wrong entry here cannot silently tint images. */
     float cam_xyz[4][3];
 
+    /* The camera's recorded white-balance multipliers (LibRaw `color.cam_mul`): the
+     * per-channel gains that make the as-shot illuminant neutral. With cam_xyz they give
+     * the as-shot illuminant's colour temperature, which is what lets a UI label the
+     * relative v1 temperature slider in Kelvin (docs/decisions/0005). has_cam_mul is 0
+     * when the file records no usable white balance. */
+    float cam_mul[4];
+    int32_t has_cam_mul;
+
     uint32_t thumb_width;
     uint32_t thumb_height;
     uint32_t thumb_format;
@@ -282,6 +290,9 @@ static void fill_info(const libraw_data_t &d, LatentRawInfo *out) {
 
     for (int i = 0; i < 4; ++i)
         for (int j = 0; j < 3; ++j) out->cam_xyz[i][j] = (float)d.color.cam_xyz[i][j];
+
+    out->has_cam_mul = d.color.cam_mul[0] > 0.0 && d.color.cam_mul[1] > 0.0 && d.color.cam_mul[2] > 0.0;
+    for (int i = 0; i < 4; ++i) out->cam_mul[i] = (float)d.color.cam_mul[i];
 
     out->thumb_width = d.thumbnail.twidth;
     out->thumb_height = d.thumbnail.theight;

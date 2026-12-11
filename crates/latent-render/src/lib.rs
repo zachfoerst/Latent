@@ -43,7 +43,7 @@ use latent_color::display::DisplayPrecision;
 use latent_color::{ExposureMode, ExposureStats, Mat3f, RenderIntent};
 use latent_core::error::{Error, Result};
 use latent_core::image::{ImageRgb8, ImageRgbF32};
-use latent_core::edits::EditState;
+use latent_edit::{EditKernel, EditParams};
 use latent_core::meta::{PreviewKind, SourceMetadata};
 use latent_raw::{DecodeReport, DecodedRaw, RawFile};
 
@@ -134,8 +134,9 @@ pub struct RenderReport {
     pub tone_stats: ToneStats,
     /// Exposure analysis, when auto exposure was used.
     pub exposure_stats: Option<ExposureStats>,
-    /// The edit state that was applied, so a render can be reproduced exactly.
-    pub edits: EditState,
+    /// The `latent-edit/v1` parameter set that was applied, so a render can be reproduced
+    /// exactly and matches what the phone would render from the same document.
+    pub edits: EditParams,
     /// Render intent handed to Little CMS.
     pub intent: RenderIntent,
     /// Whether that intent could have any visible effect against this profile, and why.
@@ -171,7 +172,8 @@ impl RenderReport {
              {decode}\n\
              working space: {ws} ({wsv})\n\
              scene-linear range before tone map: [{lo:.6}, {hi:.6}]\n\
-             {dt}: reference_white {rw:.6} ({rwsrc}) exposure {ev:+.2} stops shoulder {sh:.2}\n\
+             {dt}: reference_white {rw:.6} ({rwsrc}) shoulder {sh:.2}\n\
+             edits applied: {edits}\n\
              clipped samples: {ch} high, {cl} low ({clp:.4}% of {ts})\n\
              colour managed: intent {intent:?} to {prof} at {prec:?} precision\n\
              {intent_note}\n\
@@ -196,8 +198,8 @@ impl RenderReport {
             dt = self.display_transform,
             rw = self.tone.reference_white,
             rwsrc = if self.exposure_stats.is_some() { "auto" } else { "fixed" },
-            ev = self.tone.exposure_stops,
             sh = self.tone.shoulder_start,
+            edits = describe_params(&self.edits),
             ch = self.tone_stats.clipped_high,
             cl = self.tone_stats.clipped_low,
             clp = self.tone_stats.clipped_percent(),
@@ -236,9 +238,9 @@ pub struct RenderOptions {
     /// Numeric precision of the display transform. Interactive paths use the fast
     /// [`DisplayPrecision::Display8`]; export-quality rendering will use `High`.
     pub precision: DisplayPrecision,
-    /// The edit state to apply. Identity by default, so a render with no edits and a
-    /// render with identity edits are literally the same code path.
-    pub edits: EditState,
+    /// The `latent-edit/v1` parameters to apply. Neutral by default, so a render with no
+    /// edits and a render with identity edits are literally the same code path.
+    pub edits: EditParams,
 }
 
 impl Default for RenderOptions {
@@ -249,9 +251,39 @@ impl Default for RenderOptions {
             exposure_stops: 0.0,
             intent: RenderIntent::default(),
             precision: DisplayPrecision::default(),
-            edits: EditState::identity(),
+            edits: EditParams::default(),
         }
     }
+}
+
+/// One-line description of a `latent-edit/v1` parameter set, for reports and the CLI.
+pub fn describe_params(p: &EditParams) -> String {
+    if p.is_neutral() {
+        return "none (latent-edit/v1 identity)".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if p.exposure != 0.0 {
+        parts.push(format!("exposure {:+.2} stops", p.exposure));
+    }
+    if p.temperature != 0.0 {
+        parts.push(format!("temperature {:+.1} (mireds from as-shot)", p.temperature));
+    }
+    if p.tint != 0.0 {
+        parts.push(format!("tint {:+.1}", p.tint));
+    }
+    if p.contrast != 0.0 {
+        parts.push(format!("contrast {:+.1}", p.contrast));
+    }
+    if p.saturation != 0.0 {
+        parts.push(format!("saturation {:+.1}", p.saturation));
+    }
+    if !p.crop.is_full() {
+        parts.push(format!(
+            "crop ({:.3}, {:.3}, {:.3}×{:.3})",
+            p.crop.x, p.crop.y, p.crop.w, p.crop.h
+        ));
+    }
+    format!("latent-edit/v1: {}", parts.join(", "))
 }
 
 /// The scene-linear working-space image plus the decode report, before any display
@@ -272,6 +304,28 @@ pub struct WorkingImage {
     pub file_info: RawFileInfo,
     /// Timings for the decode and working-space stages.
     pub timings: Timings,
+}
+
+impl WorkingImage {
+    /// The as-shot colour temperature estimated from the camera's recorded WB multipliers,
+    /// or `None` when the file has none or the implied illuminant is far off the Planckian
+    /// locus. A display label for the relative v1 temperature slider; it never changes the
+    /// pixels (decision 0005, point 3).
+    pub fn as_shot_kelvin(&self) -> Option<f64> {
+        self.file_info
+            .cam_mul
+            .as_ref()
+            .and_then(|m| latent_edit::wb::as_shot_kelvin(m, &self.file_info.cam_xyz))
+    }
+}
+
+/// The as-shot colour temperature of a file, from its headers alone (no pixel decode).
+pub fn as_shot_kelvin(path: &Path) -> Result<Option<f64>> {
+    let (_, info) = identify(path)?;
+    Ok(info
+        .cam_mul
+        .as_ref()
+        .and_then(|m| latent_edit::wb::as_shot_kelvin(m, &info.cam_xyz)))
 }
 
 /// Identify a file without decoding any pixels. The cheap import-time call.
@@ -463,34 +517,36 @@ pub fn render_working(
     // space still held out-of-range values.
     let scene_range = working.image.sample_range();
 
-    // The request's exposure offset stacks on top of the edit state's exposure: the stored
-    // edit is the photographer's committed adjustment, the offset is a view-time nudge (the
-    // CLI's --exposure, a future "compare at +1 stop" control). Clamped so the sum cannot
-    // leave the documented range.
-    let mut edits = options.edits;
-    edits.exposure_stops = (edits.exposure_stops + options.exposure_stops)
-        .clamp(
-            latent_core::edits::EXPOSURE_RANGE_STOPS.0,
-            latent_core::edits::EXPOSURE_RANGE_STOPS.1,
-        );
+    // The request's exposure offset stacks on top of the stored parameters' exposure: the
+    // stored edit is the photographer's committed adjustment, the offset is a view-time
+    // nudge (the CLI's --exposure, a future "compare at +1 stop" control). Clamped so the
+    // sum cannot leave the documented v1 range.
+    let mut params = options.edits.sanitised();
+    params.exposure = (params.exposure + options.exposure_stops)
+        .clamp(latent_edit::params::EXPOSURE_RANGE.0, latent_edit::params::EXPOSURE_RANGE.1);
 
     let mut timings = working.timings;
-    let output: DisplayOutput = render_to_display_timed(
+    let t = Instant::now();
+    let output = render_scene_with_edits(
         &working.image,
         display,
+        &params,
         options.exposure_mode,
-        &edits,
         options.intent,
         options.precision,
-        &mut timings,
     )?;
+    // The edit kernel, the shoulder and the Little CMS transform are fused per band (that
+    // fusion is what avoids a full-size intermediate buffer), so report the combined span
+    // rather than inventing a split that was never measured.
+    timings.tone_map = t.elapsed();
+    timings.colour_manage = Duration::ZERO;
     timings.total = timings.sum();
 
     let report = RenderReport {
         path: path.to_path_buf(),
         metadata: working.metadata,
         decode: working.decode_report,
-        edits: options.edits.clamped(),
+        edits: params,
         provenance: PreviewKind::LatentRender,
         working_space: WORKING_SPACE_NAME,
         working_space_version: WORKING_SPACE_VERSION,
@@ -514,38 +570,74 @@ pub fn render_working(
     })
 }
 
-/// The same stages as `latent_color::render_to_display`, with timers between them.
+/// Render a scene-linear working-space image with a `latent-edit/v1` parameter set to
+/// display-referred 8-bit RGB through Little CMS.
 ///
-/// This does not reimplement the colour pipeline: it calls the same
-/// [`resolve_reference_white`](latent_color::display::resolve_reference_white) and
-/// [`render_with_tone`](latent_color::display::render_with_tone) that the composed helper
-/// uses, so there is one implementation and the timing split cannot make it diverge.
-/// `tests/` asserts the composed and timed paths agree byte for byte.
-fn render_to_display_timed(
-    scene_linear: &ImageRgbF32,
+/// This is the desktop's one edit renderer (decision 0005, point 2): crop, then
+/// [`latent_edit::EditKernel`] (white balance, exposure, contrast, saturation and the shared
+/// phase-1 shoulder, the same code the phone runs), then the Little CMS display or output
+/// profile transform, band by band. Exposure 0 means the auto reference white measured on
+/// the **full** frame before cropping, as on the phone.
+pub fn render_scene_with_edits(
+    image: &ImageRgbF32,
     display: &DisplayProfile,
-    mode: ExposureMode,
-    edits: &EditState,
+    params: &EditParams,
+    exposure_mode: ExposureMode,
     intent: RenderIntent,
-    options_precision: DisplayPrecision,
-    timings: &mut Timings,
+    precision: DisplayPrecision,
 ) -> Result<DisplayOutput> {
-    // The tone curve, the adjustments and the Little CMS transform are fused inside
-    // `render_with_edits` because that fusion is what lets the colour management run on
-    // bands instead of on a full-size buffer. Report the combined span rather than
-    // inventing a split that was never measured.
-    let t = Instant::now();
-    let output = latent_color::display::render_with_edits(
-        scene_linear,
-        display,
-        mode,
-        edits,
+    let params = params.sanitised();
+    let (exposure_stats, reference_white) =
+        latent_color::display::resolve_reference_white(image, exposure_mode);
+    let (src_w, src_h) = (image.width(), image.height());
+    let (out_w, out_h) = latent_edit::render::output_size(src_w, src_h, &params, src_w, src_h);
+    // Crop at full resolution is an exact pixel copy of the crop rectangle (rounded to whole
+    // pixels the same way `output_size` rounds it), never a resample: a 1:1 box filter over
+    // a fractional origin would average neighbouring pixels and soften every export.
+    let cropped: Option<Vec<f32>> = if params.crop.is_full() || src_w == 0 || src_h == 0 {
+        None
+    } else {
+        let c = params.crop;
+        let x0 = ((c.x * src_w as f32).round() as u32).min(src_w - out_w);
+        let y0 = ((c.y * src_h as f32).round() as u32).min(src_h - out_h);
+        let mut buf = Vec::with_capacity(out_w as usize * out_h as usize * 3);
+        let data = image.data();
+        for y in y0..y0 + out_h {
+            let start = (y as usize * src_w as usize + x0 as usize) * 3;
+            buf.extend_from_slice(&data[start..start + out_w as usize * 3]);
+        }
+        Some(buf)
+    };
+    let scene: &[f32] = cropped.as_deref().unwrap_or(image.data());
+    let (out_w, out_h) = if cropped.is_some() { (out_w, out_h) } else { (src_w, src_h) };
+    let kernel = EditKernel::new(&params, reference_white);
+    let mut out = ImageRgb8::new(out_w, out_h);
+    let tone_stats = if out_w == 0 || out_h == 0 {
+        ToneStats::default()
+    } else {
+        let mut scratch: Vec<f32> = Vec::with_capacity(out_w as usize * 3);
+        latent_color::display::render_bands_with(
+            scene,
+            out_w,
+            out_h,
+            display,
+            intent,
+            precision,
+            &mut out,
+            |row| kernel.process_row(row, &mut scratch),
+        )?
+    };
+    Ok(DisplayOutput {
+        image: out,
+        tone: DisplayTransform { exposure_stops: params.exposure, reference_white, ..Default::default() },
+        tone_stats,
+        exposure_stats,
         intent,
-        options_precision,
-    )?;
-    timings.tone_map = t.elapsed();
-    timings.colour_manage = Duration::ZERO;
-    Ok(output)
+        profile_label: display.label(),
+        intent_note: display.intent_note(),
+        precision,
+        working_space_version: WORKING_SPACE_VERSION,
+    })
 }
 
 /// An extracted embedded camera preview, with its provenance attached.
@@ -718,10 +810,10 @@ mod tests {
     }
 
     #[test]
-    fn the_composed_and_split_display_paths_agree() {
-        // `render_to_display_timed` duplicates the composition in
-        // `latent_color::render_to_display` so the stages can be timed. If they drift, the
-        // UI and the CLI would render the same file differently.
+    fn identity_edits_render_like_the_phase1_display_path() {
+        // With neutral latent-edit/v1 parameters the EditKernel reduces to the phase-1
+        // exposure gain and shoulder, so the one desktop renderer must agree with the
+        // phase-1 composed path (`render_to_display`) to within a level of f32 rounding.
         let scene = {
             let mut img = ImageRgbF32::new(16, 16);
             for (i, px) in img.data_mut().chunks_exact_mut(3).enumerate() {
@@ -731,32 +823,57 @@ mod tests {
             img
         };
         let display = DisplayProfile::srgb_fallback();
+        for precision in [DisplayPrecision::Display8, DisplayPrecision::High] {
+            let phase1 = latent_color::display::render_to_display(
+                &scene,
+                &display,
+                ExposureMode::Auto,
+                0.0,
+                RenderIntent::RelativeColorimetric,
+                precision,
+            )
+            .unwrap();
+            let v1 = render_scene_with_edits(
+                &scene,
+                &display,
+                &EditParams::default(),
+                ExposureMode::Auto,
+                RenderIntent::RelativeColorimetric,
+                precision,
+            )
+            .unwrap();
+            let worst = phase1
+                .image
+                .data()
+                .iter()
+                .zip(v1.image.data())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(worst <= 1, "{precision:?}: worst difference {worst} levels");
+            assert_eq!(phase1.tone.reference_white, v1.tone.reference_white);
+        }
+    }
 
-        let direct = latent_color::display::render_with_edits(
-            &scene,
-            &display,
-            ExposureMode::Auto,
-            &latent_core::edits::EditState::identity(),
-            RenderIntent::RelativeColorimetric,
-            DisplayPrecision::Display8,
-        )
-        .unwrap();
-
-        let mut timings = Timings::default();
-        let timed = render_to_display_timed(
-            &scene,
-            &display,
-            ExposureMode::Auto,
-            &latent_core::edits::EditState::identity(),
-            RenderIntent::RelativeColorimetric,
-            DisplayPrecision::Display8,
-            &mut timings,
-        )
-        .unwrap();
-
-        assert_eq!(direct.image, timed.image, "the two display paths disagree");
-        assert_eq!(direct.tone, timed.tone);
-        assert_eq!(direct.tone_stats, timed.tone_stats);
+    #[test]
+    fn crop_is_an_exact_pixel_copy_at_full_resolution() {
+        let mut scene = ImageRgbF32::new(10, 8);
+        for (i, px) in scene.data_mut().chunks_exact_mut(3).enumerate() {
+            let v = 0.01 + (i % 10) as f32 * 0.02 + (i / 10) as f32 * 0.001;
+            px.copy_from_slice(&[v, v, v]);
+        }
+        let display = DisplayProfile::srgb_fallback();
+        let full = render_scene_with_edits(&scene, &display, &EditParams::default(), ExposureMode::Fixed(1.0), RenderIntent::RelativeColorimetric, DisplayPrecision::High).unwrap();
+        let p = EditParams { crop: latent_edit::Crop { x: 0.3, y: 0.25, w: 0.5, h: 0.5 }, ..Default::default() };
+        let crop = render_scene_with_edits(&scene, &display, &p, ExposureMode::Fixed(1.0), RenderIntent::RelativeColorimetric, DisplayPrecision::High).unwrap();
+        assert_eq!((crop.image.width(), crop.image.height()), (5, 4));
+        for y in 0..4usize {
+            for x in 0..5usize {
+                let c = (y * 5 + x) * 3;
+                let f = ((y + 2) * 10 + x + 3) * 3;
+                assert_eq!(&crop.image.data()[c..c + 3], &full.image.data()[f..f + 3], "pixel {x},{y}");
+            }
+        }
     }
 
     #[test]

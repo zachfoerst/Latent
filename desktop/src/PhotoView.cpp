@@ -122,50 +122,19 @@ void PhotoView::setCropMode(bool on) {
     update();
 }
 
-void PhotoView::setCropRect(const QRectF &normalized) {
-    m_cropNorm = normalized;
-    update();
-}
-
 QPointF PhotoView::toImageSpace(const QPointF &widgetPos) const {
     return m_topLeft + widgetPos / m_zoom;
 }
 
 void PhotoView::drawCropOverlay(QPainter &p) {
-    const QRectF img = imageRect();
-    if (m_cropDragging && m_cropDrag.isValid()) {
-        p.setBrush(QColor(0, 0, 0, 110));
-        p.setPen(Qt::NoPen);
-        QRectF full = QRectF(rect());
-        p.drawRect(full);
-        p.setCompositionMode(QPainter::CompositionMode_Clear);
-        p.drawRect(QRectF(m_cropDrag));
-        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
-        p.setPen(QPen(QColor(240, 200, 60), 2));
-        p.setBrush(Qt::NoBrush);
-        p.drawRect(m_cropDrag);
-        return;
-    }
-    if (!m_cropNorm.isValid() || m_cropNorm.isEmpty() || m_image.isNull()) {
-        return;
-    }
-    const QRectF crop(img.x() + m_cropNorm.x() * img.width(),
-                      img.y() + m_cropNorm.y() * img.height(),
-                      m_cropNorm.width() * img.width(), m_cropNorm.height() * img.height());
-    p.setBrush(QColor(0, 0, 0, 120));
-    p.setPen(Qt::NoPen);
-    QRectF top(img.x(), img.y(), img.width(), crop.y() - img.y());
-    QRectF bottom(crop.x(), crop.bottom(), crop.width(), img.bottom() - crop.bottom());
-    QRectF left(img.x(), crop.y(), crop.x() - img.x(), crop.height());
-    QRectF right(crop.right(), crop.y(), img.right() - crop.right(), crop.height());
-    for (const QRectF &r : {top, bottom, left, right}) {
-        if (r.isValid() && !r.isEmpty()) {
-            p.drawRect(r);
-        }
-    }
+    if (!m_cropDragging || !m_cropDrag.isValid()) return;
+    p.save();
+    p.setClipRegion(QRegion(rect()).subtracted(QRegion(m_cropDrag)));
+    p.fillRect(rect(), QColor(0, 0, 0, 110));
+    p.restore();
     p.setPen(QPen(QColor(240, 200, 60), 2));
     p.setBrush(Qt::NoBrush);
-    p.drawRect(crop);
+    p.drawRect(m_cropDrag);
 }
 
 void PhotoView::zoomBy(double factor) {

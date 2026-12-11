@@ -5,8 +5,8 @@
 //! 2. A render of a smart preview (decoded → half-float → encoded → decoded) agrees with a
 //!    render of the full-resolution original with the same edits, at the same output size.
 
-use latent_color::display::{render_with_tone, DisplayProfile};
-use latent_color::{DisplayTransform, RenderIntent};
+use latent_color::display::{DisplayPrecision, DisplayProfile};
+use latent_color::{ExposureMode, RenderIntent};
 use latent_dng_fixture::{write_dng, FixtureSpec, Pattern};
 use latent_edit::{Crop, EditParams, OutputSpace, SceneImage};
 use latent_render::{decode_to_working_space, DecodeOptions};
@@ -41,12 +41,16 @@ fn ios_output_encoding_matches_little_cms_srgb() {
     let w = decode_to_working_space(&path, &DecodeOptions::full_quality()).unwrap();
     let rw = latent_color::exposure::analyse_default(&w.image).reference_white;
     for ev in [0.0f32, 1.0, -1.5] {
-        // Desktop path: shared tone curve, then Little CMS to sRGB.
-        let tone = DisplayTransform { exposure_stops: ev, reference_white: rw, ..Default::default() };
-        let (desktop, _) = render_with_tone(&w.image, &DisplayProfile::srgb_fallback(), tone, RenderIntent::RelativeColorimetric).unwrap();
-        // iOS path: latent-edit renderer, matrix + OETF.
+        let params = EditParams {
+            exposure: ev, temperature: 18.0, tint: -7.5, contrast: 12.0, saturation: 24.0,
+            crop: Crop { x: 0.25, y: 0.25, w: 0.5, h: 0.5 },
+        };
+        let desktop = latent_render::render_scene_with_edits(
+            &w.image, &DisplayProfile::srgb_fallback(), &params, ExposureMode::Auto,
+            RenderIntent::RelativeColorimetric, DisplayPrecision::High,
+        ).unwrap().image;
         let scene = SceneImage { width: w.image.width(), height: w.image.height(), data: w.image.data(), reference_white: rw };
-        let mobile = latent_edit::render(&scene, &EditParams { exposure: ev, ..Default::default() }, 10_000, 10_000, OutputSpace::Srgb);
+        let mobile = latent_edit::render(&scene, &params, 10_000, 10_000, OutputSpace::Srgb);
         assert_eq!((mobile.width, mobile.height), (desktop.width(), desktop.height()));
         let (worst, mean) = max_diff(&mobile.rgba, desktop.data());
         println!("ev {ev:+}: worst {worst} levels, mean {mean:.4}");

@@ -55,6 +55,20 @@ MainWindow::MainWindow(const QString &catalogPath, const QString &assetDir,
 
     buildUi();
     buildActions();
+    auto *syncTimer = new QTimer(this);
+    connect(syncTimer, &QTimer::timeout, this, [this] {
+        if (m_activePhotoId.isEmpty() || m_useOverride) return;
+        const auto seq = m_core.editChangeSeq();
+        if (seq < 0 || seq == m_changeSeq) return;
+        LatentEditInfo info{};
+        if (!m_core.editInfo(m_activePhotoId, &info, nullptr)) return;
+        m_changeSeq = seq;
+        if (info.revision != m_revision) {
+            loadStoredEdit();
+            renderSelected(false, false);
+        }
+    });
+    syncTimer->start(750);
     reloadGrid();
 
     setWindowTitle(QStringLiteral("Latent — %1").arg(versionString()));
@@ -146,7 +160,6 @@ void MainWindow::buildUi() {
     connect(m_panel, &EditPanel::cropCleared, this, [this] {
         m_view->setCropMode(false);
         m_panel->setCropModeChecked(false);
-        m_view->setCropRect(QRectF());
     });
 }
 
@@ -243,7 +256,6 @@ void MainWindow::reloadGrid() {
         const QModelIndex first = m_model->index(0, 0);
         m_grid->setCurrentIndex(first);
         m_grid->scrollTo(first);
-        onSelectionChanged();
     }
 }
 
@@ -333,6 +345,7 @@ void MainWindow::onSelectionChanged() {
     m_previewDebounce->stop();
     const QModelIndex index = selected.first();
     m_activePhotoId = index.data(PhotoIdRole).toString();
+    m_panel->setAsShotKelvin(m_core.asShotKelvin(m_activePhotoId));
     const QString provenance = index.data(ProvenanceRole).toString();
     m_report->setPlainText(QStringLiteral("Grid tile provenance: %1\n\n%2")
                                .arg(provenance,
@@ -349,14 +362,19 @@ void MainWindow::loadStoredEdit() {
         m_panel->setPhotoLoaded(false);
         return;
     }
-    LatentEditState state{};
-    QString error;
-    if (!m_core.edit(m_activePhotoId, &state, &error)) {
-        setStatus(QStringLiteral("Could not read stored adjustments: %1").arg(error));
-        state = LatentEditState{};
+    LatentEditInfo info{};
+    if (m_core.editInfo(m_activePhotoId, &info, nullptr)) {
+        m_revision = info.revision;
+        m_panel->setSyncInfo(info.revision == 0 ? QString() :
+            tr("Revision %1 · %2").arg(info.revision).arg(info.from_device
+                ? tr("Synced from device %1").arg(QString::fromUtf8(info.origin))
+                : tr("Edited on Mac")));
+        m_panel->setPhotoLoaded(true);
+        applyEditState(info.state);
+    } else {
+        m_panel->setPhotoLoaded(false);
+        setStatus(tr("Could not read stored adjustments"));
     }
-    m_panel->setPhotoLoaded(true);
-    applyEditState(state);
 }
 
 void MainWindow::applyEditState(const LatentEditState &state) {
@@ -364,10 +382,6 @@ void MainWindow::applyEditState(const LatentEditState &state) {
     m_overrideEdit = state;
     m_useOverride = false;
     m_panel->setState(state);
-    m_view->setCropRect(state.crop_enabled != 0
-                            ? QRectF(state.crop_x, state.crop_y, state.crop_width,
-                                     state.crop_height)
-                            : QRectF());
     refreshEditPosition();
 }
 
@@ -487,13 +501,13 @@ void MainWindow::onEditStateChanged(const LatentEditState &state, bool committed
     m_previewDebounce->stop();
     qint64 revision = 0;
     QString error;
-    if (!m_core.setEdit(m_activePhotoId, state, &revision, &error)) {
+    if (!m_core.setEdit(m_activePhotoId, state, m_storedEdit, &revision, &error)) {
+        loadStoredEdit();
+        renderSelected(false, false);
         setStatus(QStringLiteral("Could not save adjustments: %1").arg(error));
         return;
     }
-    m_storedEdit = state;
-    m_useOverride = false;
-    refreshEditPosition();
+    loadStoredEdit();
     renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
     setStatus(QStringLiteral("Adjustments saved as revision %1 for %2")
                   .arg(revision)
@@ -521,7 +535,7 @@ void MainWindow::onResetEdit() {
     if (!m_core.edit(m_activePhotoId, &state, &error)) {
         state = LatentEditState{};
     }
-    applyEditState(state);
+    loadStoredEdit();
     renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
     setStatus(QStringLiteral("Adjustments reset (revision %1)").arg(revision));
 }
@@ -542,7 +556,7 @@ void MainWindow::onUndo() {
         setStatus(QStringLiteral("Nothing to undo for %1").arg(m_activePhotoId.left(12)));
         return;
     }
-    applyEditState(state);
+    loadStoredEdit();
     renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
     setStatus(QStringLiteral("Undid one adjustment revision for %1")
                   .arg(m_activePhotoId.left(12)));
@@ -564,7 +578,7 @@ void MainWindow::onRedo() {
         setStatus(QStringLiteral("Nothing to redo for %1").arg(m_activePhotoId.left(12)));
         return;
     }
-    applyEditState(state);
+    loadStoredEdit();
     renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
     setStatus(QStringLiteral("Redid one adjustment revision for %1")
                   .arg(m_activePhotoId.left(12)));
@@ -610,14 +624,13 @@ void MainWindow::onCropCommitted(const QRectF &normalized) {
     }
     LatentEditState state = m_panel->state();
     state.crop_enabled = 1;
-    state.crop_x = static_cast<float>(normalized.x());
-    state.crop_y = static_cast<float>(normalized.y());
-    state.crop_width = static_cast<float>(normalized.width());
-    state.crop_height = static_cast<float>(normalized.height());
+    state.crop_x += state.crop_width * static_cast<float>(normalized.x());
+    state.crop_y += state.crop_height * static_cast<float>(normalized.y());
+    state.crop_width *= static_cast<float>(normalized.width());
+    state.crop_height *= static_cast<float>(normalized.height());
     m_panel->setState(state);
     m_panel->setCropModeChecked(false);
     m_view->setCropMode(false);
-    m_view->setCropRect(normalized);
     onEditStateChanged(state, /*committed=*/true);
 }
 

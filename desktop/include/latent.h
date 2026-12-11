@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 /* ABI version. Must match LATENT_ABI_VERSION checked by the shell at startup. */
-#define LATENT_ABI_VERSION 1
+#define LATENT_ABI_VERSION 2
 
 /* Status codes. */
 #define LATENT_OK 0
@@ -101,6 +101,10 @@ typedef struct LatentPhotoSummary {
     int32_t raw_bits;
 } LatentPhotoSummary;
 
+/* latent-edit/v1 units (ABI 2): exposure in stops -5..+5; temperature, tint, contrast and
+ * saturation -100..+100 (temperature = mireds relative to the as-shot balance, + warmer;
+ * tint + more magenta; saturation -100 = monochrome). Crop in fractions of the oriented
+ * frame; crop_enabled = 0 means the full frame. */
 typedef struct LatentEditState {
     float exposure_stops;
     float temperature;
@@ -120,6 +124,13 @@ typedef struct LatentEditPosition {
     int32_t can_undo;
     int32_t can_redo;
 } LatentEditPosition;
+
+typedef struct LatentEditInfo {
+    LatentEditState state;
+    int64_t revision;              /* edit-store revision now current; 0 = never edited */
+    char origin[LATENT_TEXT_MAX];  /* "desktop", a device id, or "" when unedited */
+    int32_t from_device;           /* non-zero when the applied state came from a phone */
+} LatentEditInfo;
 
 typedef struct LatentRenderRequest {
     int32_t preview_quality;
@@ -210,11 +221,17 @@ void latent_render_free(void *render);
 /* ---- edits ---- */
 int32_t latent_library_edit(void *handle, const char *photo_id, LatentEditState *out);
 int32_t latent_library_set_edit(void *handle, const char *photo_id,
-                                const LatentEditState *state, int64_t *out_revision);
+                                const LatentEditState *state, const LatentEditState *base, int64_t *out_revision);
 int32_t latent_library_reset_edit(void *handle, const char *photo_id, int64_t *out_revision);
 int32_t latent_library_undo(void *handle, const char *photo_id, LatentEditState *out);
 int32_t latent_library_redo(void *handle, const char *photo_id, LatentEditState *out);
 int32_t latent_library_edit_position(void *handle, const char *photo_id, LatentEditPosition *out);
+int32_t latent_library_edit_info(void *handle, const char *photo_id, LatentEditInfo *out);
+/* Moves whenever any edit changes in the shared edit store, from any process. */
+int32_t latent_library_edit_change_seq(void *handle, int64_t *out);
+/* LATENT_ABSENT when the file records no usable as-shot white balance. */
+int32_t latent_library_as_shot_kelvin(void *handle, const char *photo_id, double *out_kelvin);
+double latent_kelvin_label(double as_shot_kelvin, double temperature);
 
 /* ---- export ---- */
 #define LATENT_EXPORT_JPEG 0

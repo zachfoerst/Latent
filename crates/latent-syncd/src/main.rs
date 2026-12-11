@@ -59,6 +59,7 @@ fn main() -> ExitCode {
     };
     if let Some(v) = take(&mut args, "--catalog") {
         paths.catalog = PathBuf::from(v);
+        paths.state = latent_app::editing::default_sync_dir(&paths.catalog);
     }
     if let Some(v) = take(&mut args, "--assets") {
         paths.assets = PathBuf::from(v);
@@ -96,7 +97,7 @@ fn identity(p: &Paths) -> Result<Identity, String> {
 }
 
 fn library(p: &Paths) -> Result<latent_app::Library, String> {
-    latent_app::Library::open(&p.catalog, &p.assets, None).map_err(|e| e.to_string())
+    latent_app::Library::open_with_edit_store(&p.catalog, &p.assets, None, &p.store()).map_err(|e| e.to_string())
 }
 
 fn asset_id(s: &ServerStore, needle: &str) -> Result<String, String> {

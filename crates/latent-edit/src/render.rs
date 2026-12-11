@@ -27,7 +27,7 @@ use crate::params::EditParams;
 use crate::wb::wb_matrix_f32;
 use latent_color::{
     acescg_luma, acescg_to_xyz, bradford_cat, rgb_to_xyz_from_primaries, srgb_to_xyz, DisplayTransform,
-    Mat3f, ACES_D60_XYZ, D65_XYZ,
+    Mat3f, ToneStats, ACES_D60_XYZ, D65_XYZ,
 };
 
 /// Identity of this renderer, recorded with exports and in render reports.
@@ -126,7 +126,9 @@ impl EditKernel {
     }
 
     /// Scene-linear AP1 in → display-linear AP1 (0..1) out, in place on a row of RGB.
-    pub fn process_row(&self, row: &mut [f32], scratch: &mut Vec<f32>) {
+    /// Returns the shoulder/clamp statistics for the row, so a caller that bands its
+    /// Little CMS transform can still report what clipped.
+    pub fn process_row(&self, row: &mut [f32], scratch: &mut Vec<f32>) -> ToneStats {
         let l = self.luma;
         for px in row.chunks_exact_mut(3) {
             let mut p = self.wb.transform([px[0], px[1], px[2]]);
@@ -153,7 +155,7 @@ impl EditKernel {
         }
         scratch.clear();
         scratch.extend_from_slice(row);
-        self.tone.apply_slice(scratch, row);
+        self.tone.apply_slice(scratch, row)
     }
 }
 

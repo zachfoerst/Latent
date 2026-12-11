@@ -1,4 +1,7 @@
 #include "EditPanel.h"
+#include "LatentCore.h"
+
+#include <cmath>
 
 #include <QGridLayout>
 #include <QLabel>
@@ -10,9 +13,9 @@
 namespace latent {
 
 namespace {
-// Slider resolution: 1/100 of a stop and 1/100 of a normalised parameter, which is finer
-// than any of these controls can meaningfully be set by hand and coarse enough that a drag
-// produces a manageable number of preview renders.
+// Slider resolution: 1/100 of a stop for exposure, and one latent-edit/v1 unit (-100..+100)
+// for the others, which is exactly the shared model's slider range: the value the panel
+// shows is the value the phone shows for the same document.
 constexpr int kExposureMax = 500;
 constexpr int kParamMax = 100;
 }  // namespace
@@ -29,18 +32,18 @@ EditPanel::EditPanel(QWidget *parent) : QWidget(parent) {
         slider->setPageStep(max / 5);
         slider->setTickInterval(max / 2);
         slider->setTickPosition(QSlider::TicksBelow);
-        label = new QLabel(QStringLiteral("0.00"), this);
-        label->setMinimumWidth(56);
+        label = new QLabel(QStringLiteral("0"), this);
+        label->setMinimumWidth(72);
         label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         layout->addWidget(title, row, 0);
         layout->addWidget(slider, row, 1);
         layout->addWidget(label, row, 2);
-        connect(slider, &QSlider::valueChanged, this, [this](int) {
+        connect(slider, &QSlider::valueChanged, this, [this, slider](int) {
             if (m_loading) {
                 return;
             }
             refreshLabels();
-            emitChanged(/*committed=*/false);
+            emitChanged(!slider->isSliderDown());
         });
         connect(slider, &QSlider::sliderReleased, this, [this] {
             if (!m_loading) {
@@ -55,6 +58,11 @@ EditPanel::EditPanel(QWidget *parent) : QWidget(parent) {
     addSlider(tr("Tint"), m_tint, m_tintLabel, kParamMax);
     addSlider(tr("Contrast"), m_contrast, m_contrastLabel, kParamMax);
     addSlider(tr("Saturation"), m_saturation, m_saturationLabel, kParamMax);
+
+    m_wbNote = new QLabel(this);
+    m_wbNote->setWordWrap(true);
+    m_wbNote->setStyleSheet(QStringLiteral("color: #8a8f98;"));
+    layout->addWidget(m_wbNote, row++, 0, 1, 3);
 
     m_cropLabel = new QLabel(tr("Crop: none"), this);
     m_cropLabel->setWordWrap(true);
@@ -90,6 +98,10 @@ EditPanel::EditPanel(QWidget *parent) : QWidget(parent) {
     connect(m_cropClear, &QPushButton::clicked, this, [this] {
         LatentEditState s = state();
         s.crop_enabled = 0;
+        s.crop_x = 0.0f;
+        s.crop_y = 0.0f;
+        s.crop_width = 1.0f;
+        s.crop_height = 1.0f;
         setState(s);
         emit cropCleared();
         emitChanged(/*committed=*/true);
@@ -103,21 +115,44 @@ EditPanel::EditPanel(QWidget *parent) : QWidget(parent) {
     note->setWordWrap(true);
     note->setStyleSheet(QStringLiteral("color: #8a8f98;"));
     layout->addWidget(note, row++, 0, 1, 3);
+
+    m_syncLabel = new QLabel(this);
+    m_syncLabel->setWordWrap(true);
+    layout->addWidget(m_syncLabel, row++, 0, 1, 3);
     layout->setRowStretch(row, 1);
 
-    setState(LatentEditState{});
+    LatentEditState initial{};
+    initial.crop_width = 1.0f;
+    initial.crop_height = 1.0f;
+    setState(initial);
+    setAsShotKelvin(0.0);
     setPhotoLoaded(false);
 }
 
-int EditPanel::sliderFor(float normalized) const {
-    return qBound(-kParamMax, static_cast<int>(std::lround(normalized * kParamMax)), kParamMax);
+int EditPanel::sliderFor(float value) const {
+    return qBound(-kParamMax, static_cast<int>(std::lround(value)), kParamMax);
 }
 
-float EditPanel::valueOf(const QSlider *s) const {
-    return static_cast<float>(s->value()) / kParamMax;
+float EditPanel::valueOf(const QSlider *s) const { return static_cast<float>(s->value()); }
+
+void EditPanel::setAsShotKelvin(double kelvin) {
+    m_asShotKelvin = kelvin;
+    if (kelvin > 0.0) {
+        m_wbNote->setText(tr("As shot ≈ %1 K (from the camera's white-balance multipliers). "
+                             "Temperature moves the assumed light in mireds; the Kelvin "
+                             "figure is a label, the stored value stays relative.")
+                              .arg(std::lround(kelvin / 10.0) * 10));
+    } else {
+        m_wbNote->setText(tr("This file records no usable as-shot white balance, so "
+                             "temperature is shown in mireds relative to as shot."));
+    }
+    refreshLabels();
 }
+
+void EditPanel::setSyncInfo(const QString &text) { m_syncLabel->setText(text); }
 
 void EditPanel::setState(const LatentEditState &state) {
+    m_loadedState = state;
     m_loading = true;
     m_exposure->setValue(qBound(-kExposureMax,
                                 static_cast<int>(std::lround(state.exposure_stops * 100.0f)),
@@ -146,11 +181,16 @@ void EditPanel::setState(const LatentEditState &state) {
 
 LatentEditState EditPanel::state() const {
     LatentEditState s{};
-    s.exposure_stops = static_cast<float>(m_exposure->value()) / 100.0f;
-    s.temperature = valueOf(m_temperature);
-    s.tint = valueOf(m_tint);
-    s.contrast = valueOf(m_contrast);
-    s.saturation = valueOf(m_saturation);
+    s.exposure_stops = m_exposure->value() == std::lround(m_loadedState.exposure_stops * 100)
+        ? m_loadedState.exposure_stops : static_cast<float>(m_exposure->value()) / 100.0f;
+    s.temperature = sliderFor(m_loadedState.temperature) == m_temperature->value()
+        ? m_loadedState.temperature : valueOf(m_temperature);
+    s.tint = sliderFor(m_loadedState.tint) == m_tint->value()
+        ? m_loadedState.tint : valueOf(m_tint);
+    s.contrast = sliderFor(m_loadedState.contrast) == m_contrast->value()
+        ? m_loadedState.contrast : valueOf(m_contrast);
+    s.saturation = sliderFor(m_loadedState.saturation) == m_saturation->value()
+        ? m_loadedState.saturation : valueOf(m_saturation);
     // The crop rectangle is owned by the window (it comes from a drag on the image); the
     // panel only reports whether it is enabled, via the label state it was given.
     s.crop_enabled = m_cropEnabled ? 1 : 0;
@@ -163,10 +203,17 @@ LatentEditState EditPanel::state() const {
 
 void EditPanel::refreshLabels() {
     m_exposureLabel->setText(QStringLiteral("%1 EV").arg(m_exposure->value() / 100.0, 0, 'f', 2));
-    m_temperatureLabel->setText(QStringLiteral("%1").arg(valueOf(m_temperature), 0, 'f', 2));
-    m_tintLabel->setText(QStringLiteral("%1").arg(valueOf(m_tint), 0, 'f', 2));
-    m_contrastLabel->setText(QStringLiteral("%1").arg(valueOf(m_contrast), 0, 'f', 2));
-    m_saturationLabel->setText(QStringLiteral("%1").arg(valueOf(m_saturation), 0, 'f', 2));
+    const int t = m_temperature->value();
+    if (m_asShotKelvin > 0.0) {
+        const double k = kelvinLabel(m_asShotKelvin, t);
+        m_temperatureLabel->setText(QStringLiteral("%1 K").arg(std::lround(k / 10.0) * 10));
+    } else {
+        m_temperatureLabel->setText(QStringLiteral("%1%2 mired").arg(t > 0 ? "+" : "").arg(t));
+    }
+    auto signedInt = [](int v) { return QStringLiteral("%1%2").arg(v > 0 ? "+" : "").arg(v); };
+    m_tintLabel->setText(signedInt(m_tint->value()));
+    m_contrastLabel->setText(signedInt(m_contrast->value()));
+    m_saturationLabel->setText(signedInt(m_saturation->value()));
 }
 
 void EditPanel::emitChanged(bool committed) { emit stateChanged(state(), committed); }

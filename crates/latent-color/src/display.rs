@@ -6,7 +6,7 @@
 //! behaviour, which is what spec section 10 means by matching appearance under matched
 //! profiles.
 
-use latent_core::error::Result;
+use latent_core::error::{Error, Result};
 use latent_core::image::{ImageRgb8, ImageRgbF32};
 
 use crate::cms::{IccProfile, PixelFormat, ProfileSource, RenderIntent, Transform};
@@ -255,104 +255,53 @@ pub fn render_with_tone(
         return Ok((image, ToneStats::default()));
     }
 
-    let stats = match precision {
-        DisplayPrecision::Display8 => render_bands(
-            scene_linear,
-            display,
-            tone,
-            intent,
-            &mut image,
-            true,
-            [1.0; 3],
-            1.0,
-        )?,
-        DisplayPrecision::High => render_bands(
-            scene_linear,
-            display,
-            tone,
-            intent,
-            &mut image,
-            false,
-            [1.0; 3],
-            1.0,
-        )?,
-    };
+    let stats = render_bands(
+        scene_linear,
+        display,
+        tone,
+        intent,
+        &mut image,
+        matches!(precision, DisplayPrecision::Display8),
+    )?;
     Ok((image, stats))
 }
 
-/// Render with a full edit state: crop, exposure, white balance, contrast, saturation.
+/// The banded renderer shared by both precisions and by every caller that produces
+/// display-linear rows.
 ///
-/// This is the single entry point the application layer uses once edits exist, so that a
-/// render with no edits and a render with identity edits are the same code path.
-pub fn render_with_edits(
-    scene_linear: &ImageRgbF32,
+/// Each band of `scene_linear` is copied into one reused band buffer (the source is never
+/// modified and never copied whole), then `row_to_display_linear` converts one row of that
+/// buffer, in place, from scene-linear working-space pixels to display-linear AP1 and
+/// reports what clipped. The phase-1 tone curve and the
+/// `latent-edit` EditKernel both fit that shape, which is what keeps one Little CMS path
+/// for every output (spec section 10).
+///
+/// `encoded_input` selects the fast path: encode with the sRGB OETF into 8 bits and
+/// transform from the display-referred AP1 profile. Otherwise quantise display-linear to
+/// 16 bits and transform from the scene-linear AP1 profile.
+pub fn render_bands_with<F>(
+    scene_linear: &[f32],
+    width: u32,
+    height: u32,
     display: &DisplayProfile,
-    mode: ExposureMode,
-    edits: &latent_core::edits::EditState,
     intent: RenderIntent,
     precision: DisplayPrecision,
-) -> Result<DisplayOutput> {
-    use latent_core::edits::EditState;
-    let edits: &EditState = &edits.clamped();
-    // Geometry commutes with every per-pixel stage, so cropping first means no work is
-    // spent on pixels the crop discards.
-    let cropped;
-    let src = if edits.crop_enabled && !edits.crop.is_full() {
-        let (x, y, w, h) = edits.crop.pixel_rect(scene_linear.width(), scene_linear.height());
-        cropped = scene_linear.crop(x, y, w, h)?;
-        &cropped
-    } else {
-        scene_linear
-    };
-
-    let (exposure_stats, reference_white) = resolve_reference_white(src, mode);
-    let tone = DisplayTransform {
-        exposure_stops: edits.exposure_stops,
-        reference_white,
-        contrast: edits.contrast,
-        ..Default::default()
-    };
-    let gains = crate::tone::white_balance_gains(edits.temperature, edits.tint);
-    let saturation = edits.saturation_factor();
-
-    let mut image = ImageRgb8::new(src.width(), src.height());
-    let stats = if src.width() == 0 || src.height() == 0 {
-        ToneStats::default()
-    } else {
-        render_bands(src, display, tone, intent, &mut image, matches!(precision, DisplayPrecision::Display8), gains, saturation)?
-    };
-
-    Ok(DisplayOutput {
-        image,
-        tone,
-        tone_stats: stats,
-        exposure_stats,
-        intent,
-        profile_label: display.label(),
-        intent_note: display.intent_note(),
-        precision,
-        working_space_version: crate::spaces::WORKING_SPACE_VERSION,
-    })
-}
-
-/// The banded renderer shared by both precisions.
-///
-/// `encoded_input` selects the fast path: tone-map, encode with the sRGB OETF into 8 bits,
-/// and transform from the display-referred AP1 profile. Otherwise tone-map to 16-bit
-/// linear and transform from the scene-linear AP1 profile.
-fn render_bands(
-    scene_linear: &ImageRgbF32,
-    display: &DisplayProfile,
-    tone: DisplayTransform,
-    intent: RenderIntent,
     image: &mut ImageRgb8,
-    encoded_input: bool,
-    gains: [f32; 3],
-    saturation: f32,
-) -> Result<ToneStats> {
-    let width = scene_linear.width();
-    let height = scene_linear.height();
-
+    mut row_to_display_linear: F,
+) -> Result<ToneStats>
+where
+    F: FnMut(&mut [f32]) -> ToneStats,
+{
+    let expected = width as usize * height as usize * 3;
+    if scene_linear.len() != expected || image.width() != width || image.height() != height {
+        return Err(Error::InvalidArgument(format!(
+            "render_bands_with: {} samples and a {}x{} output for a {width}x{height} frame",
+            scene_linear.len(),
+            image.width(),
+            image.height()
+        )));
+    }
+    let encoded_input = matches!(precision, DisplayPrecision::Display8);
     let (src_profile, src_format) = if encoded_input {
         (
             Some(crate::cms::working_space_display_referred_profile()?),
@@ -366,35 +315,30 @@ fn render_bands(
 
     let row_pixels = width as usize;
     let band_pixels = (BAND_ROWS as usize) * row_pixels;
-    let mut f32_band: Vec<f32> = vec![0.0; band_pixels * 3];
     // One reusable buffer for whatever numeric format the chosen precision hands to lcms2.
     let mut pixel_buf: Vec<u8> = vec![0u8; band_pixels * 3 * if encoded_input { 1 } else { 2 }];
+    let mut band_buf: Vec<f32> = vec![0.0; band_pixels * 3];
     let lut = if encoded_input { Some(srgb_oetf_lut()) } else { None };
     let mut stats = ToneStats::default();
-    let src = scene_linear.data();
 
     for y0 in (0..height).step_by(BAND_ROWS as usize) {
         let rows = BAND_ROWS.min(height - y0) as usize;
         let pixels = rows * row_pixels;
-        let src_start = (y0 as usize) * row_pixels * 3;
-        let src_end = src_start + pixels * 3;
-        let dst_start = (y0 as usize) * row_pixels * 3;
+        let band_start = (y0 as usize) * row_pixels * 3;
+        let band = &mut band_buf[..pixels * 3];
+        band.copy_from_slice(&scene_linear[band_start..band_start + pixels * 3]);
+        for row in band.chunks_exact_mut(row_pixels * 3) {
+            let row_stats = row_to_display_linear(row);
+            stats.total_samples += row_stats.total_samples;
+            stats.clipped_high += row_stats.clipped_high;
+            stats.clipped_low += row_stats.clipped_low;
+        }
 
-        let band_stats = tone.apply_slice(
-            &src[src_start..src_end],
-            &mut f32_band[..pixels * 3],
-            gains,
-            saturation,
-        );
-        stats.total_samples += band_stats.total_samples;
-        stats.clipped_high += band_stats.clipped_high;
-        stats.clipped_low += band_stats.clipped_low;
-
-        let out_rows = &mut image.data_mut()[dst_start..dst_start + pixels * 3];
+        let out_rows = &mut image.data_mut()[band_start..band_start + pixels * 3];
         if let Some(lut) = lut {
             // Encode display-linear to sRGB-encoded 8-bit through the LUT. The index is the
             // linear value at 16-bit resolution, far finer than the 8-bit perceptual output.
-            for (out, value) in pixel_buf[..pixels * 3].iter_mut().zip(f32_band[..pixels * 3].iter()) {
+            for (out, value) in pixel_buf[..pixels * 3].iter_mut().zip(band.iter()) {
                 let idx = (*value * 65535.0).round().clamp(0.0, 65535.0) as usize;
                 *out = lut[idx];
             }
@@ -408,7 +352,7 @@ fn render_bands(
             let u16_buf: &mut [u16] = unsafe {
                 std::slice::from_raw_parts_mut(pixel_buf.as_mut_ptr().cast::<u16>(), pixels * 3)
             };
-            for (out, value) in u16_buf.iter_mut().zip(f32_band[..pixels * 3].iter()) {
+            for (out, value) in u16_buf.iter_mut().zip(band.iter()) {
                 let scaled = (*value * 65535.0).round();
                 *out = scaled.clamp(0.0, 65535.0) as u16;
             }
@@ -417,6 +361,38 @@ fn render_bands(
     }
 
     Ok(stats)
+}
+
+fn render_bands(
+    scene_linear: &ImageRgbF32,
+    display: &DisplayProfile,
+    tone: DisplayTransform,
+    intent: RenderIntent,
+    image: &mut ImageRgb8,
+    encoded_input: bool,
+) -> Result<ToneStats> {
+    let width = scene_linear.width();
+    let height = scene_linear.height();
+    let mut scratch: Vec<f32> = Vec::with_capacity(width as usize * 3);
+    let precision = if encoded_input {
+        DisplayPrecision::Display8
+    } else {
+        DisplayPrecision::High
+    };
+    render_bands_with(
+        scene_linear.data(),
+        width,
+        height,
+        display,
+        intent,
+        precision,
+        image,
+        |row| {
+            scratch.clear();
+            scratch.extend_from_slice(row);
+            tone.apply_slice(&scratch, row)
+        },
+    )
 }
 
 /// Render a scene-linear ACEScg image to display-referred 8-bit RGB.

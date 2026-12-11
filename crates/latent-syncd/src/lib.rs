@@ -33,7 +33,7 @@ impl Default for Paths {
         Paths {
             catalog: latent_app::default_catalog_path(),
             assets: latent_app::default_asset_dir(),
-            state: latent_app::default_data_dir().join("sync"),
+            state: latent_app::editing::default_sync_dir(&latent_app::default_catalog_path()),
         }
     }
 }

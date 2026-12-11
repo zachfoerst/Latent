@@ -28,7 +28,6 @@ pub mod matrix;
 pub mod spaces;
 pub mod tone;
 
-pub use latent_core::edits as edits_params;
 #[cfg(feature = "lcms")]
 pub use cms::{lcms_version, srgb_profile_bytes, working_space_profile, IccProfile, PixelFormat, ProfileSource, RenderIntent, Transform};
 #[cfg(feature = "lcms")]

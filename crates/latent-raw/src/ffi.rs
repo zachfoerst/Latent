@@ -60,6 +60,8 @@ pub struct RawInfoC {
     pub raw_count: u32,
     pub is_foveon: u32,
     pub cam_xyz: [[f32; 3]; 4],
+    pub cam_mul: [f32; 4],
+    pub has_cam_mul: i32,
     pub thumb_width: u32,
     pub thumb_height: u32,
     pub thumb_format: u32,
@@ -171,8 +173,8 @@ mod layout_sanity {
     fn struct_sizes_and_alignment_match_the_shim() {
         assert_eq!(align_of::<RawInfoC>(), 8);
         // 520 bytes of fixed strings + 4 floats + i64 + i32 + 14 u32 + cam_xyz(48)
-        // + 4 u32, rounded up to the struct's 8-byte alignment.
-        assert_eq!(size_of::<RawInfoC>(), 672);
+        // + cam_mul(16) + i32 + 4 u32, rounded up to the struct's 8-byte alignment.
+        assert_eq!(size_of::<RawInfoC>(), 688);
         assert_eq!(size_of::<RawOptionsC>(), 36);
         assert_eq!(size_of::<RawImageC>(), 40);
         assert_eq!(size_of::<DecodeReportC>(), 64);
@@ -186,7 +188,9 @@ mod layout_sanity {
         assert_eq!(offset_of!(RawInfoC, has_timestamp), 544);
         assert_eq!(offset_of!(RawInfoC, width), 548);
         assert_eq!(offset_of!(RawInfoC, cam_xyz), 604);
-        assert_eq!(offset_of!(RawInfoC, thumb_width), 652);
+        assert_eq!(offset_of!(RawInfoC, cam_mul), 652);
+        assert_eq!(offset_of!(RawInfoC, has_cam_mul), 668);
+        assert_eq!(offset_of!(RawInfoC, thumb_width), 672);
         assert_eq!(offset_of!(RawImageC, data_size), 24);
         assert_eq!(offset_of!(RawImageC, data), 32);
         assert_eq!(offset_of!(RawOptionsC, bright), 32);

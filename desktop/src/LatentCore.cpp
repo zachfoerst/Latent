@@ -54,6 +54,10 @@ QString lastError() {
     return QString::fromUtf8(buf, qMin<int>(n, static_cast<int>(sizeof(buf) - 1)));
 }
 
+double kelvinLabel(double asShot, double miredOffset) {
+    return latent_kelvin_label(asShot, miredOffset);
+}
+
 QString defaultCatalogPath() {
     char buf[LATENT_PATH_MAX];
     buf[0] = '\0';
@@ -294,11 +298,11 @@ bool Core::edit(const QString &photoId, LatentEditState *out, QString *error) co
     return true;
 }
 
-bool Core::setEdit(const QString &photoId, const LatentEditState &state, qint64 *revision,
+bool Core::setEdit(const QString &photoId, const LatentEditState &state, const LatentEditState &base, qint64 *revision,
                    QString *error) {
     const QByteArray id = photoId.toUtf8();
     int64_t rev = 0;
-    if (latent_library_set_edit(m_handle.get(), id.constData(), &state, &rev) != LATENT_OK) {
+    if (latent_library_set_edit(m_handle.get(), id.constData(), &state, &base, &rev) != LATENT_OK) {
         if (error != nullptr) {
             *error = lastError();
         }
@@ -388,6 +392,38 @@ bool Core::editPosition(const QString &photoId, LatentEditPosition *out, QString
         *out = pos;
     }
     return true;
+}
+
+bool Core::editInfo(const QString &photoId, LatentEditInfo *out, QString *error) const {
+    const QByteArray id = photoId.toUtf8();
+    LatentEditInfo info{};
+    if (latent_library_edit_info(m_handle.get(), id.constData(), &info) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (out != nullptr) {
+        *out = info;
+    }
+    return true;
+}
+
+qint64 Core::editChangeSeq() const {
+    int64_t seq = 0;
+    if (latent_library_edit_change_seq(m_handle.get(), &seq) != LATENT_OK) {
+        return -1;
+    }
+    return seq;
+}
+
+double Core::asShotKelvin(const QString &photoId) const {
+    const QByteArray id = photoId.toUtf8();
+    double k = 0.0;
+    if (latent_library_as_shot_kelvin(m_handle.get(), id.constData(), &k) != LATENT_OK) {
+        return 0.0;
+    }
+    return k;
 }
 
 bool Core::exportImage(const QString &photoId, const QString &dest, int format, int jpegQuality,

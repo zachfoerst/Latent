@@ -622,16 +622,16 @@ fn resolve_photo(
     })
 }
 
-fn print_edit_state(id: &str, state: &latent_app::EditState) {
-    println!("photo {id}: {}", state.describe());
+fn print_edit_state(id: &str, state: &latent_app::EditParams) {
+    println!("photo {id}: {}", state.to_json());
     println!(
         "  exposure {:+.3} stops | temperature {:+.3} | tint {:+.3} | contrast {:+.3} | saturation {:+.3}",
-        state.exposure_stops, state.temperature, state.tint, state.contrast, state.saturation
+        state.exposure, state.temperature, state.tint, state.contrast, state.saturation
     );
-    if state.crop_enabled {
+    if !state.crop.is_full() {
         println!(
             "  crop x={:.4} y={:.4} w={:.4} h={:.4}",
-            state.crop.x, state.crop.y, state.crop.width, state.crop.height
+            state.crop.x, state.crop.y, state.crop.w, state.crop.h
         );
     }
 }
@@ -657,21 +657,22 @@ fn cmd_edit(args: &Args) -> Result<(), String> {
             );
         }
         "set" => {
-            let mut state = library.edit(&id).map_err(|e| e.to_string())?;
+            let base = library.edit(&id).map_err(|e| e.to_string())?;
+            let mut state = base;
             if let Some(v) = args.flag(&["exposure"]) {
-                state.exposure_stops = v.parse().map_err(|_| "--exposure expects a number")?;
+                state.exposure = v.parse().map_err(|_| "--exposure expects a number")?;
             }
             if let Some(v) = args.flag(&["temperature"]) {
-                state.temperature = v.parse().map_err(|_| "--temperature expects -1..1")?;
+                state.temperature = v.parse().map_err(|_| "--temperature expects -100..100")?;
             }
             if let Some(v) = args.flag(&["tint"]) {
-                state.tint = v.parse().map_err(|_| "--tint expects -1..1")?;
+                state.tint = v.parse().map_err(|_| "--tint expects -100..100")?;
             }
             if let Some(v) = args.flag(&["contrast"]) {
-                state.contrast = v.parse().map_err(|_| "--contrast expects -1..1")?;
+                state.contrast = v.parse().map_err(|_| "--contrast expects -100..100")?;
             }
             if let Some(v) = args.flag(&["saturation"]) {
-                state.saturation = v.parse().map_err(|_| "--saturation expects -1..1")?;
+                state.saturation = v.parse().map_err(|_| "--saturation expects -100..100")?;
             }
             if let Some(c) = args.flag(&["crop"]) {
                 let n: Vec<f32> = c
@@ -681,13 +682,12 @@ fn cmd_edit(args: &Args) -> Result<(), String> {
                 if n.len() != 4 {
                     return Err("--crop expects x,y,w,h".into());
                 }
-                state.crop = latent_app::CropRect { x: n[0], y: n[1], width: n[2], height: n[3] };
-                state.crop_enabled = true;
+                state.crop = latent_app::Crop { x: n[0], y: n[1], w: n[2], h: n[3] };
             }
             if args.boolean(&["no-crop"]) {
-                state.crop_enabled = false;
+                state.crop = latent_app::Crop::default();
             }
-            let revision = library.set_edit(&id, &state).map_err(|e| e.to_string())?;
+            let revision = library.set_edit_from(&id, Some(&base), &state).map_err(|e| e.to_string())?;
             println!("committed revision {revision}");
             print_edit_state(&id.to_hex(), &library.edit(&id).map_err(|e| e.to_string())?);
         }
@@ -716,10 +716,10 @@ fn cmd_edit(args: &Args) -> Result<(), String> {
             }
             for r in &history {
                 println!(
-                    "  revision {} at {}: {}",
+                    "  revision {} from {}: {}",
                     r.revision,
-                    format_unix(r.created_at_unix),
-                    r.state.describe()
+                    r.origin,
+                    r.params.to_json()
                 );
             }
         }
@@ -762,7 +762,7 @@ fn cmd_export(args: &Args) -> Result<(), String> {
         .export_photo(&photo.photo_id, &out, format)
         .map_err(|e| e.to_string())?;
     println!("{}", report.summary());
-    println!("edits applied: {}", report.edits.describe());
+    println!("edits applied: {}", report.edits.to_json());
     Ok(())
 }
 
@@ -1128,7 +1128,7 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
             highlight,
             ..DecodeOptions::default()
         },
-        exposure_stops: args.f32_flag(&["exposure"], 0.0)?,
+        exposure_stops: 0.0,
         exposure_mode,
         intent,
         edits_override: edit_overrides(args)?,
@@ -1137,13 +1137,13 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
 
 /// Edit overrides from the command line, or `None` when none were given (meaning "use the
 /// photo's stored edits").
-fn edit_overrides(args: &Args) -> Result<Option<latent_app::EditState>, String> {
+fn edit_overrides(args: &Args) -> Result<Option<latent_app::EditParams>, String> {
     let names = ["exposure", "temperature", "tint", "contrast", "saturation", "crop"];
     if !names.iter().any(|n| args.flag(&[n]).is_some()) {
         return Ok(None);
     }
-    let mut e = latent_app::EditState::identity();
-    e.exposure_stops = args.f32_flag(&["exposure"], 0.0)?;
+    let mut e = latent_app::EditParams::default();
+    e.exposure = args.f32_flag(&["exposure"], 0.0)?;
     e.temperature = args.f32_flag(&["temperature"], 0.0)?;
     e.tint = args.f32_flag(&["tint"], 0.0)?;
     e.contrast = args.f32_flag(&["contrast"], 0.0)?;
@@ -1158,10 +1158,9 @@ fn edit_overrides(args: &Args) -> Result<Option<latent_app::EditState>, String> 
             .map(|p| p.parse::<f32>().map_err(|_| format!("--crop part {p:?} is not a number")))
             .collect();
         let n = nums?;
-        e.crop = latent_app::CropRect { x: n[0], y: n[1], width: n[2], height: n[3] };
-        e.crop_enabled = true;
+        e.crop = latent_app::Crop { x: n[0], y: n[1], w: n[2], h: n[3] };
     }
-    Ok(Some(e.clamped()))
+    Ok(Some(e.sanitised()))
 }
 
 // ---------------------------------------------------------------------------
