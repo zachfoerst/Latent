@@ -256,14 +256,83 @@ pub fn render_with_tone(
     }
 
     let stats = match precision {
-        DisplayPrecision::Display8 => {
-            render_bands(scene_linear, display, tone, intent, &mut image, true)?
-        }
-        DisplayPrecision::High => {
-            render_bands(scene_linear, display, tone, intent, &mut image, false)?
-        }
+        DisplayPrecision::Display8 => render_bands(
+            scene_linear,
+            display,
+            tone,
+            intent,
+            &mut image,
+            true,
+            [1.0; 3],
+            1.0,
+        )?,
+        DisplayPrecision::High => render_bands(
+            scene_linear,
+            display,
+            tone,
+            intent,
+            &mut image,
+            false,
+            [1.0; 3],
+            1.0,
+        )?,
     };
     Ok((image, stats))
+}
+
+/// Render with a full edit state: crop, exposure, white balance, contrast, saturation.
+///
+/// This is the single entry point the application layer uses once edits exist, so that a
+/// render with no edits and a render with identity edits are the same code path.
+pub fn render_with_edits(
+    scene_linear: &ImageRgbF32,
+    display: &DisplayProfile,
+    mode: ExposureMode,
+    edits: &latent_core::edits::EditState,
+    intent: RenderIntent,
+    precision: DisplayPrecision,
+) -> Result<DisplayOutput> {
+    use latent_core::edits::EditState;
+    let edits: &EditState = &edits.clamped();
+    // Geometry commutes with every per-pixel stage, so cropping first means no work is
+    // spent on pixels the crop discards.
+    let cropped;
+    let src = if edits.crop_enabled && !edits.crop.is_full() {
+        let (x, y, w, h) = edits.crop.pixel_rect(scene_linear.width(), scene_linear.height());
+        cropped = scene_linear.crop(x, y, w, h)?;
+        &cropped
+    } else {
+        scene_linear
+    };
+
+    let (exposure_stats, reference_white) = resolve_reference_white(src, mode);
+    let tone = DisplayTransform {
+        exposure_stops: edits.exposure_stops,
+        reference_white,
+        contrast: edits.contrast,
+        ..Default::default()
+    };
+    let gains = crate::tone::white_balance_gains(edits.temperature, edits.tint);
+    let saturation = edits.saturation_factor();
+
+    let mut image = ImageRgb8::new(src.width(), src.height());
+    let stats = if src.width() == 0 || src.height() == 0 {
+        ToneStats::default()
+    } else {
+        render_bands(src, display, tone, intent, &mut image, matches!(precision, DisplayPrecision::Display8), gains, saturation)?
+    };
+
+    Ok(DisplayOutput {
+        image,
+        tone,
+        tone_stats: stats,
+        exposure_stats,
+        intent,
+        profile_label: display.label(),
+        intent_note: display.intent_note(),
+        precision,
+        working_space_version: crate::spaces::WORKING_SPACE_VERSION,
+    })
 }
 
 /// The banded renderer shared by both precisions.
@@ -278,6 +347,8 @@ fn render_bands(
     intent: RenderIntent,
     image: &mut ImageRgb8,
     encoded_input: bool,
+    gains: [f32; 3],
+    saturation: f32,
 ) -> Result<ToneStats> {
     let width = scene_linear.width();
     let height = scene_linear.height();
@@ -309,7 +380,12 @@ fn render_bands(
         let src_end = src_start + pixels * 3;
         let dst_start = (y0 as usize) * row_pixels * 3;
 
-        let band_stats = tone.apply_slice(&src[src_start..src_end], &mut f32_band[..pixels * 3]);
+        let band_stats = tone.apply_slice(
+            &src[src_start..src_end],
+            &mut f32_band[..pixels * 3],
+            gains,
+            saturation,
+        );
         stats.total_samples += band_stats.total_samples;
         stats.clipped_high += band_stats.clipped_high;
         stats.clipped_low += band_stats.clipped_low;

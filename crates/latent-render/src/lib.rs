@@ -31,6 +31,8 @@
 #![deny(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod export;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -41,6 +43,7 @@ use latent_color::display::DisplayPrecision;
 use latent_color::{ExposureMode, ExposureStats, Mat3f, RenderIntent};
 use latent_core::error::{Error, Result};
 use latent_core::image::{ImageRgb8, ImageRgbF32};
+use latent_core::edits::EditState;
 use latent_core::meta::{PreviewKind, SourceMetadata};
 use latent_raw::{DecodeReport, DecodedRaw, RawFile};
 
@@ -131,6 +134,8 @@ pub struct RenderReport {
     pub tone_stats: ToneStats,
     /// Exposure analysis, when auto exposure was used.
     pub exposure_stats: Option<ExposureStats>,
+    /// The edit state that was applied, so a render can be reproduced exactly.
+    pub edits: EditState,
     /// Render intent handed to Little CMS.
     pub intent: RenderIntent,
     /// Whether that intent could have any visible effect against this profile, and why.
@@ -231,6 +236,9 @@ pub struct RenderOptions {
     /// Numeric precision of the display transform. Interactive paths use the fast
     /// [`DisplayPrecision::Display8`]; export-quality rendering will use `High`.
     pub precision: DisplayPrecision,
+    /// The edit state to apply. Identity by default, so a render with no edits and a
+    /// render with identity edits are literally the same code path.
+    pub edits: EditState,
 }
 
 impl Default for RenderOptions {
@@ -241,6 +249,7 @@ impl Default for RenderOptions {
             exposure_stops: 0.0,
             intent: RenderIntent::default(),
             precision: DisplayPrecision::default(),
+            edits: EditState::identity(),
         }
     }
 }
@@ -454,12 +463,23 @@ pub fn render_working(
     // space still held out-of-range values.
     let scene_range = working.image.sample_range();
 
+    // The request's exposure offset stacks on top of the edit state's exposure: the stored
+    // edit is the photographer's committed adjustment, the offset is a view-time nudge (the
+    // CLI's --exposure, a future "compare at +1 stop" control). Clamped so the sum cannot
+    // leave the documented range.
+    let mut edits = options.edits;
+    edits.exposure_stops = (edits.exposure_stops + options.exposure_stops)
+        .clamp(
+            latent_core::edits::EXPOSURE_RANGE_STOPS.0,
+            latent_core::edits::EXPOSURE_RANGE_STOPS.1,
+        );
+
     let mut timings = working.timings;
     let output: DisplayOutput = render_to_display_timed(
         &working.image,
         display,
         options.exposure_mode,
-        options.exposure_stops,
+        &edits,
         options.intent,
         options.precision,
         &mut timings,
@@ -470,6 +490,7 @@ pub fn render_working(
         path: path.to_path_buf(),
         metadata: working.metadata,
         decode: working.decode_report,
+        edits: options.edits.clamped(),
         provenance: PreviewKind::LatentRender,
         working_space: WORKING_SPACE_NAME,
         working_space_version: WORKING_SPACE_VERSION,
@@ -504,44 +525,27 @@ fn render_to_display_timed(
     scene_linear: &ImageRgbF32,
     display: &DisplayProfile,
     mode: ExposureMode,
-    exposure_stops: f32,
+    edits: &EditState,
     intent: RenderIntent,
     options_precision: DisplayPrecision,
     timings: &mut Timings,
 ) -> Result<DisplayOutput> {
+    // The tone curve, the adjustments and the Little CMS transform are fused inside
+    // `render_with_edits` because that fusion is what lets the colour management run on
+    // bands instead of on a full-size buffer. Report the combined span rather than
+    // inventing a split that was never measured.
     let t = Instant::now();
-    let (exposure_stats, reference_white) =
-        latent_color::display::resolve_reference_white(scene_linear, mode);
-    let tone = DisplayTransform {
-        exposure_stops,
-        reference_white,
-        ..Default::default()
-    };
-    let (image, tone_stats) = latent_color::display::render_with_tone(
+    let output = latent_color::display::render_with_edits(
         scene_linear,
         display,
-        tone,
+        mode,
+        edits,
         intent,
         options_precision,
     )?;
-    // The tone curve and the Little CMS transform are fused inside `render_with_tone`
-    // because that fusion is what lets the colour management run on bands instead of on a
-    // full-size buffer. Report the combined span rather than inventing a split that was
-    // never measured.
     timings.tone_map = t.elapsed();
     timings.colour_manage = Duration::ZERO;
-
-    Ok(DisplayOutput {
-        image,
-        tone,
-        tone_stats,
-        exposure_stats,
-        intent,
-        profile_label: display.label(),
-        intent_note: display.intent_note(),
-        precision: options_precision,
-        working_space_version: WORKING_SPACE_VERSION,
-    })
+    Ok(output)
 }
 
 /// An extracted embedded camera preview, with its provenance attached.
@@ -596,7 +600,6 @@ pub fn embedded_preview(path: &Path) -> Result<Option<EmbeddedPreviewResult>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use latent_color::display::render_to_display;
 
     fn synthetic_decode(width: u32, height: u32, fill: u16) -> DecodedRaw {
         DecodedRaw {
@@ -729,11 +732,11 @@ mod tests {
         };
         let display = DisplayProfile::srgb_fallback();
 
-        let direct = render_to_display(
+        let direct = latent_color::display::render_with_edits(
             &scene,
             &display,
             ExposureMode::Auto,
-            0.0,
+            &latent_core::edits::EditState::identity(),
             RenderIntent::RelativeColorimetric,
             DisplayPrecision::Display8,
         )
@@ -744,7 +747,7 @@ mod tests {
             &scene,
             &display,
             ExposureMode::Auto,
-            0.0,
+            &latent_core::edits::EditState::identity(),
             RenderIntent::RelativeColorimetric,
             DisplayPrecision::Display8,
             &mut timings,

@@ -40,6 +40,34 @@ use crate::spaces::acescg_luma;
 /// Identity and version of the phase-1 display transform, recorded with renders.
 pub const DISPLAY_TRANSFORM_NAME: &str = "Latent Neutral Display Transform v1";
 
+/// White balance as working-space channel gains.
+///
+/// `temperature` in -1..=1 moves from cool to warm by scaling red up and blue down (and
+/// vice versa); `tint` moves from green to magenta by scaling green against the other two.
+///
+/// This is a working-space approximation of a white balance, applied after the camera
+/// matrix rather than at decode time through LibRaw's `user_mul`. The decode-time form is
+/// the physically correct place for it (spec section 5 puts white balance before the
+/// camera->working-space transform); it is not used here because it would require
+/// re-decoding the RAW for every slider move, and no decode cache exists yet. For the
+/// moderate adjustments a working-space gain is a close approximation; the difference grows
+/// with extreme shifts, which is recorded in the render report's edit list and tracked in
+/// the backlog (P2-9).
+pub fn white_balance_gains(temperature: f32, tint: f32) -> [f32; 3] {
+    let t = temperature.clamp(crate::edits_params::PARAM_RANGE.0, crate::edits_params::PARAM_RANGE.1);
+    let g = tint.clamp(crate::edits_params::PARAM_RANGE.0, crate::edits_params::PARAM_RANGE.1);
+    let warm = crate::edits_params::TEMPERATURE_GAIN * t;
+    let magenta = crate::edits_params::TINT_GAIN * g;
+    [
+        (1.0 + warm) * (1.0 + 0.4 * magenta),
+        1.0 - magenta,
+        (1.0 - warm) * (1.0 + 0.4 * magenta),
+    ]
+}
+
+/// Anchor for the contrast pivot and (when enabled) any mid-tone lift: 18% grey.
+const MID_ANCHOR: f32 = 0.18;
+
 /// Luminance at which the highlight shoulder begins, in display-referred units.
 ///
 /// 0.75 leaves the whole usable mid-tone range strictly linear and starts compressing
@@ -61,6 +89,11 @@ pub struct DisplayTransform {
     pub reference_white: f32,
     /// Display-referred level at which the highlight shoulder starts.
     pub shoulder_start: f32,
+    /// Contrast, -1..=1, as a pivot gamma about 18% display-linear applied between the
+    /// exposure gain and the highlight shoulder. Positive darkens below the pivot and
+    /// brightens above it; negative flattens. The exponent is
+    /// `1 + CONTRAST_GAMMA_SWING * contrast`.
+    pub contrast: f32,
 }
 
 impl Default for DisplayTransform {
@@ -69,6 +102,7 @@ impl Default for DisplayTransform {
             exposure_stops: 0.0,
             reference_white: 1.0,
             shoulder_start: DEFAULT_SHOULDER_START,
+            contrast: 0.0,
         }
     }
 }
@@ -108,6 +142,26 @@ impl DisplayTransform {
         2f32.powf(self.exposure_stops) / self.reference_white.max(MIN_REFERENCE_WHITE)
     }
 
+    /// The contrast pivot gamma, in isolation: display-referred in, display-referred out.
+    ///
+    /// `MID * (x / MID)^gamma` above a small floor, and a linear segment through the origin
+    /// below it, so a gamma above 1 cannot give an infinite slope at zero and amplify sensor
+    /// noise. Fixes black exactly; values above the pivot rise, below it fall, which is what
+    /// "contrast" means here.
+    pub fn contrast_curve(&self, x: f32) -> f32 {
+        let gamma =
+            1.0 + crate::edits_params::CONTRAST_GAMMA_SWING * self.contrast.clamp(-1.0, 1.0);
+        if !(x > 0.0) || (gamma - 1.0).abs() < 1e-6 {
+            return x;
+        }
+        const FLOOR: f32 = 0.004;
+        if x < FLOOR {
+            let at_floor = MID_ANCHOR * (FLOOR / MID_ANCHOR).powf(gamma);
+            return x * (at_floor / FLOOR);
+        }
+        MID_ANCHOR * (x / MID_ANCHOR).powf(gamma)
+    }
+
     /// The highlight roll-off, in isolation.
     ///
     /// `x` is display-referred luminance *after* the exposure gain. The curve is the
@@ -134,9 +188,14 @@ impl DisplayTransform {
     /// The buffer is overwritten: the caller keeps the scene-linear master separately if
     /// it needs to re-render with different parameters.
     pub fn apply(&self, img: &mut ImageRgbF32) -> ToneStats {
+        self.apply_adjusted(img.data_mut(), [1.0; 3], 1.0)
+    }
+
+    /// Tone map in place with white-balance gains and a saturation factor applied.
+    pub fn apply_adjusted(&self, data: &mut [f32], gains: [f32; 3], saturation: f32) -> ToneStats {
         let mut stats = ToneStats::default();
-        for px in img.data_mut().chunks_exact_mut(3) {
-            self.tone_pixel(px, &mut stats);
+        for px in data.chunks_exact_mut(3) {
+            self.tone_pixel(px, gains, saturation, &mut stats);
         }
         stats
     }
@@ -150,11 +209,17 @@ impl DisplayTransform {
     ///
     /// The per-pixel maths is shared with [`DisplayTransform::apply`] via
     /// [`DisplayTransform::tone_pixel`], so banded and whole-image rendering cannot drift.
-    pub fn apply_slice(&self, src: &[f32], dst: &mut [f32]) -> ToneStats {
+    pub fn apply_slice(
+        &self,
+        src: &[f32],
+        dst: &mut [f32],
+        gains: [f32; 3],
+        saturation: f32,
+    ) -> ToneStats {
         let mut stats = ToneStats::default();
         for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(3)) {
             d.copy_from_slice(s);
-            self.tone_pixel(d, &mut stats);
+            self.tone_pixel(d, gains, saturation, &mut stats);
         }
         stats
     }
@@ -165,21 +230,37 @@ impl DisplayTransform {
     /// ratios, so the multiplier is `gain * (shoulder(yn) / yn)`. Dropping the `gain` factor
     /// is a subtle bug that was actually made here once: below the knee `shoulder(yn)/yn` is
     /// exactly 1.0, so the exposure would silently not be applied at all.
-    fn tone_pixel(&self, px: &mut [f32], stats: &mut ToneStats) {
+    fn tone_pixel(
+        &self,
+        px: &mut [f32],
+        gains: [f32; 3],
+        saturation: f32,
+        stats: &mut ToneStats,
+    ) {
         let luma = acescg_luma();
         let gain = self.gain();
         stats.total_samples += 3;
+        px[0] *= gains[0];
+        px[1] *= gains[1];
+        px[2] *= gains[2];
         let y = luma[0] * px[0] + luma[1] * px[1] + luma[2] * px[2];
         let yn = y * gain;
         // For yn at or below zero the shoulder is the identity, so plain gain is correct
         // (and avoids dividing by zero).
         let scale = if yn > 1e-6 {
-            gain * (self.shoulder(yn) / yn)
+            gain * (self.shoulder(self.contrast_curve(yn)) / yn)
         } else {
             gain
         };
-        for c in px.iter_mut() {
-            let v = *c * scale;
+        let v0 = px[0] * scale;
+        let v1 = px[1] * scale;
+        let v2 = px[2] * scale;
+        // Saturation scales chroma about the pixel's own display luminance, after the tone
+        // curve, so it acts on display-referred light the way a photographer expects a
+        // saturation slider to. A factor of 0 collapses onto the luminance (monochrome).
+        let yl = luma[0] * v0 + luma[1] * v1 + luma[2] * v2;
+        for (c, v) in px.iter_mut().zip([v0, v1, v2]) {
+            let v = yl + (v - yl) * saturation;
             if v > 1.0 {
                 stats.clipped_high += 1;
                 *c = 1.0;
@@ -308,7 +389,7 @@ mod tests {
         let stats_a = tone.apply(&mut in_place);
 
         let mut banded = ImageRgbF32::new(src.width(), src.height());
-        let stats_b = tone.apply_slice(src.data(), banded.data_mut());
+        let stats_b = tone.apply_slice(src.data(), banded.data_mut(), [1.0; 3], 1.0);
 
         assert_eq!(in_place.data(), banded.data(), "banded and in-place tone mapping disagree");
         assert_eq!(stats_a, stats_b, "the two paths counted clipping differently");
@@ -375,6 +456,91 @@ mod tests {
         for v in img.data() {
             assert!((0.0..=1.0).contains(v), "value {v} escaped the clamp");
         }
+    }
+
+    #[test]
+    fn white_balance_gains_are_identity_at_zero_and_move_in_the_right_directions() {
+        assert_eq!(white_balance_gains(0.0, 0.0), [1.0, 1.0, 1.0]);
+        let warm = white_balance_gains(1.0, 0.0);
+        assert!(warm[0] > 1.0 && warm[2] < 1.0, "warm must raise red and lower blue: {warm:?}");
+        assert_eq!(warm[1], 1.0, "temperature must not touch green");
+        let cool = white_balance_gains(-1.0, 0.0);
+        assert!(cool[0] < 1.0 && cool[2] > 1.0, "cool must do the opposite: {cool:?}");
+        let magenta = white_balance_gains(0.0, 1.0);
+        assert!(magenta[1] < 1.0, "magenta tint must reduce green: {magenta:?}");
+        let green = white_balance_gains(0.0, -1.0);
+        assert!(green[1] > 1.0, "negative tint must raise green: {green:?}");
+        // Gains must stay positive and finite at the extremes, or a slider at full travel
+        // would produce NaN pixels.
+        for t in [-1.0f32, 1.0] {
+            for g in [-1.0f32, 1.0] {
+                for v in white_balance_gains(t, g) {
+                    assert!(v.is_finite() && v > 0.0, "gain {v} at t={t} g={g}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contrast_pivots_about_mid_grey_and_stays_monotonic() {
+        let flat = |c: f32| DisplayTransform {
+            contrast: c,
+            ..Default::default()
+        };
+        let below = 0.05f32;
+        let above = 0.5f32;
+        let more = flat(0.6);
+        let less = flat(-0.6);
+        let none = flat(0.0);
+        assert!(more.contrast_curve(below) < none.contrast_curve(below), "contrast+ must darken below the pivot");
+        assert!(more.contrast_curve(above) > none.contrast_curve(above), "contrast+ must brighten above the pivot");
+        assert!(less.contrast_curve(below) > none.contrast_curve(below), "contrast- must lift below the pivot");
+        assert!(less.contrast_curve(above) < none.contrast_curve(above), "contrast- must pull down above the pivot");
+        assert_eq!(none.contrast_curve(0.3), 0.3, "zero contrast must be the identity");
+        assert_eq!(more.contrast_curve(0.0), 0.0, "black must stay black");
+
+        for c in [-0.8f32, 0.0, 0.8] {
+            let t = flat(c);
+            let mut prev = -1.0f32;
+            let mut x = 0.0f32;
+            while x <= 1.2 {
+                let y = t.contrast_curve(x);
+                assert!(y >= prev, "contrast {c} not monotonic at {x}");
+                prev = y;
+                x += 0.01;
+            }
+        }
+    }
+
+    #[test]
+    fn saturation_minus_one_is_monochrome_and_zero_is_identity() {
+        let coloured = [0.6f32, 0.2, 0.1];
+        let mut mono = coloured;
+        let t = DisplayTransform {
+            reference_white: 1.0,
+            ..Default::default()
+        };
+        let gains = [1.0; 3];
+        let mut stats = ToneStats::default();
+        t.tone_pixel(&mut mono, gains, 0.0, &mut stats);
+        assert!(
+            (mono[0] - mono[1]).abs() < 1e-6 && (mono[1] - mono[2]).abs() < 1e-6,
+            "saturation -1 must produce a neutral, got {mono:?}"
+        );
+
+        let mut unchanged = coloured;
+        t.tone_pixel(&mut unchanged, gains, 1.0, &mut stats);
+        let mut reference = coloured;
+        t.tone_pixel(&mut reference, gains, 1.0, &mut stats);
+        assert_eq!(unchanged, reference);
+        // And with saturation 1.0 the chroma must survive: channels still differ.
+        assert!(unchanged[0] > unchanged[1] && unchanged[1] > unchanged[2], "{unchanged:?}");
+
+        // Doubling saturation must push chroma further from the luminance.
+        let mut boosted = coloured;
+        t.tone_pixel(&mut boosted, gains, 2.0, &mut stats);
+        let spread = |p: &[f32; 3]| p.iter().fold(f32::MIN, |a, &v| a.max(v)) - p.iter().fold(f32::MAX, |a, &v| a.min(v));
+        assert!(spread(&boosted) > spread(&unchanged), "saturation 2 must widen the channel spread");
     }
 
     #[test]

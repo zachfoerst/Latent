@@ -32,7 +32,7 @@ mod ffi {
             err: *mut c_char,
             err_len: usize,
         ) -> *mut c_void;
-        pub fn latent_cms_acescg_display_referred_icc(
+        pub fn latent_cms_srgb_icc(
             out_len: *mut usize,
             err: *mut c_char,
             err_len: usize,
@@ -307,6 +307,28 @@ pub fn working_space_display_referred_profile() -> Result<IccProfile> {
         return build().and_then(|bytes| IccProfile::from_icc(bytes, ProfileSource::Explicit));
     }
     IccProfile::from_icc(icc.clone(), ProfileSource::Explicit)
+}
+
+/// Bytes of lcms2's built-in sRGB profile, for embedding in exported files.
+pub fn srgb_profile_bytes() -> Result<Vec<u8>> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+    fn build() -> Result<Vec<u8>> {
+        let mut len: usize = 0;
+        let mut err = [0i8; ERR_BUF];
+        let ptr = unsafe { ffi::latent_cms_srgb_icc(&mut len, err.as_mut_ptr(), ERR_BUF) };
+        if ptr.is_null() {
+            return Err(Error::engine("build sRGB ICC profile for export", c_str(&err)));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
+        unsafe { ffi::latent_cms_free(ptr) };
+        Ok(bytes)
+    }
+    let icc = CACHE.get_or_init(|| build().unwrap_or_default());
+    if icc.is_empty() {
+        return build();
+    }
+    Ok(icc.clone())
 }
 
 /// Version of the Little CMS headers the shim was compiled against, e.g. `(2, 19)`.

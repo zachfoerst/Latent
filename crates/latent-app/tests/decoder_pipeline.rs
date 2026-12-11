@@ -656,7 +656,19 @@ fn a_file_without_an_embedded_preview_reports_absence() {
 
     let mut library = TestLibrary::new("no-preview-app");
     write_fixture(&library.photos(), "ramp.dng", neutral_ramp_spec());
-    let report = library.import();
+    // Thumbnail generation off: this test is about the *absence* of an embedded preview
+    // being reported, not about the generated-render fallback (covered in
+    // editing_and_export.rs).
+    let report = library
+        .library
+        .import_folder(
+            &library.photos(),
+            &latent_app::ImportOptions {
+                render_missing_thumbnails: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert_eq!(report.imported.len(), 1);
     assert_eq!(
         report.previews_unavailable, 1,

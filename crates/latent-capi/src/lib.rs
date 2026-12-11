@@ -32,6 +32,7 @@ use std::ptr;
 use latent_app::{
     ImportReport, Library, PhotoSummary, RenderRequest, RenderedPhoto, Thumbnail,
 };
+use latent_core::edits::EditState;
 use latent_catalog::SortOrder;
 use latent_color::ExposureMode;
 use latent_color::RenderIntent;
@@ -298,6 +299,8 @@ pub struct LatentImportOptions {
     /// Also decode every imported file at preview quality so a file truncated after its
     /// header is reported at import time instead of on first render.
     pub verify_decode: i32,
+    /// Generate Latent-render thumbnails for files with no embedded preview.
+    pub render_missing_thumbnails: i32,
 }
 
 impl Default for LatentImportOptions {
@@ -308,6 +311,7 @@ impl Default for LatentImportOptions {
             extract_previews: 1,
             attempt_unknown_extensions: 0,
             verify_decode: 0,
+            render_missing_thumbnails: 1,
         }
     }
 }
@@ -386,6 +390,7 @@ pub unsafe extern "C" fn latent_library_import_folder(
                     extract_previews: opts.extract_previews != 0,
                     attempt_unknown_extensions: opts.attempt_unknown_extensions != 0,
                     verify_decode: opts.verify_decode != 0,
+                    render_missing_thumbnails: opts.render_missing_thumbnails != 0,
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -785,6 +790,9 @@ pub struct LatentRenderRequest {
     pub intent: i32,
     /// Display transform precision: 0 = fast 8-bit encoded (default), 1 = high (16-bit linear).
     pub precision: i32,
+    /// Edit state to apply instead of the stored one, or NULL for "use what is stored".
+    /// A slider drag passes a pointer so nothing is written to the catalog per tick.
+    pub edits_override: *const LatentEditState,
 }
 
 impl Default for LatentRenderRequest {
@@ -796,6 +804,7 @@ impl Default for LatentRenderRequest {
             reference_white: 1.0,
             intent: 0,
             precision: 0,
+            edits_override: std::ptr::null(),
         }
     }
 }
@@ -894,6 +903,11 @@ fn build_request(
     } else {
         RenderRequest::default()
     };
+    let edits_override = if req.edits_override.is_null() {
+        None
+    } else {
+        Some(unsafe { (*req.edits_override).to_core() })
+    };
     let precision = match req.precision {
         0 => latent_app::DisplayPrecision::Display8,
         1 => latent_app::DisplayPrecision::High,
@@ -904,6 +918,7 @@ fn build_request(
         exposure_mode,
         intent,
         precision,
+        edits_override,
         ..base
     })
 }
@@ -1039,6 +1054,456 @@ pub unsafe extern "C" fn latent_library_refresh_availability(
 }
 
 // ---------------------------------------------------------------------------
+// Edits
+// ---------------------------------------------------------------------------
+
+/// An edit state, mirroring `latent_core::edits::EditState`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LatentEditState {
+    /// Exposure offset in stops.
+    pub exposure_stops: f32,
+    /// -1 cool .. +1 warm.
+    pub temperature: f32,
+    /// -1 green .. +1 magenta.
+    pub tint: f32,
+    /// -1 .. +1 pivot contrast.
+    pub contrast: f32,
+    /// -1 .. +1 saturation.
+    pub saturation: f32,
+    /// Crop rectangle in image-space fractions.
+    pub crop_x: f32,
+    /// Crop rectangle in image-space fractions.
+    pub crop_y: f32,
+    /// Crop rectangle in image-space fractions.
+    pub crop_width: f32,
+    /// Crop rectangle in image-space fractions.
+    pub crop_height: f32,
+    /// Non-zero when the crop applies.
+    pub crop_enabled: i32,
+}
+
+impl LatentEditState {
+    fn to_core(self) -> EditState {
+        EditState {
+            schema_version: latent_core::edits::EDIT_SCHEMA_VERSION,
+            exposure_stops: self.exposure_stops,
+            temperature: self.temperature,
+            tint: self.tint,
+            contrast: self.contrast,
+            saturation: self.saturation,
+            crop: latent_core::edits::CropRect {
+                x: self.crop_x,
+                y: self.crop_y,
+                width: self.crop_width,
+                height: self.crop_height,
+            },
+            crop_enabled: self.crop_enabled != 0,
+        }
+    }
+
+    fn from_core(e: &EditState) -> Self {
+        LatentEditState {
+            exposure_stops: e.exposure_stops,
+            temperature: e.temperature,
+            tint: e.tint,
+            contrast: e.contrast,
+            saturation: e.saturation,
+            crop_x: e.crop.x,
+            crop_y: e.crop.y,
+            crop_width: e.crop.width,
+            crop_height: e.crop.height,
+            crop_enabled: i32::from(e.crop_enabled),
+        }
+    }
+}
+
+/// Undo/redo cursor position.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LatentEditPosition {
+    /// Number of committed history entries.
+    pub history_len: i32,
+    /// Applied entry: 0 is identity.
+    pub cursor: i32,
+    /// Non-zero when an undo is possible.
+    pub can_undo: i32,
+    /// Non-zero when a redo is possible.
+    pub can_redo: i32,
+}
+
+fn parse_id_arg(photo_id: *const c_char) -> Result<PhotoId, String> {
+    parse_photo_id(&cstr_to_str(photo_id)?)
+}
+
+/// The photo's current edit state (identity when never edited).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_edit(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out: *mut LatentEditState,
+) -> i32 {
+    match guard("latent_library_edit", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let id = parse_id_arg(photo_id)?;
+        let state = lib.edit(&id).map_err(|e| e.to_string())?;
+        unsafe { *out = LatentEditState::from_core(&state) };
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Commit a new edit state. Returns the new revision through `out_revision`.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_edit(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    state: *const LatentEditState,
+    out_revision: *mut i64,
+) -> i32 {
+    match guard("latent_library_set_edit", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        if state.is_null() {
+            return Err("null edit state".into());
+        }
+        let id = parse_id_arg(photo_id)?;
+        let revision = lib
+            .set_edit(&id, &unsafe { *state }.to_core())
+            .map_err(|e| e.to_string())?;
+        if !out_revision.is_null() {
+            unsafe { *out_revision = revision };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Reset to identity, as a committed (undoable) edit.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_reset_edit(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out_revision: *mut i64,
+) -> i32 {
+    match guard("latent_library_reset_edit", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        let revision = lib.reset_edit(&id).map_err(|e| e.to_string())?;
+        if !out_revision.is_null() {
+            unsafe { *out_revision = revision };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Step the undo cursor back and apply that state. [`LATENT_ABSENT`] when nothing to undo.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_undo(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out: *mut LatentEditState,
+) -> i32 {
+    match guard("latent_library_undo", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        match lib.undo(&id).map_err(|e| e.to_string())? {
+            Some(state) => {
+                if !out.is_null() {
+                    unsafe { *out = LatentEditState::from_core(&state) };
+                }
+                Ok(Some(()))
+            }
+            None => Ok(None),
+        }
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// Step the undo cursor forward and apply that state. [`LATENT_ABSENT`] when nothing to redo.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_redo(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out: *mut LatentEditState,
+) -> i32 {
+    match guard("latent_library_redo", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        match lib.redo(&id).map_err(|e| e.to_string())? {
+            Some(state) => {
+                if !out.is_null() {
+                    unsafe { *out = LatentEditState::from_core(&state) };
+                }
+                Ok(Some(()))
+            }
+            None => Ok(None),
+        }
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// Undo/redo cursor position, for enabling the buttons.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_edit_position(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out: *mut LatentEditPosition,
+) -> i32 {
+    match guard("latent_library_edit_position", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let id = parse_id_arg(photo_id)?;
+        let pos = lib.edit_position(&id).map_err(|e| e.to_string())?;
+        unsafe {
+            *out = LatentEditPosition {
+                history_len: pos.history_len as i32,
+                cursor: pos.cursor as i32,
+                can_undo: i32::from(pos.can_undo()),
+                can_redo: i32::from(pos.can_redo()),
+            };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+
+/// Export container codes.
+pub const LATENT_EXPORT_JPEG: i32 = 0;
+/// Uncompressed 8-bit TIFF.
+pub const LATENT_EXPORT_TIFF8: i32 = 1;
+/// Uncompressed 16-bit TIFF.
+pub const LATENT_EXPORT_TIFF16: i32 = 2;
+
+/// What an export produced.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentExportReport {
+    /// Bytes written.
+    pub bytes: i64,
+    /// Exported width after crop.
+    pub width: i32,
+    /// Exported height after crop.
+    pub height: i32,
+    /// Container and settings, in words.
+    pub format: [c_char; LATENT_TEXT_MAX],
+    /// Description of the embedded profile.
+    pub embedded_profile: [c_char; LATENT_TEXT_MAX],
+}
+
+/// Export a catalogued photo at full resolution with its stored edits applied.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_export(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    dest: *const c_char,
+    format: i32,
+    jpeg_quality: i32,
+    out: *mut LatentExportReport,
+) -> i32 {
+    match guard("latent_library_export", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        let dest = cstr_to_path(dest)?;
+        let fmt = match format {
+            LATENT_EXPORT_JPEG => latent_app::ExportFormat::Jpeg {
+                quality: jpeg_quality.clamp(1, 100) as u8,
+            },
+            LATENT_EXPORT_TIFF8 => latent_app::ExportFormat::Tiff {
+                bits: latent_app::TiffDepth::Eight,
+            },
+            LATENT_EXPORT_TIFF16 => latent_app::ExportFormat::Tiff {
+                bits: latent_app::TiffDepth::Sixteen,
+            },
+            other => return Err(format!("unknown export format {other}")),
+        };
+        let report = lib.export_photo(&id, &dest, fmt).map_err(|e| e.to_string())?;
+        if !out.is_null() {
+            let mut r = LatentExportReport {
+                bytes: report.bytes as i64,
+                width: report.width as i32,
+                height: report.height as i32,
+                format: [0; LATENT_TEXT_MAX],
+                embedded_profile: [0; LATENT_TEXT_MAX],
+            };
+            write_fixed(r.format.as_mut_ptr(), LATENT_TEXT_MAX, &report.format);
+            write_fixed(
+                r.embedded_profile.as_mut_ptr(),
+                LATENT_TEXT_MAX,
+                &report.embedded_profile,
+            );
+            unsafe { *out = r };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preferences and cache
+// ---------------------------------------------------------------------------
+
+/// The preference set, mirroring `latent_app::prefs::Preferences`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatentPreferences {
+    /// Preferred memory budget in MB; 0 means automatic.
+    pub memory_budget_mb: i32,
+    /// Longest edge of generated thumbnails.
+    pub thumbnail_max_edge: i32,
+    /// JPEG quality of generated thumbnails.
+    pub thumbnail_quality: i32,
+    /// Generate render thumbnails at import for files with no embedded preview.
+    pub render_thumbnails_on_import: i32,
+}
+
+/// Cache accounting.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LatentCacheStats {
+    /// Preview rows in the catalog.
+    pub rows: i32,
+    /// Payload files on disk.
+    pub files: i32,
+    /// Total payload bytes.
+    pub bytes: i64,
+}
+
+fn prefs_to_c(p: &latent_app::Preferences) -> LatentPreferences {
+    LatentPreferences {
+        memory_budget_mb: p.memory_budget_mb.map(|v| v as i32).unwrap_or(0),
+        thumbnail_max_edge: p.thumbnail_max_edge as i32,
+        thumbnail_quality: i32::from(p.thumbnail_quality),
+        render_thumbnails_on_import: i32::from(p.render_thumbnails_on_import),
+    }
+}
+
+/// Read the preference set.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_preferences(
+    handle: *mut c_void,
+    out: *mut LatentPreferences,
+) -> i32 {
+    match guard("latent_library_preferences", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let prefs = lib.preferences().map_err(|e| e.to_string())?;
+        unsafe { *out = prefs_to_c(&prefs) };
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Store the preference set.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_preferences(
+    handle: *mut c_void,
+    prefs: *const LatentPreferences,
+) -> i32 {
+    match guard("latent_library_set_preferences", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        if prefs.is_null() {
+            return Err("null preferences".into());
+        }
+        let c = unsafe { *prefs };
+        let p = latent_app::Preferences {
+            memory_budget_mb: if c.memory_budget_mb > 0 {
+                Some(c.memory_budget_mb as u32)
+            } else {
+                None
+            },
+            thumbnail_max_edge: c.thumbnail_max_edge.max(64) as u32,
+            thumbnail_quality: c.thumbnail_quality.clamp(1, 100) as u8,
+            render_thumbnails_on_import: c.render_thumbnails_on_import != 0,
+        };
+        lib.set_preferences(&p).map_err(|e| e.to_string())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Cache accounting.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_cache_stats(
+    handle: *mut c_void,
+    out: *mut LatentCacheStats,
+) -> i32 {
+    match guard("latent_library_cache_stats", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let s = lib.cache_stats().map_err(|e| e.to_string())?;
+        unsafe {
+            *out = LatentCacheStats {
+                rows: s.rows as i32,
+                files: s.files as i32,
+                bytes: s.bytes as i64,
+            };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Empty the disposable preview cache, returning what was there before.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_clear_cache(
+    handle: *mut c_void,
+    out: *mut LatentCacheStats,
+) -> i32 {
+    match guard("latent_library_clear_cache", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let s = lib.clear_cache().map_err(|e| e.to_string())?;
+        if !out.is_null() {
+            unsafe {
+                *out = LatentCacheStats {
+                    rows: s.rows as i32,
+                    files: s.files as i32,
+                    bytes: s.bytes as i64,
+                };
+            }
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Handle accessors
 //
 // `Library` is held behind a `&mut` borrow in the import/availability paths and a `&`
@@ -1086,7 +1551,7 @@ mod tests {
 
         fn err(&self) -> String {
             let mut buf = [0 as c_char; 512];
-            let n = unsafe { latent_last_error(buf.as_mut_ptr(), buf.len()) };
+            let n = latent_last_error(buf.as_mut_ptr(), buf.len());
             let bytes: Vec<u8> = buf[..n.max(0) as usize].iter().map(|&b| b as u8).collect();
             String::from_utf8_lossy(&bytes).into_owned()
         }
@@ -1171,7 +1636,7 @@ mod tests {
         let h = unsafe { latent_library_open(ptr::null(), ptr::null(), ptr::null(), 0) };
         assert!(h.is_null());
         let mut buf = [0 as c_char; 512];
-        let n = unsafe { latent_last_error(buf.as_mut_ptr(), buf.len()) };
+        let n = latent_last_error(buf.as_mut_ptr(), buf.len());
         assert!(n > 0, "a failure must leave a message behind");
         let msg = fixed_to_string(&buf[..n as usize]);
         assert!(msg.contains("null path"), "unexpected message: {msg}");
@@ -1180,12 +1645,12 @@ mod tests {
     #[test]
     fn default_paths_are_reported_as_absolute() {
         let mut buf = [0 as c_char; LATENT_PATH_MAX];
-        let n = unsafe { latent_default_catalog_path(buf.as_mut_ptr(), buf.len()) };
+        let n = latent_default_catalog_path(buf.as_mut_ptr(), buf.len());
         let p = fixed_to_string(&buf[..n as usize]);
         assert_eq!(PathBuf::from(&p), default_catalog_path());
         assert!(p.ends_with(".latent"), "{p}");
 
-        let n = unsafe { latent_default_asset_dir(buf.as_mut_ptr(), buf.len()) };
+        let n = latent_default_asset_dir(buf.as_mut_ptr(), buf.len());
         let a = fixed_to_string(&buf[..n as usize]);
         assert_eq!(PathBuf::from(&a), default_asset_dir());
     }
@@ -1242,9 +1707,15 @@ mod tests {
             );
             assert!(w > 0 && hh > 0);
             let prov_text = fixed_to_string(&prov);
+            // Whichever kind of thumbnail exists, its label must say what it is: a camera
+            // preview says it is not a Latent render, a generated one says it is a reduced
+            // resolution Latent render. A label that claimed neither would let the shell
+            // present one as the other.
             assert!(
-                prov_text.contains("not a Latent render"),
-                "the C ABI must hand the shell the honest label, got {prov_text:?}"
+                prov_text.contains("not a Latent render")
+                    || (prov_text.contains("Latent render preview")
+                        && prov_text.contains("reduced resolution")),
+                "the C ABI must hand the shell an honest label, got {prov_text:?}"
             );
             let mut len = 0usize;
             let bytes = unsafe { latent_thumbnail_bytes(thumb, &mut len) };

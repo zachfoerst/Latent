@@ -16,3 +16,6 @@ latent-catalog.workspace = true
 
 [dev-dependencies]
 latent-dng-fixture.workspace = true
+# Test-only: decodes exported JPEGs so export tests verify pixels with an independent
+# decoder rather than trusting the encoder that wrote them. Never linked into a binary.
+jpeg-decoder.workspace = true

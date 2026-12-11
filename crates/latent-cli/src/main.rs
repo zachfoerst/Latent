@@ -41,6 +41,27 @@ CATALOG COMMANDS
 
 IMAGE COMMANDS
     render <file> -o <out.png>   Decode and render through the real pipeline to PNG
+    export <id|file> -o <out>    Full-resolution JPEG/TIFF export with embedded sRGB
+                                 (container: --tiff or --tiff-bits 8|16, else the output
+                                 extension .tif/.tiff; --quality N sets JPEG quality)
+
+EDIT COMMANDS
+    edit <id|file> show          Print the stored edit state
+    edit <id|file> set           Apply --exposure/--temperature/--tint/--contrast/
+                                 --saturation/--crop and commit a new revision
+    edit <id|file> reset         Commit the identity state
+    edit <id|file> undo|redo     Walk the persisted edit history
+    edit <id|file> history       List committed revisions
+
+    render/edit accept the same adjustment flags; on `render` they override the stored
+    state without writing it, on `edit set` they commit it.
+
+SETTINGS COMMANDS
+    prefs [show]                 Show or set performance preferences
+                                 (--memory-budget MB --thumb-edge PX --thumb-quality Q
+                                  --no-thumbs-on-import)
+    cache stats|clear            Report or empty the disposable preview cache
+
     thumb  <file> -o <out.jpg>   Extract the embedded camera preview (labelled as such)
     bench  <file>                Measure decode and render time and memory
 
@@ -131,6 +152,10 @@ fn main() {
         "render" => cmd_render(&args),
         "thumb" => cmd_thumb(&args),
         "bench" => cmd_bench(&args),
+        "edit" => cmd_edit(&args),
+        "export" => cmd_export(&args),
+        "prefs" => cmd_prefs(&args),
+        "cache" => cmd_cache(&args),
         other => Err(format!(
             "unknown command {other:?}\n\nrun `latent help` for the command list"
         )),
@@ -495,6 +520,7 @@ fn cmd_import(args: &Args) -> Result<(), String> {
         extract_previews: !args.boolean(&["no-previews"]),
         attempt_unknown_extensions: args.boolean(&["attempt-unknown"]),
         verify_decode: args.boolean(&["verify", "verify-decode"]),
+        render_missing_thumbnails: !args.boolean(&["no-thumbs"]),
     };
 
     println!("Importing {} (add in place)", dir.display());
@@ -560,6 +586,232 @@ fn cmd_import(args: &Args) -> Result<(), String> {
     println!("catalog now holds {} photo(s)", library.photo_count().map_err(|e| e.to_string())?);
     println!();
     println!("Originals were opened read-only. Nothing was moved, renamed or rewritten.");
+    Ok(())
+}
+
+/// Accept a 32-hex photo id or a file path, and resolve either to a catalogued photo.
+fn resolve_photo(
+    library: &latent_app::Library,
+    arg: &str,
+) -> Result<latent_app::PhotoSummary, String> {
+    if let Some(id) = latent_core::PhotoId::parse(arg) {
+        return library
+            .photos(latent_app::SortOrder::ImportOrderAsc)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|p| p.photo_id == id)
+            .ok_or_else(|| format!("no photo with id {arg} in this catalog"));
+    }
+    let path = PathBuf::from(arg);
+    let record = library
+        .catalog()
+        .photo_by_path(&path)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{arg} is neither a photo id nor a catalogued path"))?;
+    Ok(latent_app::PhotoSummary {
+        photo_id: record.photo_id,
+        file_name: record.file_name,
+        path: record.file_path,
+        camera: record.metadata.camera(),
+        captured_at_unix: record.metadata.timestamp_unix,
+        dimensions: (record.metadata.width, record.metadata.height),
+        megapixels: record.metadata.megapixels(),
+        online: record.online,
+        has_preview: false,
+        raw_bits: record.metadata.raw_bits,
+    })
+}
+
+fn print_edit_state(id: &str, state: &latent_app::EditState) {
+    println!("photo {id}: {}", state.describe());
+    println!(
+        "  exposure {:+.3} stops | temperature {:+.3} | tint {:+.3} | contrast {:+.3} | saturation {:+.3}",
+        state.exposure_stops, state.temperature, state.tint, state.contrast, state.saturation
+    );
+    if state.crop_enabled {
+        println!(
+            "  crop x={:.4} y={:.4} w={:.4} h={:.4}",
+            state.crop.x, state.crop.y, state.crop.width, state.crop.height
+        );
+    }
+}
+
+fn cmd_edit(args: &Args) -> Result<(), String> {
+    let mut library = args.open_library()?;
+    let target = args.positional(1)?;
+    let action = args.positional(2).unwrap_or_else(|_| "show".to_string());
+    let photo = resolve_photo(&library, &target)?;
+    let id = photo.photo_id;
+
+    match action.as_str() {
+        "show" => {
+            let state = library.edit(&id).map_err(|e| e.to_string())?;
+            print_edit_state(&id.to_hex(), &state);
+            let pos = library.edit_position(&id).map_err(|e| e.to_string())?;
+            println!(
+                "  history: {} committed state(s), cursor at {} (undo {}, redo {})",
+                pos.history_len,
+                pos.cursor,
+                if pos.can_undo() { "available" } else { "-" },
+                if pos.can_redo() { "available" } else { "-" }
+            );
+        }
+        "set" => {
+            let mut state = library.edit(&id).map_err(|e| e.to_string())?;
+            if let Some(v) = args.flag(&["exposure"]) {
+                state.exposure_stops = v.parse().map_err(|_| "--exposure expects a number")?;
+            }
+            if let Some(v) = args.flag(&["temperature"]) {
+                state.temperature = v.parse().map_err(|_| "--temperature expects -1..1")?;
+            }
+            if let Some(v) = args.flag(&["tint"]) {
+                state.tint = v.parse().map_err(|_| "--tint expects -1..1")?;
+            }
+            if let Some(v) = args.flag(&["contrast"]) {
+                state.contrast = v.parse().map_err(|_| "--contrast expects -1..1")?;
+            }
+            if let Some(v) = args.flag(&["saturation"]) {
+                state.saturation = v.parse().map_err(|_| "--saturation expects -1..1")?;
+            }
+            if let Some(c) = args.flag(&["crop"]) {
+                let n: Vec<f32> = c
+                    .split(',')
+                    .map(|p| p.parse::<f32>().map_err(|_| "--crop expects x,y,w,h"))
+                    .collect::<Result<_, _>>()?;
+                if n.len() != 4 {
+                    return Err("--crop expects x,y,w,h".into());
+                }
+                state.crop = latent_app::CropRect { x: n[0], y: n[1], width: n[2], height: n[3] };
+                state.crop_enabled = true;
+            }
+            if args.boolean(&["no-crop"]) {
+                state.crop_enabled = false;
+            }
+            let revision = library.set_edit(&id, &state).map_err(|e| e.to_string())?;
+            println!("committed revision {revision}");
+            print_edit_state(&id.to_hex(), &library.edit(&id).map_err(|e| e.to_string())?);
+        }
+        "reset" => {
+            let revision = library.reset_edit(&id).map_err(|e| e.to_string())?;
+            println!("reset to identity as revision {revision}");
+        }
+        "undo" => match library.undo(&id).map_err(|e| e.to_string())? {
+            Some(state) => {
+                println!("undone; now at:");
+                print_edit_state(&id.to_hex(), &state);
+            }
+            None => println!("nothing to undo"),
+        },
+        "redo" => match library.redo(&id).map_err(|e| e.to_string())? {
+            Some(state) => {
+                println!("redone; now at:");
+                print_edit_state(&id.to_hex(), &state);
+            }
+            None => println!("nothing to redo"),
+        },
+        "history" => {
+            let history = library.edit_history(&id).map_err(|e| e.to_string())?;
+            if history.is_empty() {
+                println!("no committed edits");
+            }
+            for r in &history {
+                println!(
+                    "  revision {} at {}: {}",
+                    r.revision,
+                    format_unix(r.created_at_unix),
+                    r.state.describe()
+                );
+            }
+        }
+        other => return Err(format!("unknown edit action {other:?} (show, set, reset, undo, redo, history)")),
+    }
+    Ok(())
+}
+
+fn cmd_export(args: &Args) -> Result<(), String> {
+    let library = args.open_library()?;
+    let target = args.positional(1)?;
+    let out = PathBuf::from(args.flag(&["o", "out", "output"]).ok_or("export requires -o <file>")?);
+    let photo = resolve_photo(&library, &target)?;
+    // The container comes from the flags when given, otherwise from the output extension:
+    // silently writing JPEG bytes into a path the user named .tif would be a trap.
+    let tiff_bits = args.usize_flag(&["tiff-bits"], 0)?;
+    if tiff_bits != 0 && tiff_bits != 8 && tiff_bits != 16 {
+        return Err("--tiff-bits accepts 8 or 16".to_string());
+    }
+    let extension = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let wants_tiff =
+        args.boolean(&["tiff"]) || tiff_bits == 16 || matches!(extension.as_deref(), Some("tif") | Some("tiff"));
+    let format = if wants_tiff {
+        latent_app::ExportFormat::Tiff {
+            bits: if tiff_bits == 16 {
+                latent_app::TiffDepth::Sixteen
+            } else {
+                latent_app::TiffDepth::Eight
+            },
+        }
+    } else {
+        latent_app::ExportFormat::Jpeg {
+            quality: args.usize_flag(&["quality"], 92)? as u8,
+        }
+    };
+    let report = library
+        .export_photo(&photo.photo_id, &out, format)
+        .map_err(|e| e.to_string())?;
+    println!("{}", report.summary());
+    println!("edits applied: {}", report.edits.describe());
+    Ok(())
+}
+
+fn cmd_prefs(args: &Args) -> Result<(), String> {
+    let mut library = args.open_library()?;
+    let mut prefs = library.preferences().map_err(|e| e.to_string())?;
+    let mut changed = false;
+    if let Some(v) = args.flag(&["memory-budget"]) {
+        prefs.memory_budget_mb = Some(v.parse().map_err(|_| "--memory-budget expects MB")?);
+        changed = true;
+    }
+    if let Some(v) = args.flag(&["thumb-edge"]) {
+        prefs.thumbnail_max_edge = v.parse().map_err(|_| "--thumb-edge expects pixels")?;
+        changed = true;
+    }
+    if let Some(v) = args.flag(&["thumb-quality"]) {
+        prefs.thumbnail_quality = v.parse().map_err(|_| "--thumb-quality expects 1-100")?;
+        changed = true;
+    }
+    if args.boolean(&["no-thumbs-on-import"]) {
+        prefs.render_thumbnails_on_import = false;
+        changed = true;
+    }
+    if args.boolean(&["thumbs-on-import"]) {
+        prefs.render_thumbnails_on_import = true;
+        changed = true;
+    }
+    if changed {
+        library.set_preferences(&prefs).map_err(|e| e.to_string())?;
+        println!("stored.");
+    }
+    println!("{}", prefs.describe());
+    Ok(())
+}
+
+fn cmd_cache(args: &Args) -> Result<(), String> {
+    let mut library = args.open_library()?;
+    match args.positional(1).unwrap_or_else(|_| "stats".to_string()).as_str() {
+        "stats" => {
+            let stats = library.cache_stats().map_err(|e| e.to_string())?;
+            println!("{}", stats.summary());
+        }
+        "clear" => {
+            let before = library.clear_cache().map_err(|e| e.to_string())?;
+            println!("cleared: {}", before.summary());
+            println!("remaining: {}", library.cache_stats().map_err(|e| e.to_string())?.summary());
+        }
+        other => return Err(format!("unknown cache action {other:?} (stats, clear)")),
+    }
     Ok(())
 }
 
@@ -879,7 +1131,37 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
         exposure_stops: args.f32_flag(&["exposure"], 0.0)?,
         exposure_mode,
         intent,
+        edits_override: edit_overrides(args)?,
     })
+}
+
+/// Edit overrides from the command line, or `None` when none were given (meaning "use the
+/// photo's stored edits").
+fn edit_overrides(args: &Args) -> Result<Option<latent_app::EditState>, String> {
+    let names = ["exposure", "temperature", "tint", "contrast", "saturation", "crop"];
+    if !names.iter().any(|n| args.flag(&[n]).is_some()) {
+        return Ok(None);
+    }
+    let mut e = latent_app::EditState::identity();
+    e.exposure_stops = args.f32_flag(&["exposure"], 0.0)?;
+    e.temperature = args.f32_flag(&["temperature"], 0.0)?;
+    e.tint = args.f32_flag(&["tint"], 0.0)?;
+    e.contrast = args.f32_flag(&["contrast"], 0.0)?;
+    e.saturation = args.f32_flag(&["saturation"], 0.0)?;
+    if let Some(c) = args.flag(&["crop"]) {
+        let parts: Vec<&str> = c.split(',').collect();
+        if parts.len() != 4 {
+            return Err("--crop expects x,y,width,height as fractions, e.g. 0.1,0.1,0.8,0.8".into());
+        }
+        let nums: Result<Vec<f32>, String> = parts
+            .iter()
+            .map(|p| p.parse::<f32>().map_err(|_| format!("--crop part {p:?} is not a number")))
+            .collect();
+        let n = nums?;
+        e.crop = latent_app::CropRect { x: n[0], y: n[1], width: n[2], height: n[3] };
+        e.crop_enabled = true;
+    }
+    Ok(Some(e.clamped()))
 }
 
 // ---------------------------------------------------------------------------

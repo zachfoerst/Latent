@@ -16,7 +16,7 @@
 use latent_core::error::{Error, Result};
 
 /// Schema version this build of Latent writes.
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// One schema migration.
 pub struct Migration {
@@ -31,7 +31,8 @@ pub struct Migration {
 /// Every migration Latent knows about, oldest first.
 ///
 /// **Append only.** Never edit an entry that has shipped; add a new one instead.
-pub static MIGRATIONS: &[Migration] = &[Migration {
+pub static MIGRATIONS: &[Migration] = &[
+    Migration {
     version: 1,
     description: "initial catalog: photos, previews, import log",
     sql: r#"
@@ -142,7 +143,73 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at_unix INTEGER NOT NULL
 );
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        description: "non-destructive edits, edit history and preferences",
+        sql: MIGRATION_2_SQL,
+    },
+];
+
+/// Phase 2: non-destructive edit state, its history, and performance preferences.
+///
+/// Edits are stored as plain columns rather than a serialised blob on purpose: a blob would
+/// need a (de)serialisation dependency and would hide the parameter set from SQL, while
+/// columns keep every parameter queryable, defaultable and migratable. Adding a parameter
+/// later is an `ALTER TABLE ... ADD COLUMN` with an identity default, so old edits stay
+/// valid without rewriting rows.
+pub static MIGRATION_2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS edits (
+    photo_id         TEXT    PRIMARY KEY REFERENCES photos(photo_id) ON DELETE CASCADE,
+    schema_version   INTEGER NOT NULL,
+    exposure_stops   REAL    NOT NULL DEFAULT 0,
+    temperature      REAL    NOT NULL DEFAULT 0,
+    tint             REAL    NOT NULL DEFAULT 0,
+    contrast         REAL    NOT NULL DEFAULT 0,
+    saturation       REAL    NOT NULL DEFAULT 0,
+    crop_x           REAL    NOT NULL DEFAULT 0,
+    crop_y           REAL    NOT NULL DEFAULT 0,
+    crop_width       REAL    NOT NULL DEFAULT 1,
+    crop_height      REAL    NOT NULL DEFAULT 1,
+    crop_enabled     INTEGER NOT NULL DEFAULT 0,
+    revision         INTEGER NOT NULL DEFAULT 1,
+    engine_version   TEXT    NOT NULL DEFAULT '',
+    updated_at_unix  INTEGER NOT NULL DEFAULT 0
+);
+
+-- Append-only log of every committed edit state, per photo. This is what makes undo and
+-- redo survive a restart and what makes an edit reproducible: the render report names the
+-- revision it used.
+CREATE TABLE IF NOT EXISTS edit_history (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo_id         TEXT    NOT NULL REFERENCES photos(photo_id) ON DELETE CASCADE,
+    revision         INTEGER NOT NULL,
+    schema_version   INTEGER NOT NULL,
+    exposure_stops   REAL    NOT NULL,
+    temperature      REAL    NOT NULL,
+    tint             REAL    NOT NULL,
+    contrast         REAL    NOT NULL,
+    saturation       REAL    NOT NULL,
+    crop_x           REAL    NOT NULL,
+    crop_y           REAL    NOT NULL,
+    crop_width       REAL    NOT NULL,
+    crop_height      REAL    NOT NULL,
+    crop_enabled     INTEGER NOT NULL,
+    engine_version   TEXT    NOT NULL DEFAULT '',
+    created_at_unix  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS edit_history_photo ON edit_history(photo_id, revision);
+
+-- Performance and cache preferences (spec section 6). Key/value text keeps this table
+-- open-ended without a migration per setting; the keys Latent writes are documented in
+-- `latent_app::Preferences`.
+CREATE TABLE IF NOT EXISTS preferences (
+    key              TEXT    PRIMARY KEY,
+    value            TEXT    NOT NULL,
+    updated_at_unix  INTEGER NOT NULL
+);
+"#;
 
 /// BLAKE3 checksum of a migration's SQL, in hex.
 pub fn checksum(sql: &str) -> String {

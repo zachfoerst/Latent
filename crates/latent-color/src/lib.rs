@@ -26,7 +26,8 @@ pub mod matrix;
 pub mod spaces;
 pub mod tone;
 
-pub use cms::{lcms_version, working_space_profile, IccProfile, PixelFormat, ProfileSource, RenderIntent, Transform};
+pub use latent_core::edits as edits_params;
+pub use cms::{lcms_version, srgb_profile_bytes, working_space_profile, IccProfile, PixelFormat, ProfileSource, RenderIntent, Transform};
 pub use display::{render_to_display, DisplayOutput, DisplayProfile, ExposureMode};
 pub use exposure::{analyse as analyse_exposure, ExposureStats};
 pub use matrix::{bradford_cat, rgb_to_xyz_from_primaries, Mat3, Mat3f, Vec3};

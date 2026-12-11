@@ -78,6 +78,70 @@ impl ImageRgb8 {
         self.data
     }
 
+    /// Copy out a rectangular region, in pixels.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<ImageRgb8> {
+        if x + width > self.width || y + height > self.height || width == 0 || height == 0 {
+            return Err(Error::Geometry(format!(
+                "crop ({x}, {y}, {width}x{height}) lies outside a {}x{} image",
+                self.width, self.height
+            )));
+        }
+        let mut out = ImageRgb8::new(width, height);
+        let src_stride = self.width as usize * CHANNELS;
+        let dst_stride = width as usize * CHANNELS;
+        for row in 0..height as usize {
+            let from = (y as usize + row) * src_stride + (x as usize) * CHANNELS;
+            out.data[row * dst_stride..(row + 1) * dst_stride]
+                .copy_from_slice(&self.data[from..from + dst_stride]);
+        }
+        Ok(out)
+    }
+
+    /// Box-filter downscale to `target_width` x `target_height`.
+    ///
+    /// Used for cached render thumbnails, where nearest-neighbour would alias badly. Each
+    /// output pixel averages the whole input box it covers, which is what keeps moire and
+    /// colour speckle out of a 300-pixel tile made from a 44-megapixel frame.
+    pub fn downscale_box(&self, target_width: u32, target_height: u32) -> Result<ImageRgb8> {
+        if target_width == 0 || target_height == 0 {
+            return Err(Error::Geometry("cannot downscale to zero".into()));
+        }
+        if target_width > self.width || target_height > self.height {
+            return Err(Error::Geometry(format!(
+                "box downscale to {target_width}x{target_height} is an upscale of {}x{}",
+                self.width, self.height
+            )));
+        }
+        let mut out = ImageRgb8::new(target_width, target_height);
+        for oy in 0..target_height {
+            let y0 = (oy as u64 * self.height as u64 / target_height as u64) as usize;
+            let y1 = (((oy + 1) as u64) * self.height as u64 / target_height as u64) as usize;
+            let y1 = y1.max(y0 + 1).min(self.height as usize);
+            for ox in 0..target_width {
+                let x0 = (ox as u64 * self.width as u64 / target_width as u64) as usize;
+                let x1 = (((ox + 1) as u64) * self.width as u64 / target_width as u64) as usize;
+                let x1 = x1.max(x0 + 1).min(self.width as usize);
+                let mut acc = [0u32; 3];
+                let mut count = 0u32;
+                for sy in y0..y1 {
+                    let row = sy * self.width as usize;
+                    for sx in x0..x1 {
+                        let i = (row + sx) * CHANNELS;
+                        acc[0] += u32::from(self.data[i]);
+                        acc[1] += u32::from(self.data[i + 1]);
+                        acc[2] += u32::from(self.data[i + 2]);
+                        count += 1;
+                    }
+                }
+                let o = (oy as usize * target_width as usize + ox as usize) * CHANNELS;
+                out.data[o] = (acc[0] / count) as u8;
+                out.data[o + 1] = (acc[1] / count) as u8;
+                out.data[o + 2] = (acc[2] / count) as u8;
+            }
+        }
+        Ok(out)
+    }
+
     /// Pointer to the first byte, for FFI.
     pub fn as_ptr(&self) -> *const u8 {
         self.data.as_ptr()
@@ -131,6 +195,25 @@ pub struct ImageRgbF32 {
 }
 
 impl ImageRgbF32 {
+    /// Copy out a rectangular region, in pixels.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<ImageRgbF32> {
+        if x + width > self.width || y + height > self.height || width == 0 || height == 0 {
+            return Err(Error::Geometry(format!(
+                "crop ({x}, {y}, {width}x{height}) lies outside a {}x{} image",
+                self.width, self.height
+            )));
+        }
+        let mut out = ImageRgbF32::new(width, height);
+        let src_stride = self.width as usize * CHANNELS;
+        let dst_stride = width as usize * CHANNELS;
+        for row in 0..height as usize {
+            let from = (y as usize + row) * src_stride + (x as usize) * CHANNELS;
+            out.data[row * dst_stride..(row + 1) * dst_stride]
+                .copy_from_slice(&self.data[from..from + dst_stride]);
+        }
+        Ok(out)
+    }
+
     /// Allocate a zeroed image of the given geometry.
     pub fn new(width: u32, height: u32) -> Self {
         let data = vec![0f32; (width as usize) * (height as usize) * CHANNELS];
@@ -233,6 +316,53 @@ mod tests {
         // An image already smaller than the limit is passed through unchanged.
         let small = ImageRgb8::new(10, 8);
         assert_eq!(small.downscale_to_fit(100).unwrap(), small);
+    }
+
+    #[test]
+    fn crop_extracts_the_requested_region_and_rejects_out_of_bounds() {
+        let mut img = ImageRgbF32::new(4, 3);
+        for (i, v) in img.data_mut().iter_mut().enumerate() {
+            *v = i as f32;
+        }
+        let c = img.crop(1, 1, 2, 2).unwrap();
+        assert_eq!((c.width(), c.height()), (2, 2));
+        // Row 1 of the source starts at sample 12; the crop takes columns 1..3.
+        assert_eq!(c.data()[0], 15.0);
+        assert_eq!(c.data()[1], 16.0);
+        assert_eq!(c.data()[2], 17.0);
+        assert!(img.crop(3, 0, 2, 1).is_err(), "crop past the right edge must fail");
+        assert!(img.crop(0, 0, 0, 1).is_err(), "zero-width crop must fail");
+
+        let img8 = ImageRgb8::new(4, 3);
+        assert!(img8.crop(1, 1, 3, 2).is_ok());
+        assert!(img8.crop(1, 1, 4, 3).is_err());
+    }
+
+    #[test]
+    fn box_downscale_averages_rather_than_samples() {
+        // A 4x4 image of alternating black/white columns must downscale to mid grey, not to
+        // whichever column nearest-neighbour happened to land on.
+        let mut img = ImageRgb8::new(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = if x % 2 == 0 { 0 } else { 255 };
+                let i = (y * 4 + x) * 3;
+                img.data_mut()[i..i + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        let small = img.downscale_box(2, 2).unwrap();
+        for v in small.data() {
+            assert!(
+                (126..=129).contains(v),
+                "box filter must average the checker to mid grey, got {v}"
+            );
+        }
+        // Identity size is a copy.
+        let same = img.downscale_box(4, 4).unwrap();
+        assert_eq!(same.data(), img.data());
+        // Upscaling is refused: a thumbnail generator must not invent resolution.
+        assert!(img.downscale_box(8, 8).is_err());
+        assert!(img.downscale_box(0, 2).is_err());
     }
 
     #[test]

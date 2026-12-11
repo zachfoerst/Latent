@@ -41,6 +41,8 @@ blake3 = "=1.8.9"
 thiserror = "=2.0.21"
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 png = "=0.18.1"
+jpeg-decoder = "=0.3.2"
+jpeg-encoder = "=0.7.1"
 
 # Build-time only (never linked into a shipped artifact).
 cc = "=1.13.0"

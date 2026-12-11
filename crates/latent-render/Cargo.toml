@@ -11,3 +11,4 @@ description = "Render pipeline: RAW decode -> scene-linear working space -> colo
 latent-core.workspace = true
 latent-color.workspace = true
 latent-raw.workspace = true
+jpeg-encoder.workspace = true

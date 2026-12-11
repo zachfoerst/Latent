@@ -12,6 +12,11 @@
 #![deny(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod editing;
+pub mod exporting;
+pub mod prefs;
+
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,6 +36,10 @@ use latent_render::{
 // on the catalog or decoder crates directly.
 pub use latent_catalog::{sqlite_version, ImportLogEntry as CatalogImportLogEntry, SortOrder, ENGINE_VERSION};
 pub use latent_color::display::DisplayPrecision;
+pub use latent_core::edits::{CropRect, EditState, EDIT_SCHEMA_VERSION};
+pub use latent_render::export::{ExportFormat, TiffDepth};
+pub use exporting::ExportReport;
+pub use prefs::Preferences;
 pub use latent_render::{
     camera_count, camera_list, decoder_summary, dng_version_text, libraw_version, DecodeOptions,
     Demosaic, HighlightMode, OutputSpace, RawFileInfo,
@@ -84,6 +93,10 @@ pub struct ImportOptions {
     /// [`ImportReport::decode_failures`] while still being catalogued, because the file
     /// does exist and hiding it would be worse.
     pub verify_decode: bool,
+    /// For files with no embedded preview, generate a thumbnail by rendering at preview
+    /// quality and box-downsampling. Costs a preview-quality decode per such file at import
+    /// time; without it the grid shows a labelled placeholder instead.
+    pub render_missing_thumbnails: bool,
 }
 
 impl Default for ImportOptions {
@@ -94,6 +107,7 @@ impl Default for ImportOptions {
             extract_previews: true,
             attempt_unknown_extensions: false,
             verify_decode: false,
+            render_missing_thumbnails: true,
         }
     }
 }
@@ -313,6 +327,10 @@ pub struct RenderRequest {
     pub intent: RenderIntent,
     /// Numeric precision of the display transform.
     pub precision: DisplayPrecision,
+    /// Edit state to apply instead of the photo's stored one. `None` means "use what is
+    /// stored", which is what the detail view wants; the editing panel passes an explicit
+    /// state so a slider drag does not write to the catalog on every tick.
+    pub edits_override: Option<EditState>,
 }
 
 impl Default for RenderRequest {
@@ -323,6 +341,7 @@ impl Default for RenderRequest {
             exposure_mode: ExposureMode::Auto,
             intent: RenderIntent::default(),
             precision: DisplayPrecision::default(),
+            edits_override: None,
         }
     }
 }
@@ -349,6 +368,7 @@ impl RenderRequest {
             exposure_stops: self.exposure_stops,
             intent: self.intent,
             precision: self.precision,
+            edits: EditState::identity(),
         }
     }
 }
@@ -361,6 +381,9 @@ pub struct Library {
     /// into the [`ImportReport`] at the end of each import run.
     pending_decode_failures: Vec<ImportFailure>,
     pending_preview_failures: Vec<ImportFailure>,
+    /// Undo/redo cursors per photo. In-memory by design: the history they walk is durable,
+    /// the position within a session is not. See [`editing`].
+    edit_cursors: HashMap<PhotoId, usize>,
 }
 
 impl Library {
@@ -384,6 +407,7 @@ impl Library {
             display,
             pending_decode_failures: Vec::new(),
             pending_preview_failures: Vec::new(),
+            edit_cursors: HashMap::new(),
         })
     }
 
@@ -566,14 +590,28 @@ impl Library {
         match self.catalog.insert_photo(&input)? {
             ImportDecision::Inserted(id) => {
                 if options.extract_previews {
-                    // A file with no preview at all is normal, not a failure: the photo is
-                    // catalogued and the grid shows a labelled placeholder. A preview that
-                    // exists but cannot be displayed is worth reporting.
-                    if let Err(e) = self.cache_preview(&id, path) {
-                        self.pending_preview_failures.push(ImportFailure {
-                            path: path.to_path_buf(),
-                            reason: e.to_string(),
-                        });
+                    match self.cache_preview(&id, path) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            // No embedded preview. Generate a real Latent render thumbnail
+                            // instead, labelled as such, so the grid shows the photograph
+                            // rather than a placeholder (backlog P2-1). A file whose preview
+                            // exists but cannot be displayed is reported separately.
+                            if options.render_missing_thumbnails {
+                                if let Err(e) = self.cache_render_thumbnail(&id, path) {
+                                    self.pending_preview_failures.push(ImportFailure {
+                                        path: path.to_path_buf(),
+                                        reason: format!("could not generate a render thumbnail: {e}"),
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.pending_preview_failures.push(ImportFailure {
+                                path: path.to_path_buf(),
+                                reason: e.to_string(),
+                            });
+                        }
                     }
                 }
                 if options.verify_decode {
@@ -606,6 +644,40 @@ impl Library {
                 path: path.display().to_string(),
             }),
         }
+    }
+
+    /// Render at preview quality, box-downsample and store as a thumbnail labelled as a
+    /// Latent render. Used for files that carry no embedded preview of their own.
+    fn cache_render_thumbnail(&mut self, id: &PhotoId, path: &Path) -> Result<bool> {
+        let prefs = prefs::Preferences::load(self)?;
+        let working = latent_render::decode_to_working_space(
+            path,
+            &latent_render::DecodeOptions::preview(),
+        )?;
+        let output = latent_color::display::render_with_edits(
+            &working.image,
+            &self.display,
+            ExposureMode::Auto,
+            &EditState::identity(),
+            RenderIntent::RelativeColorimetric,
+            DisplayPrecision::Display8,
+        )?;
+        let jpeg = latent_render::export::encode_thumbnail_jpeg(
+            &output.image,
+            prefs.thumbnail_max_edge,
+            prefs.thumbnail_quality,
+        )?;
+        let (w, h) = thumbnail_dimensions(&output.image, prefs.thumbnail_max_edge);
+        self.catalog.save_preview(
+            id,
+            PreviewKind::LatentRender.storage_key(),
+            "JPEG",
+            w,
+            h,
+            &jpeg,
+            ENGINE_VERSION,
+        )?;
+        Ok(true)
     }
 
     /// Extract and store the embedded camera preview. Returns whether one was stored.
@@ -641,13 +713,26 @@ impl Library {
         let Some(bytes) = self.catalog.load_preview(id)? else {
             return Ok(None);
         };
+        // The provenance comes from what was stored, not from an assumption: a cached
+        // Latent render must never be presented as a camera preview or vice versa.
+        let provenance = if record.kind == PreviewKind::LatentRender.storage_key() {
+            PreviewKind::LatentRender
+        } else {
+            PreviewKind::EmbeddedCameraPreview
+        };
+        let provenance_label = match provenance {
+            PreviewKind::EmbeddedCameraPreview => PreviewKind::EmbeddedCameraPreview.label(),
+            PreviewKind::LatentRender => {
+                "Latent render preview — reduced resolution, not an export-quality render"
+            }
+        };
         Ok(Some(Thumbnail {
             bytes,
             format: record.format.clone(),
             width: record.width,
             height: record.height,
-            provenance: PreviewKind::EmbeddedCameraPreview,
-            provenance_label: PreviewKind::EmbeddedCameraPreview.label(),
+            provenance,
+            provenance_label,
         }))
     }
 
@@ -660,13 +745,18 @@ impl Library {
             .catalog
             .photo(id)?
             .ok_or_else(|| Error::NotFound(format!("no photo with id {id} in this catalog")))?;
-        self.render_path(&record.file_path, request)
+        let mut request = *request;
+        if request.edits_override.is_none() {
+            request.edits_override = Some(self.edit(id)?);
+        }
+        self.render_path(&record.file_path, &request)
     }
 
     /// Render a file that is not necessarily in the catalog. Used by the CLI and by tests.
     pub fn render_path(&self, path: &Path, request: &RenderRequest) -> Result<RenderedPhoto> {
-        let RenderResult { image, report } =
-            render(path, &self.display, &request.to_render_options())?;
+        let mut options = request.to_render_options();
+        options.edits = request.edits_override.unwrap_or_else(EditState::identity);
+        let RenderResult { image, report } = render(path, &self.display, &options)?;
         Ok(RenderedPhoto {
             image,
             provenance: report.provenance,
@@ -701,6 +791,8 @@ impl Library {
     /// personal metadata beyond what the caller already has.
     pub fn diagnostics(&self) -> Result<String> {
         let integrity = self.catalog.integrity_check()?;
+        let prefs = prefs::Preferences::load(self)?;
+        let cache = self.catalog.cache_stats()?;
         let (major, minor) = latent_color::lcms_version();
         Ok(format!(
             "Latent {engine}\n\
@@ -712,6 +804,8 @@ impl Library {
              catalog: {cat}\n\
              asset directory: {assets}\n\
              schema version: {schema}\n\
+             preferences: {prefs}\n\
+             preview cache: {cache}\n\
              {integrity}\n",
             engine = ENGINE_VERSION,
             decoder = decoder_summary(),
@@ -726,6 +820,8 @@ impl Library {
                 .unwrap_or_else(|| "(in memory)".to_string()),
             assets = self.catalog.asset_dir().display(),
             schema = integrity.schema_version,
+            prefs = prefs.describe(),
+            cache = cache.summary(),
             integrity = integrity.summary(),
         ))
     }
@@ -754,6 +850,19 @@ pub struct AvailabilityReport {
     pub online: usize,
     /// Paths that could not be found.
     pub missing: Vec<PathBuf>,
+}
+
+/// Dimensions a thumbnail will have after box-downscaling to `max_edge`.
+fn thumbnail_dimensions(image: &latent_core::image::ImageRgb8, max_edge: u32) -> (u32, u32) {
+    let longest = image.width().max(image.height());
+    if longest <= max_edge || longest == 0 {
+        return (image.width(), image.height());
+    }
+    let scale = f64::from(max_edge) / f64::from(longest);
+    (
+        ((f64::from(image.width()) * scale).round() as u32).max(1),
+        ((f64::from(image.height()) * scale).round() as u32).max(1),
+    )
 }
 
 /// Walk `dir` collecting regular files.
@@ -866,9 +975,18 @@ mod tests {
         let photos = t.photos_dir();
         let file = write_fixture(&photos, "a.dng", 8000);
 
+        // Thumbnail generation off, so this test observes the raw "no embedded preview"
+        // case; with generation on (the default) the grid gets a labelled Latent render
+        // instead, which is covered by its own test.
         let report = t
             .library
-            .import_folder(&photos, &ImportOptions::default())
+            .import_folder(
+                &photos,
+                &ImportOptions {
+                    render_missing_thumbnails: false,
+                    ..ImportOptions::default()
+                },
+            )
             .unwrap();
         assert_eq!(report.imported.len(), 1, "{}", report.summary());
         assert_eq!(report.failures, vec![]);
@@ -1250,7 +1368,7 @@ mod tests {
         assert!(text.contains("Little CMS"), "{text}");
         assert!(text.contains("ACEScg"), "{text}");
         assert!(text.contains("integrity_check=ok"), "{text}");
-        assert!(text.contains("schema version: 1"), "{text}");
+        assert!(text.contains("schema version: 2"), "{text}");
     }
 
     #[test]

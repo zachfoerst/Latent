@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
+use latent_core::edits::EditState;
 use latent_core::error::{Error, Result};
 use latent_core::meta::SourceMetadata;
 use latent_core::{ContentHash, PhotoId};
@@ -196,6 +197,40 @@ pub struct PreviewRecord {
     pub created_at_unix: i64,
     /// Engine version that produced it.
     pub engine_version: String,
+}
+
+/// One committed edit state, as recorded in the history log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditRevision {
+    /// Monotonic per-photo revision number.
+    pub revision: i64,
+    /// The state committed at that revision.
+    pub state: EditState,
+    /// When, in Unix seconds.
+    pub created_at_unix: i64,
+}
+
+/// Size of the disposable preview cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Preview rows in the catalog.
+    pub rows: usize,
+    /// Payload files present in the asset directory.
+    pub files: usize,
+    /// Total payload bytes.
+    pub bytes: u64,
+}
+
+impl CacheStats {
+    /// One-line description for the diagnostics panel.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} preview row(s), {} file(s), {:.1} MB",
+            self.rows,
+            self.files,
+            self.bytes as f64 / 1e6
+        )
+    }
 }
 
 /// One recorded import attempt, including failures.
@@ -957,6 +992,313 @@ impl Catalog {
         Ok(out)
     }
 
+    // ------------------------------------------------------------------
+    // Edits
+    // ------------------------------------------------------------------
+
+    /// Store an edit state, bumping its revision and appending to the history.
+    ///
+    /// The upsert and the history row share one transaction: a crash cannot leave a current
+    /// state with no history, or a history row with no current state. The state is clamped
+    /// here as well as at the API layer, because the catalog is the last gate before disk.
+    pub fn save_edit(&mut self, photo_id: &PhotoId, state: &EditState) -> Result<i64> {
+        let state = state.clamped();
+        let tx = self.conn.transaction().map_err(map_sqlite)?;
+        // Numbered from the history, not from the current-state row: undo moves the
+        // current row's revision backwards, and deriving from it would hand a fresh
+        // commit a revision number an older history row still owns.
+        let revision: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(revision), 0) + 1 FROM edit_history WHERE photo_id = ?1",
+                params![photo_id.to_hex()],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite)?;
+        let now = now_unix();
+
+        tx.execute(
+            "INSERT INTO edits (
+                photo_id, schema_version, exposure_stops, temperature, tint, contrast,
+                saturation, crop_x, crop_y, crop_width, crop_height, crop_enabled,
+                revision, engine_version, updated_at_unix
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(photo_id) DO UPDATE SET
+                schema_version = excluded.schema_version,
+                exposure_stops = excluded.exposure_stops,
+                temperature = excluded.temperature,
+                tint = excluded.tint,
+                contrast = excluded.contrast,
+                saturation = excluded.saturation,
+                crop_x = excluded.crop_x,
+                crop_y = excluded.crop_y,
+                crop_width = excluded.crop_width,
+                crop_height = excluded.crop_height,
+                crop_enabled = excluded.crop_enabled,
+                revision = excluded.revision,
+                engine_version = excluded.engine_version,
+                updated_at_unix = excluded.updated_at_unix",
+            params![
+                photo_id.to_hex(),
+                i64::from(state.schema_version),
+                f64::from(state.exposure_stops),
+                f64::from(state.temperature),
+                f64::from(state.tint),
+                f64::from(state.contrast),
+                f64::from(state.saturation),
+                f64::from(state.crop.x),
+                f64::from(state.crop.y),
+                f64::from(state.crop.width),
+                f64::from(state.crop.height),
+                i64::from(state.crop_enabled),
+                revision,
+                ENGINE_VERSION,
+                now,
+            ],
+        )
+        .map_err(map_sqlite)?;
+
+        tx.execute(
+            "INSERT INTO edit_history (
+                photo_id, revision, schema_version, exposure_stops, temperature, tint,
+                contrast, saturation, crop_x, crop_y, crop_width, crop_height, crop_enabled,
+                engine_version, created_at_unix
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                photo_id.to_hex(),
+                revision,
+                i64::from(state.schema_version),
+                f64::from(state.exposure_stops),
+                f64::from(state.temperature),
+                f64::from(state.tint),
+                f64::from(state.contrast),
+                f64::from(state.saturation),
+                f64::from(state.crop.x),
+                f64::from(state.crop.y),
+                f64::from(state.crop.width),
+                f64::from(state.crop.height),
+                i64::from(state.crop_enabled),
+                ENGINE_VERSION,
+                now,
+            ],
+        )
+        .map_err(map_sqlite)?;
+        tx.commit().map_err(map_sqlite)?;
+        Ok(revision)
+    }
+
+    /// Replace the current edit state at a given revision without appending history.
+    ///
+    /// Used by undo/redo, which move a cursor through existing history rather than writing
+    /// new states. Appending there would make every undo grow the log and make redo
+    /// ambiguous.
+    pub fn set_current_edit(
+        &mut self,
+        photo_id: &PhotoId,
+        state: &EditState,
+        revision: i64,
+    ) -> Result<()> {
+        let state = state.clamped();
+        self.conn
+            .execute(
+                "INSERT INTO edits (
+                    photo_id, schema_version, exposure_stops, temperature, tint, contrast,
+                    saturation, crop_x, crop_y, crop_width, crop_height, crop_enabled,
+                    revision, engine_version, updated_at_unix
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(photo_id) DO UPDATE SET
+                    exposure_stops = excluded.exposure_stops,
+                    temperature = excluded.temperature,
+                    tint = excluded.tint,
+                    contrast = excluded.contrast,
+                    saturation = excluded.saturation,
+                    crop_x = excluded.crop_x,
+                    crop_y = excluded.crop_y,
+                    crop_width = excluded.crop_width,
+                    crop_height = excluded.crop_height,
+                    crop_enabled = excluded.crop_enabled,
+                    revision = excluded.revision,
+                    updated_at_unix = excluded.updated_at_unix",
+                params![
+                    photo_id.to_hex(),
+                    i64::from(state.schema_version),
+                    f64::from(state.exposure_stops),
+                    f64::from(state.temperature),
+                    f64::from(state.tint),
+                    f64::from(state.contrast),
+                    f64::from(state.saturation),
+                    f64::from(state.crop.x),
+                    f64::from(state.crop.y),
+                    f64::from(state.crop.width),
+                    f64::from(state.crop.height),
+                    i64::from(state.crop_enabled),
+                    revision,
+                    ENGINE_VERSION,
+                    now_unix(),
+                ],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// The current edit state, or `None` when the photo has never been edited.
+    pub fn edit(&self, photo_id: &PhotoId) -> Result<Option<EditState>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT schema_version, exposure_stops, temperature, tint, contrast,
+                        saturation, crop_x, crop_y, crop_width, crop_height, crop_enabled
+                   FROM edits WHERE photo_id = ?1",
+            )
+            .map_err(map_sqlite)?;
+        stmt.query_row(params![photo_id.to_hex()], row_to_edit)
+            .optional()
+            .map_err(map_sqlite)
+    }
+
+    /// The revision of the currently applied edit state, or `None` when the photo has
+    /// never been edited. A new session seeds its undo cursor from this, so undo/redo
+    /// resume where the previous one left off instead of snapping to the newest state.
+    pub fn current_edit_revision(&self, photo_id: &PhotoId) -> Result<Option<i64>> {
+        self.conn
+            .query_row(
+                "SELECT revision FROM edits WHERE photo_id = ?1",
+                params![photo_id.to_hex()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite)
+    }
+
+    /// Every committed edit state for a photo, oldest first. This is what undo and redo
+    /// walk, in the shell and across restarts.
+    pub fn edit_history(&self, photo_id: &PhotoId) -> Result<Vec<EditRevision>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT revision, schema_version, exposure_stops, temperature, tint, contrast,
+                        saturation, crop_x, crop_y, crop_width, crop_height, crop_enabled,
+                        created_at_unix
+                   FROM edit_history WHERE photo_id = ?1 ORDER BY revision ASC",
+            )
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![photo_id.to_hex()], |row| {
+                Ok(EditRevision {
+                    revision: row.get::<_, i64>(0)?,
+                    state: row_to_edit_inner(row, 1)?,
+                    created_at_unix: row.get(12)?,
+                })
+            })
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    /// Truncate forward history beyond `revision`, used when a new edit supersedes an
+    /// undone one. The current state row is untouched.
+    pub fn truncate_edit_history_after(&mut self, photo_id: &PhotoId, revision: i64) -> Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM edit_history WHERE photo_id = ?1 AND revision > ?2",
+                params![photo_id.to_hex(), revision],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Preferences and cache
+    // ------------------------------------------------------------------
+
+    /// Store a preference value. Keys are documented on `latent_app::Preferences`.
+    pub fn set_preference(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO preferences (key, value, updated_at_unix) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                                updated_at_unix = excluded.updated_at_unix",
+                params![key, value, now_unix()],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Read a preference value.
+    pub fn preference(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM preferences WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(map_sqlite)
+    }
+
+    /// All preferences, sorted by key, for the diagnostics panel.
+    pub fn preferences(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM preferences ORDER BY key")
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    /// Size of the disposable preview cache on disk.
+    pub fn cache_stats(&self) -> Result<CacheStats> {
+        let mut stats = CacheStats::default();
+        let entries = std::fs::read_dir(&self.asset_dir).map_err(|e| {
+            Error::io(&self.asset_dir, format!("cannot read the preview cache: {e}"))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io(&self.asset_dir, e))?;
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    stats.files += 1;
+                    stats.bytes += meta.len();
+                }
+            }
+        }
+        stats.rows = self.preview_count()?;
+        Ok(stats)
+    }
+
+    /// Empty the disposable preview cache: rows and payloads together, in one transaction
+    /// for the rows. A payload that cannot be removed is left for a later sweep; the row is
+    /// gone either way, so the cache can never claim bytes it does not describe.
+    pub fn clear_cache(&mut self) -> Result<CacheStats> {
+        let before = self.cache_stats()?;
+        let paths: Vec<PathBuf> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT relative_path FROM previews")
+                .map_err(map_sqlite)?;
+            let rows = stmt
+                .query_map([], |row| Ok(PathBuf::from(row.get::<_, String>(0)?)))
+                .map_err(map_sqlite)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(map_sqlite)?);
+            }
+            out
+        };
+        let tx = self.conn.transaction().map_err(map_sqlite)?;
+        tx.execute("DELETE FROM previews", []).map_err(map_sqlite)?;
+        tx.commit().map_err(map_sqlite)?;
+        for rel in paths {
+            let _ = std::fs::remove_file(self.asset_dir.join(rel));
+        }
+        Ok(before)
+    }
+
     /// Check the database and the migration history for damage.
     pub fn integrity_check(&self) -> Result<IntegrityReport> {
         let integrity_check: String = self
@@ -1050,6 +1392,31 @@ fn positive_f64(v: f32) -> Option<f64> {
     } else {
         None
     }
+}
+
+fn row_to_edit(row: &Row<'_>) -> rusqlite::Result<EditState> {
+    row_to_edit_inner(row, 0)
+}
+
+/// Read an [`EditState`] starting at column `base`. Shared by the current-state and
+/// history queries, whose column lists differ only by their prefix.
+fn row_to_edit_inner(row: &Row<'_>, base: usize) -> rusqlite::Result<EditState> {
+    let g = |i: usize| -> rusqlite::Result<f64> { row.get(base + i) };
+    Ok(EditState {
+        schema_version: row.get::<_, i64>(base)? as u32,
+        exposure_stops: g(1)? as f32,
+        temperature: g(2)? as f32,
+        tint: g(3)? as f32,
+        contrast: g(4)? as f32,
+        saturation: g(5)? as f32,
+        crop: latent_core::edits::CropRect {
+            x: g(6)? as f32,
+            y: g(7)? as f32,
+            width: g(8)? as f32,
+            height: g(9)? as f32,
+        },
+        crop_enabled: row.get::<_, i64>(base + 10)? != 0,
+    })
 }
 
 fn row_to_photo(row: &Row<'_>) -> rusqlite::Result<PhotoRecord> {
@@ -1216,7 +1583,7 @@ mod tests {
             let c = Catalog::open(&db, &assets).unwrap();
             assert_eq!(c.schema_version(), CURRENT_SCHEMA_VERSION);
             assert_eq!(c.photo_count().unwrap(), 1, "the photo must survive a reopen");
-            assert_eq!(c.applied_migrations().unwrap().len(), 1);
+            assert_eq!(c.applied_migrations().unwrap().len(), schema::MIGRATIONS.len());
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1573,6 +1940,187 @@ mod tests {
             "reopening a tampered catalog must explain itself, got: {text}"
         );
         assert!(matches!(err, Error::Migration { version: 1, .. }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edits_persist_with_revisions_and_history() {
+        let mut t = TempCatalog::memory("edits");
+        let hash = ContentHash::from_hex("ab".repeat(32));
+        let path = Path::new("/photos/a.dng");
+        let ImportDecision::Inserted(id) = t
+            .catalog
+            .insert_photo(&input(path, &hash, &meta("A")))
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+
+        assert_eq!(t.catalog.edit(&id).unwrap(), None, "an unedited photo has no edit row");
+
+        let e1 = EditState {
+            exposure_stops: 1.0,
+            ..EditState::identity()
+        };
+        let rev1 = t.catalog.save_edit(&id, &e1).unwrap();
+        assert_eq!(rev1, 1);
+        assert_eq!(t.catalog.edit(&id).unwrap(), Some(e1));
+
+        let e2 = EditState {
+            exposure_stops: 1.0,
+            saturation: -0.5,
+            crop: latent_core::edits::CropRect { x: 0.1, y: 0.1, width: 0.8, height: 0.8 },
+            crop_enabled: true,
+            ..EditState::identity()
+        };
+        let rev2 = t.catalog.save_edit(&id, &e2).unwrap();
+        assert_eq!(rev2, 2, "revisions must increase per photo");
+        assert_eq!(t.catalog.edit(&id).unwrap(), Some(e2), "the current state is the newest");
+
+        let history = t.catalog.edit_history(&id).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].revision, 1);
+        assert_eq!(history[0].state, e1);
+        assert_eq!(history[1].revision, 2);
+        assert_eq!(history[1].state, e2);
+
+        // Out-of-range values are clamped on the way in, so a bad client cannot store a
+        // state the renderer was not designed for.
+        let wild = EditState {
+            exposure_stops: 99.0,
+            contrast: 5.0,
+            ..EditState::identity()
+        };
+        t.catalog.save_edit(&id, &wild).unwrap();
+        let stored = t.catalog.edit(&id).unwrap().unwrap();
+        assert_eq!(stored.exposure_stops, latent_core::edits::EXPOSURE_RANGE_STOPS.1);
+        assert_eq!(stored.contrast, latent_core::edits::PARAM_RANGE.1);
+
+        // Truncating forward history is what lets a new edit supersede an undone one.
+        t.catalog.truncate_edit_history_after(&id, 2).unwrap();
+        assert_eq!(t.catalog.edit_history(&id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn edits_survive_reopen_and_cascade_on_delete() {
+        let dir = std::env::temp_dir().join(format!("latent-catalog-edits-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.latent");
+        let assets = dir.join("assets");
+        let id = {
+            let mut c = Catalog::open(&db, &assets).unwrap();
+            let hash = ContentHash::from_hex("cd".repeat(32));
+            let ImportDecision::Inserted(id) = c
+                .insert_photo(&input(Path::new("/a.dng"), &hash, &meta("A")))
+                .unwrap()
+            else {
+                panic!("expected insert");
+            };
+            c.save_edit(
+                &id,
+                &EditState {
+                    temperature: 0.4,
+                    ..EditState::identity()
+                },
+            )
+            .unwrap();
+            id
+        };
+        {
+            let c = Catalog::open(&db, &assets).unwrap();
+            let e = c.edit(&id).unwrap().expect("edit survives reopen");
+            assert_eq!(e.temperature, 0.4);
+            assert_eq!(c.edit_history(&id).unwrap().len(), 1);
+        }
+        {
+            let mut c = Catalog::open(&db, &assets).unwrap();
+            c.delete_photo(&id).unwrap();
+            assert_eq!(c.edit(&id).unwrap(), None, "edits cascade with their photo");
+            assert!(c.edit_history(&id).unwrap().is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_round_trip_and_cache_stats_track_the_asset_directory() {
+        let mut t = TempCatalog::new("prefs");
+        assert_eq!(t.catalog.preference("memory_budget_mb").unwrap(), None);
+        t.catalog.set_preference("memory_budget_mb", "4096").unwrap();
+        t.catalog.set_preference("thumb_quality", "85").unwrap();
+        assert_eq!(
+            t.catalog.preference("memory_budget_mb").unwrap().as_deref(),
+            Some("4096")
+        );
+        let all = t.catalog.preferences().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].0, "memory_budget_mb", "preferences sort by key");
+        // Overwriting keeps one row.
+        t.catalog.set_preference("memory_budget_mb", "2048").unwrap();
+        assert_eq!(t.catalog.preferences().unwrap().len(), 2);
+        assert_eq!(
+            t.catalog.preference("memory_budget_mb").unwrap().as_deref(),
+            Some("2048")
+        );
+
+        let empty = t.catalog.cache_stats().unwrap();
+        assert_eq!(empty.bytes, 0);
+        assert_eq!(empty.files, 0);
+
+        let hash = ContentHash::from_hex("ef".repeat(32));
+        let ImportDecision::Inserted(id) = t
+            .catalog
+            .insert_photo(&input(Path::new("/a.dng"), &hash, &meta("A")))
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+        t.catalog
+            .save_preview(&id, "latent-render", "JPEG", 4, 4, &[9u8; 1000], ENGINE_VERSION)
+            .unwrap();
+        let stats = t.catalog.cache_stats().unwrap();
+        assert_eq!(stats.rows, 1);
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.bytes, 1000);
+        assert!(stats.summary().contains("1 preview row(s)"));
+
+        let before = t.catalog.clear_cache().unwrap();
+        assert_eq!(before.bytes, 1000);
+        let after = t.catalog.cache_stats().unwrap();
+        assert_eq!(after.rows, 0);
+        assert_eq!(after.files, 0, "clearing the cache must remove payloads too");
+        assert_eq!(t.catalog.photo_count().unwrap(), 1, "the photo itself is untouched");
+    }
+
+    #[test]
+    fn migration_2_is_applied_to_a_phase_1_catalog_on_reopen() {
+        // A catalog created before edits existed must gain the new tables on next open,
+        // without losing its photos. Simulated by dropping the v2 tables from a fresh
+        // catalog and reopening.
+        let dir = std::env::temp_dir().join(format!("latent-catalog-mig2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.latent");
+        let assets = dir.join("assets");
+        {
+            let mut c = Catalog::open(&db, &assets).unwrap();
+            let hash = ContentHash::from_hex("12".repeat(32));
+            c.insert_photo(&input(Path::new("/a.dng"), &hash, &meta("A"))).unwrap();
+            c.conn
+                .execute_batch("DROP TABLE edits; DROP TABLE edit_history; DROP TABLE preferences; DELETE FROM schema_migrations WHERE version = 2;")
+                .unwrap();
+        }
+        let mut c = Catalog::open(&db, &assets).unwrap();
+        assert_eq!(c.schema_version(), schema::CURRENT_SCHEMA_VERSION);
+        assert_eq!(c.photo_count().unwrap(), 1, "the photo must survive the upgrade");
+        let hash_id = c.photo_id_for(&ContentHash::from_hex("12".repeat(32)), Path::new("/a.dng"));
+        c.save_edit(&hash_id, &EditState { contrast: 0.25, ..EditState::identity() })
+            .unwrap();
+        assert_eq!(
+            c.edit(&hash_id).unwrap().unwrap().contrast,
+            0.25,
+            "edits must work immediately after an upgrade"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
