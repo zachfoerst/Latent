@@ -18,15 +18,22 @@
 //! 24+M    P     payload (encoding `f16-planar-delta-deflate/v1`)
 //! ```
 //!
-//! ## Payload `f16-planar-delta-deflate/v1`
+//! ## Payload `f16q-med-zigzag-deflate/v1`
 //!
-//! Samples are IEEE 754 binary16 (half float), so negative and >1.0 scene values survive.
-//! The image is split into R, G, B planes; each row is delta-coded (u16 wrapping difference
-//! from the left neighbour's bit pattern); each plane's 16-bit codes are split into a
-//! high-byte plane and a low-byte plane; the concatenation is DEFLATE-compressed (raw
-//! deflate, level 6). Lossless with respect to the f16 samples; `payload_blake3` in the
-//! metadata is the BLAKE3 of the decoded little-endian f16 interleaved RGB data, checked on
-//! every read.
+//! 1. Samples are IEEE 754 binary16 (half float), so negative and >1.0 scene values and
+//!    ~30 stops of range survive.
+//! 2. The 10-bit mantissa is rounded to `mantissa_bits` (metadata; default 8, i.e. a
+//!    worst-case relative error of 2^-9 + 2^-11 ≈ 0.24 %, about 0.0035 stops). 10 means
+//!    lossless half float.
+//! 3. The image is split into R, G, B planes of the rounded codes; each code is predicted
+//!    from its neighbours with the LOCO-I/JPEG-LS median (MED) predictor; the residual is
+//!    taken modulo 2^16, zigzag-mapped so small magnitudes become small numbers, and split
+//!    into a high-byte plane and a low-byte plane.
+//! 4. The byte planes are DEFLATE-compressed (raw deflate, level 6, pure-Rust miniz_oxide).
+//!
+//! Lossless with respect to the rounded half floats; `payload_blake3` in the metadata is the
+//! BLAKE3 of the decoded little-endian f16 interleaved RGB data, checked on every read.
+//! Sizes measured on real 44 MP RW2 files are in docs/decisions/0003-smart-preview-format.md.
 
 #![deny(missing_docs)]
 #![warn(clippy::all)]
@@ -39,9 +46,11 @@ pub const MAGIC: &[u8; 8] = b"LATENTSP";
 /// Container version written by this build.
 pub const FORMAT_VERSION: u32 = 1;
 /// Payload encoding identifier.
-pub const ENCODING: &str = "f16-planar-delta-deflate/v1";
+pub const ENCODING: &str = "f16q-med-zigzag-deflate/v1";
+/// Default mantissa precision (bits kept of binary16's 10).
+pub const DEFAULT_MANTISSA_BITS: u8 = 8;
 /// Default long edge in pixels.
-pub const DEFAULT_LONG_EDGE: u32 = 2560;
+pub const DEFAULT_LONG_EDGE: u32 = 2048;
 /// Refuse to read metadata larger than this (defence against malformed files).
 const MAX_METADATA: u32 = 1 << 20;
 /// Refuse images larger than this many pixels (16384²).
@@ -93,6 +102,8 @@ pub struct Metadata {
     pub capture_time_unix: Option<i64>,
     /// How the scene-linear data was produced (decoder + settings), for provenance.
     pub produced_by: String,
+    /// Mantissa bits kept (7..=10; 10 = lossless binary16).
+    pub mantissa_bits: u8,
     /// BLAKE3 of the decoded f16 data.
     pub payload_blake3: String,
 }
@@ -221,6 +232,8 @@ pub struct SourceInfo {
     pub working_space: String,
     /// Working-space version.
     pub working_space_version: String,
+    /// Mantissa precision; 0 means [`DEFAULT_MANTISSA_BITS`].
+    pub mantissa_bits: u8,
 }
 
 /// Downsample a full-resolution scene-linear image (box filter) to at most `long_edge`
@@ -241,7 +254,13 @@ pub fn encode_exact(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, 
     if data.len() != n * 3 {
         return Err(Error::Malformed("buffer size".into()));
     }
-    let halves: Vec<u16> = data.iter().map(|&v| f32_to_f16(v)).collect();
+    let bits = if info.mantissa_bits == 0 { DEFAULT_MANTISSA_BITS } else { info.mantissa_bits };
+    if !(7..=10).contains(&bits) {
+        return Err(Error::Unsupported(format!("mantissa_bits {bits} (supported 7..=10)")));
+    }
+    let drop = 10 - bits as u32;
+    let codes: Vec<u16> = data.iter().map(|&v| quantise(f32_to_f16(v), drop)).collect();
+    let halves: Vec<u16> = codes.iter().map(|&c| c << drop).collect();
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     for &hv in &halves {
         let v = f16_to_f32(hv);
@@ -272,21 +291,23 @@ pub fn encode_exact(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, 
         focal_length_mm: info.focal_length_mm,
         capture_time_unix: info.capture_time_unix,
         produced_by: info.produced_by.clone(),
+        mantissa_bits: bits,
         payload_blake3: blake3::hash(&le_bytes(&halves)).to_hex().to_string(),
     };
 
-    // Planar, row-delta, byte-split.
+    let (wu, hu) = (w as usize, h as usize);
     let mut hi_plane = Vec::with_capacity(n * 3);
     let mut lo_plane = Vec::with_capacity(n * 3);
+    let mut plane = vec![0u16; n];
     for c in 0..3 {
-        for y in 0..h as usize {
-            let mut prev = 0u16;
-            for x in 0..w as usize {
-                let v = halves[(y * w as usize + x) * 3 + c];
-                let d = v.wrapping_sub(prev);
-                prev = v;
-                hi_plane.push((d >> 8) as u8);
-                lo_plane.push(d as u8);
+        for i in 0..n {
+            plane[i] = codes[i * 3 + c];
+        }
+        for y in 0..hu {
+            for x in 0..wu {
+                let z = zigzag(plane[y * wu + x].wrapping_sub(med(&plane, wu, x, y)));
+                hi_plane.push((z >> 8) as u8);
+                lo_plane.push(z as u8);
             }
         }
     }
@@ -302,6 +323,34 @@ pub fn encode_exact(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, 
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(&payload);
     Ok(out)
+}
+
+/// Round a binary16 bit pattern to `16 - drop` significant bits (sign-magnitude, so adding
+/// half a step to the pattern rounds the magnitude; a carry into the exponent is correct
+/// rounding). Inf/NaN patterns are kept as they are.
+fn quantise(h: u16, drop: u32) -> u16 {
+    if drop == 0 || (h & 0x7fff) >= 0x7c00 {
+        return h >> drop;
+    }
+    let mag = (((h & 0x7fff) as u32 + (1 << (drop - 1))) >> drop).min(0x7bff >> drop); // never round up into inf
+    ((h & 0x8000) >> drop) | mag as u16
+}
+
+/// LOCO-I median edge detector predictor on a plane of codes.
+fn med(p: &[u16], w: usize, x: usize, y: usize) -> u16 {
+    let a = if x > 0 { p[y * w + x - 1] as i32 } else if y > 0 { p[(y - 1) * w + x] as i32 } else { 0 };
+    let b = if y > 0 { p[(y - 1) * w + x] as i32 } else { a };
+    let c = if x > 0 && y > 0 { p[(y - 1) * w + x - 1] as i32 } else { b };
+    (a + b - c).clamp(a.min(b), a.max(b)) as u16
+}
+
+fn zigzag(d: u16) -> u16 {
+    let d = d as i16;
+    ((d << 1) ^ (d >> 15)) as u16
+}
+
+fn unzigzag(z: u16) -> u16 {
+    ((z >> 1) ^ (z & 1).wrapping_neg()) as u16
 }
 
 fn le_bytes(h: &[u16]) -> Vec<u8> {
@@ -350,19 +399,24 @@ pub fn decode(bytes: &[u8]) -> Result<SmartPreview, Error> {
     if planes.len() != n * 6 {
         return Err(Error::Corrupt("payload decompressed to the wrong size".into()));
     }
+    if !(7..=10).contains(&meta.mantissa_bits) {
+        return Err(Error::Unsupported(format!("mantissa_bits {}", meta.mantissa_bits)));
+    }
+    let drop = 10 - meta.mantissa_bits as u32;
     let (hi, lo) = planes.split_at(n * 3);
     let mut halves = vec![0u16; n * 3];
-    let mut i = 0;
+    let mut plane = vec![0u16; n];
     for c in 0..3 {
+        let base = c * n;
         for y in 0..h {
-            let mut prev = 0u16;
             for x in 0..w {
-                let d = ((hi[i] as u16) << 8) | lo[i] as u16;
-                i += 1;
-                let v = prev.wrapping_add(d);
-                prev = v;
-                halves[(y * w + x) * 3 + c] = v;
+                let i = y * w + x;
+                let z = ((hi[base + i] as u16) << 8) | lo[base + i] as u16;
+                plane[i] = med(&plane, w, x, y).wrapping_add(unzigzag(z));
             }
+        }
+        for i in 0..n {
+            halves[i * 3 + c] = plane[i] << drop;
         }
     }
     let hash = blake3::hash(&le_bytes(&halves)).to_hex().to_string();
@@ -413,7 +467,23 @@ mod tests {
     }
 
     fn info() -> SourceInfo {
-        SourceInfo { asset_id: "00".repeat(16), reference_white: 0.8, working_space: "ACEScg".into(), ..Default::default() }
+        SourceInfo { asset_id: "00".repeat(16), reference_white: 0.8, working_space: "ACEScg".into(), mantissa_bits: 10, ..Default::default() }
+    }
+
+    #[test]
+    fn default_precision_bounds_relative_error_and_keeps_huge_and_negative_values() {
+        let (w, h) = (64u32, 48u32);
+        let data: Vec<f32> = (0..w * h * 3)
+            .map(|i| match i % 5 { 0 => -0.03, 1 => 60000.0, _ => 1e-4 + (i as f32 * 0.013).sin().abs() * 3.0 })
+            .collect();
+        let inf = SourceInfo { mantissa_bits: 0, ..info() };
+        let sp = decode(&encode_exact(&data, w, h, w, h, &inf).unwrap()).unwrap();
+        assert_eq!(sp.meta.mantissa_bits, DEFAULT_MANTISSA_BITS);
+        for (a, b) in data.iter().zip(&sp.data) {
+            assert!(b.is_finite(), "{a} became {b}");
+            // half-float rounding (2^-11) followed by mantissa rounding (2^-9)
+            assert!(((a - b) / a).abs() <= 1.0 / 512.0 + 1.0 / 2048.0, "{a} -> {b}");
+        }
     }
 
     #[test]

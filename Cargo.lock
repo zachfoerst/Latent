@@ -561,6 +561,19 @@ dependencies = [
 [[package]]
 name = "latent-syncd"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+ "latent-app",
+ "latent-color",
+ "latent-core",
+ "latent-dng-fixture",
+ "latent-edit",
+ "latent-render",
+ "latent-smartpreview",
+ "latent-sync",
+ "png",
+ "serde_json",
+]
 
 [[package]]
 name = "libc"

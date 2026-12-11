@@ -2,5 +2,30 @@
 name = "latent-syncd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Mac-side Latent sync endpoint: smart-preview generation, Bonjour, pairing approval, device management."
+
+[lib]
+name = "latent_syncd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "latent-syncd"
+path = "src/main.rs"
 
 [dependencies]
+latent-app.workspace = true
+latent-core.workspace = true
+latent-color.workspace = true
+latent-render.workspace = true
+latent-edit.workspace = true
+latent-smartpreview.workspace = true
+latent-sync.workspace = true
+blake3.workspace = true
+serde_json.workspace = true
+png.workspace = true
+
+[dev-dependencies]
+latent-dng-fixture.workspace = true

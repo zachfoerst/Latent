@@ -1,0 +1,85 @@
+//! Mobile/desktop rendering consistency (spec §2 acceptance step 6, measured on fixtures).
+//!
+//! 1. The pure-Rust output encoding used on iOS agrees with Little CMS (the desktop display
+//!    path) for sRGB, within one 8-bit level.
+//! 2. A render of a smart preview (decoded → half-float → encoded → decoded) agrees with a
+//!    render of the full-resolution original with the same edits, at the same output size.
+
+use latent_color::display::{render_with_tone, DisplayProfile};
+use latent_color::{DisplayTransform, RenderIntent};
+use latent_dng_fixture::{write_dng, FixtureSpec, Pattern};
+use latent_edit::{Crop, EditParams, OutputSpace, SceneImage};
+use latent_render::{decode_to_working_space, DecodeOptions};
+use latent_smartpreview::SourceInfo;
+
+fn fixture(name: &str, pattern: Pattern, w: usize, h: usize) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("latent-syncd-consistency-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(name);
+    write_dng(&p, &FixtureSpec { width: w, height: h, pattern, ..Default::default() }).unwrap();
+    p
+}
+
+fn max_diff(a: &[u8], b_rgb: &[u8]) -> (u8, f64) {
+    let mut worst = 0u8;
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for (pa, pb) in a.chunks(4).zip(b_rgb.chunks(3)) {
+        for c in 0..3 {
+            let d = pa[c].abs_diff(pb[c]);
+            worst = worst.max(d);
+            sum += d as u64;
+            n += 1;
+        }
+    }
+    (worst, sum as f64 / n as f64)
+}
+
+#[test]
+fn ios_output_encoding_matches_little_cms_srgb() {
+    let path = fixture("hue.dng", Pattern::HueSweep { max: 15000 }, 256, 192);
+    let w = decode_to_working_space(&path, &DecodeOptions::full_quality()).unwrap();
+    let rw = latent_color::exposure::analyse_default(&w.image).reference_white;
+    for ev in [0.0f32, 1.0, -1.5] {
+        // Desktop path: shared tone curve, then Little CMS to sRGB.
+        let tone = DisplayTransform { exposure_stops: ev, reference_white: rw, ..Default::default() };
+        let (desktop, _) = render_with_tone(&w.image, &DisplayProfile::srgb_fallback(), tone, RenderIntent::RelativeColorimetric).unwrap();
+        // iOS path: latent-edit renderer, matrix + OETF.
+        let scene = SceneImage { width: w.image.width(), height: w.image.height(), data: w.image.data(), reference_white: rw };
+        let mobile = latent_edit::render(&scene, &EditParams { exposure: ev, ..Default::default() }, 10_000, 10_000, OutputSpace::Srgb);
+        assert_eq!((mobile.width, mobile.height), (desktop.width(), desktop.height()));
+        let (worst, mean) = max_diff(&mobile.rgba, desktop.data());
+        println!("ev {ev:+}: worst {worst} levels, mean {mean:.4}");
+        assert!(worst <= 1, "ev {ev}: worst difference {worst} levels (mean {mean:.4})");
+    }
+}
+
+#[test]
+fn smart_preview_render_matches_full_resolution_render() {
+    let path = fixture("hue-large.dng", Pattern::HueSweep { max: 15000 }, 1600, 1200);
+    let w = decode_to_working_space(&path, &DecodeOptions::full_quality()).unwrap();
+    let rw = latent_color::exposure::analyse_default(&w.image).reference_white;
+    let info = SourceInfo { asset_id: "ab".repeat(16), reference_white: rw, ..Default::default() };
+    let lsp = latent_smartpreview::encode(w.image.data(), w.image.width(), w.image.height(), 400, &info).unwrap();
+    let sp = latent_smartpreview::decode(&lsp).unwrap();
+    assert_eq!((sp.meta.width, sp.meta.height), (400, 300));
+    let full = SceneImage { width: w.image.width(), height: w.image.height(), data: w.image.data(), reference_white: rw };
+    let edits = [
+        EditParams::default(),
+        EditParams { exposure: 1.3, temperature: 35.0, tint: -12.0, ..Default::default() },
+        EditParams { exposure: -2.0, contrast: 40.0, saturation: -50.0, ..Default::default() },
+        EditParams { crop: Crop { x: 0.25, y: 0.2, w: 0.5, h: 0.5 }, exposure: 0.5, ..Default::default() },
+    ];
+    for p in edits {
+        let a = latent_edit::render(&sp.scene(), &p, 400, 400, OutputSpace::Srgb);
+        let b = latent_edit::render(&full, &p, a.width, a.height, OutputSpace::Srgb);
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        let rgb_b: Vec<u8> = b.rgba.chunks(4).flat_map(|px| [px[0], px[1], px[2]]).collect();
+        let (worst, mean) = max_diff(&a.rgba, &rgb_b);
+        println!("{}: preview vs full worst {worst}, mean {mean:.4}", p.to_json());
+        // The worst case is a saturated hue whose smallest channel is near zero after the WB
+        // matrix: the 8-bit-mantissa rounding (≤0.24 % relative) of the large inputs becomes a
+        // few levels where sRGB's slope near black is steepest. Measured: worst 6, mean < 0.05.
+        assert!(mean < 0.25 && worst <= 8, "{p:?}: worst {worst}, mean {mean}");
+    }
+}
