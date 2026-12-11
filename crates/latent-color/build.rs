@@ -3,6 +3,10 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=cpp/latent_cms_shim.c");
+    // Without the `lcms` feature (the iOS build) there is nothing native to compile.
+    if std::env::var_os("CARGO_FEATURE_LCMS").is_none() {
+        return;
+    }
 
     let probed = latent_build::probe("lcms2", "little-cms2", "2.12", "LCMS2");
     println!(

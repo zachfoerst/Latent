@@ -1,0 +1,721 @@
+//! Mac-side sync state: authorised devices, pairing requests, shared assets, the edit
+//! document per asset with per-field revisions, every applied op, preserved conflicts and
+//! a full revision history.
+//!
+//! Lives in its own SQLite file beside the catalog (`sync.sqlite`). It is the only writer
+//! of synchronised edit state; the desktop UI reaches it through
+//! [`ServerStore::apply_local_edit`] (spec §3: integrations never write the database
+//! directly). Reconciliation with the desktop's own edit persistence is described in
+//! docs/decisions/0005-edit-params-v1.md.
+//!
+//! ## Merge rule (per field)
+//!
+//! An incoming op carries `base_revision`, the revision the device had seen. For each field:
+//!
+//! * the field was last changed at a revision `<= base_revision` → the device saw it; apply;
+//! * it was last changed after that **by the same device** → that change is earlier in the
+//!   device's own FIFO outbox, so this op supersedes it; apply;
+//! * it was last changed after that by someone else and the values are equal → nothing to do;
+//! * otherwise → **conflict**: the server keeps its value, the incoming value is stored in
+//!   `conflicts`, and both are reported. Nothing is silently dropped.
+//!
+//! Independent fields merge (phone exposure + Mac crop both survive).
+
+use crate::protocol::{AssetRecord, ConflictInfo, Op, OpResult};
+use latent_edit::{EditParams, Field};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// Origin name for edits made on the Mac itself.
+pub const DESKTOP_ORIGIN: &str = "desktop";
+
+/// Store errors.
+#[derive(Debug)]
+pub enum StoreError {
+    /// SQLite.
+    Db(rusqlite::Error),
+    /// Not found / invalid input.
+    Invalid(String),
+}
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Db(e) => write!(f, "sync store: {e}"),
+            StoreError::Invalid(s) => write!(f, "{s}"),
+        }
+    }
+}
+impl std::error::Error for StoreError {}
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError::Db(e)
+    }
+}
+/// Result alias.
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS devices (
+    device_id TEXT PRIMARY KEY,
+    public_key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('authorized','revoked')),
+    paired_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    last_seen INTEGER
+);
+CREATE TABLE IF NOT EXISTS pairing_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    public_key TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    device_name TEXT NOT NULL,
+    sas TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','approved','denied','expired'))
+);
+CREATE TABLE IF NOT EXISTS assets (
+    asset_id TEXT PRIMARY KEY,
+    shared INTEGER NOT NULL,
+    file_name TEXT NOT NULL,
+    camera TEXT NOT NULL,
+    capture_time INTEGER,
+    preview_path TEXT NOT NULL,
+    preview_hash TEXT NOT NULL,
+    preview_size INTEGER NOT NULL,
+    preview_width INTEGER NOT NULL,
+    preview_height INTEGER NOT NULL,
+    source_width INTEGER NOT NULL,
+    source_height INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    params TEXT NOT NULL,
+    change_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS field_versions (
+    asset_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    PRIMARY KEY (asset_id, field)
+);
+CREATE TABLE IF NOT EXISTS history (
+    asset_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    params TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    op_id TEXT,
+    PRIMARY KEY (asset_id, revision)
+);
+CREATE TABLE IF NOT EXISTS applied_ops (
+    op_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conflicts (
+    conflict_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    op_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    incoming_value TEXT NOT NULL,
+    base_revision INTEGER NOT NULL,
+    server_value TEXT NOT NULL,
+    server_revision INTEGER NOT NULL,
+    server_origin TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open','resolved')),
+    resolution TEXT,
+    change_seq INTEGER NOT NULL
+);
+"#;
+
+/// A device row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    /// Id.
+    pub device_id: String,
+    /// Public key hex.
+    pub public_key: String,
+    /// Name.
+    pub name: String,
+    /// "authorized" / "revoked".
+    pub status: String,
+    /// Last connection, Unix seconds.
+    pub last_seen: Option<i64>,
+}
+
+/// A pending pairing request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairingRequest {
+    /// Row id.
+    pub id: i64,
+    /// Device id.
+    pub device_id: String,
+    /// Device name.
+    pub device_name: String,
+    /// "pending" etc.
+    pub state: String,
+    /// Created, Unix seconds.
+    pub created_at: i64,
+}
+
+/// Inputs to share an asset.
+#[derive(Clone, Debug)]
+pub struct NewAsset {
+    /// Id.
+    pub asset_id: String,
+    /// File name.
+    pub file_name: String,
+    /// Camera.
+    pub camera: String,
+    /// Capture time.
+    pub capture_time_unix: Option<i64>,
+    /// Path of the `.lsp` file.
+    pub preview_path: PathBuf,
+    /// BLAKE3 of the file.
+    pub preview_hash: String,
+    /// Size.
+    pub preview_size: u64,
+    /// Preview size.
+    pub preview_width: u32,
+    /// Preview size.
+    pub preview_height: u32,
+    /// Source size.
+    pub source_width: u32,
+    /// Source size.
+    pub source_height: u32,
+}
+
+/// Pairing requests older than this are expired.
+pub const PAIRING_TTL_SECS: i64 = 300;
+
+/// The Mac-side store.
+pub struct ServerStore {
+    conn: Connection,
+}
+
+/// Seconds since the epoch (used only for display and expiry, never for ordering).
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn jv(s: &str) -> Value {
+    serde_json::from_str(s).unwrap_or(Value::Null)
+}
+
+impl ServerStore {
+    /// Open or create.
+    pub fn open(path: &Path) -> Result<ServerStore> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('schema','latent-sync-server/1')", [])?;
+        conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('change_seq','0')", [])?;
+        Ok(ServerStore { conn })
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+        conn.execute("INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
+        Ok(())
+    }
+
+    fn next_seq(conn: &Connection) -> Result<i64> {
+        let v: String = conn.query_row("SELECT value FROM meta WHERE key='change_seq'", [], |r| r.get(0))?;
+        let n = v.parse::<i64>().unwrap_or(0) + 1;
+        Self::set_meta(conn, "change_seq", &n.to_string())?;
+        Ok(n)
+    }
+
+    /// Stored server identity (hex), creating one on first use.
+    pub fn identity_hex(&self, generate: impl FnOnce() -> String) -> Result<String> {
+        if let Some(v) = self.meta("identity")? {
+            return Ok(v);
+        }
+        let v = generate();
+        Self::set_meta(&self.conn, "identity", &v)?;
+        Ok(v)
+    }
+
+    /// Server display name.
+    pub fn server_name(&self) -> Result<String> {
+        Ok(self.meta("server_name")?.unwrap_or_else(|| "Latent on Mac".into()))
+    }
+
+    /// Set display name.
+    pub fn set_server_name(&self, name: &str) -> Result<()> {
+        Self::set_meta(&self.conn, "server_name", name)
+    }
+
+    // ---- devices and pairing -------------------------------------------------------
+
+    /// Look up a device by public key.
+    pub fn device_by_key(&self, public_hex: &str) -> Result<Option<Device>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT device_id, public_key, name, status, last_seen FROM devices WHERE public_key=?1",
+                [public_hex],
+                |r| Ok(Device { device_id: r.get(0)?, public_key: r.get(1)?, name: r.get(2)?, status: r.get(3)?, last_seen: r.get(4)? }),
+            )
+            .optional()?)
+    }
+
+    /// True when the key belongs to an authorised (not revoked) device.
+    pub fn is_authorized(&self, public_hex: &str) -> Result<bool> {
+        Ok(self.device_by_key(public_hex)?.map(|d| d.status == "authorized").unwrap_or(false))
+    }
+
+    /// Record a connection.
+    pub fn touch_device(&self, public_hex: &str) -> Result<()> {
+        self.conn.execute("UPDATE devices SET last_seen=?2 WHERE public_key=?1", params![public_hex, now_unix()])?;
+        Ok(())
+    }
+
+    /// All devices.
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        let mut st = self.conn.prepare("SELECT device_id, public_key, name, status, last_seen FROM devices ORDER BY paired_at")?;
+        let rows = st.query_map([], |r| Ok(Device { device_id: r.get(0)?, public_key: r.get(1)?, name: r.get(2)?, status: r.get(3)?, last_seen: r.get(4)? }))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Revoke a device by id (or unique id prefix). Takes effect on the device's next request.
+    pub fn revoke(&self, device_prefix: &str) -> Result<Device> {
+        let matches: Vec<Device> = self.devices()?.into_iter().filter(|d| d.device_id.starts_with(device_prefix)).collect();
+        if matches.len() != 1 {
+            return Err(StoreError::Invalid(format!("{} devices match `{device_prefix}`", matches.len())));
+        }
+        self.conn.execute(
+            "UPDATE devices SET status='revoked', revoked_at=?2 WHERE device_id=?1",
+            params![matches[0].device_id, now_unix()],
+        )?;
+        Ok(matches[0].clone())
+    }
+
+    /// Record a pairing request; returns its id.
+    pub fn create_pairing_request(&self, public_hex: &str, device_id: &str, name: &str, sas: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO pairing_requests(public_key, device_id, device_name, sas, created_at, state) VALUES (?1,?2,?3,?4,?5,'pending')",
+            params![public_hex, device_id, name, sas, now_unix()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Pending (unexpired) requests.
+    pub fn pending_pairings(&self) -> Result<Vec<PairingRequest>> {
+        self.conn.execute(
+            "UPDATE pairing_requests SET state='expired' WHERE state='pending' AND created_at < ?1",
+            [now_unix() - PAIRING_TTL_SECS],
+        )?;
+        let mut st = self.conn.prepare("SELECT id, device_id, device_name, state, created_at FROM pairing_requests WHERE state='pending' ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok(PairingRequest { id: r.get(0)?, device_id: r.get(1)?, device_name: r.get(2)?, state: r.get(3)?, created_at: r.get(4)? }))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// State of one request.
+    pub fn pairing_state(&self, id: i64) -> Result<String> {
+        Ok(self.conn.query_row("SELECT state FROM pairing_requests WHERE id=?1", [id], |r| r.get(0))?)
+    }
+
+    /// Approve the pending request whose short authentication string equals `sas` (the
+    /// code the owner reads off the phone). Authorises the device's key.
+    pub fn approve_by_sas(&mut self, sas: &str) -> Result<PairingRequest> {
+        let sas: String = sas.chars().filter(|c| c.is_ascii_digit()).collect();
+        let pending = self.pending_pairings()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(i64, String, String, String)> = tx
+            .query_row(
+                "SELECT id, public_key, device_id, device_name FROM pairing_requests WHERE state='pending' AND sas=?1",
+                [&sas],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((id, key, device_id, name)) = row else {
+            return Err(StoreError::Invalid(format!(
+                "no pending pairing request shows code {sas} ({} pending). Check the code on the iPhone.",
+                pending.len()
+            )));
+        };
+        tx.execute("UPDATE pairing_requests SET state='approved' WHERE id=?1", [id])?;
+        tx.execute(
+            "INSERT INTO devices(device_id, public_key, name, status, paired_at) VALUES (?1,?2,?3,'authorized',?4)
+             ON CONFLICT(device_id) DO UPDATE SET status='authorized', name=excluded.name, revoked_at=NULL, paired_at=excluded.paired_at",
+            params![device_id, key, name, now_unix()],
+        )?;
+        tx.commit()?;
+        Ok(PairingRequest { id, device_id, device_name: name, state: "approved".into(), created_at: now_unix() })
+    }
+
+    /// Deny a pending request by id.
+    pub fn deny(&self, id: i64) -> Result<()> {
+        self.conn.execute("UPDATE pairing_requests SET state='denied' WHERE id=?1 AND state='pending'", [id])?;
+        Ok(())
+    }
+
+    // ---- assets --------------------------------------------------------------------
+
+    /// Share (or re-share / refresh the preview of) an asset.
+    pub fn share_asset(&mut self, a: &NewAsset) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seq = Self::next_seq(&tx)?;
+        tx.execute(
+            "INSERT INTO assets(asset_id, shared, file_name, camera, capture_time, preview_path, preview_hash, preview_size,
+                 preview_width, preview_height, source_width, source_height, revision, params, change_seq)
+             VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13)
+             ON CONFLICT(asset_id) DO UPDATE SET shared=1, file_name=excluded.file_name, camera=excluded.camera,
+                 capture_time=excluded.capture_time, preview_path=excluded.preview_path, preview_hash=excluded.preview_hash,
+                 preview_size=excluded.preview_size, preview_width=excluded.preview_width, preview_height=excluded.preview_height,
+                 source_width=excluded.source_width, source_height=excluded.source_height, change_seq=excluded.change_seq",
+            params![
+                a.asset_id, a.file_name, a.camera, a.capture_time_unix, a.preview_path.to_string_lossy(), a.preview_hash,
+                a.preview_size as i64, a.preview_width, a.preview_height, a.source_width, a.source_height,
+                EditParams::default().to_json(), seq
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Stop sharing (edits and history are kept).
+    pub fn unshare_asset(&mut self, asset_id: &str) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seq = Self::next_seq(&tx)?;
+        let n = tx.execute("UPDATE assets SET shared=0, change_seq=?2 WHERE asset_id=?1", params![asset_id, seq])?;
+        if n == 0 {
+            return Err(StoreError::Invalid(format!("asset {asset_id} is not shared")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn record(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRecord> {
+        Ok(AssetRecord {
+            asset_id: r.get(0)?,
+            shared: r.get::<_, i64>(1)? != 0,
+            file_name: r.get(2)?,
+            camera: r.get(3)?,
+            capture_time_unix: r.get(4)?,
+            preview_hash: r.get(5)?,
+            preview_size: r.get::<_, i64>(6)? as u64,
+            preview_width: r.get(7)?,
+            preview_height: r.get(8)?,
+            source_width: r.get(9)?,
+            source_height: r.get(10)?,
+            revision: r.get(11)?,
+            params: r.get(12)?,
+            change_seq: r.get(13)?,
+        })
+    }
+
+    const RECORD_COLS: &'static str = "asset_id, shared, file_name, camera, capture_time, preview_hash, preview_size, preview_width, preview_height, source_width, source_height, revision, params, change_seq";
+
+    /// One asset.
+    pub fn asset(&self, asset_id: &str) -> Result<Option<AssetRecord>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {} FROM assets WHERE asset_id=?1", Self::RECORD_COLS), [asset_id], Self::record)
+            .optional()?)
+    }
+
+    /// All assets (shared or not).
+    pub fn assets(&self) -> Result<Vec<AssetRecord>> {
+        let mut st = self.conn.prepare(&format!("SELECT {} FROM assets ORDER BY capture_time, file_name", Self::RECORD_COLS))?;
+        let rows = st.query_map([], Self::record)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Changes after `since`, plus the new cursor.
+    pub fn changes_since(&self, since: i64) -> Result<(Vec<AssetRecord>, i64)> {
+        let mut st = self.conn.prepare(&format!("SELECT {} FROM assets WHERE change_seq > ?1 ORDER BY change_seq", Self::RECORD_COLS))?;
+        let rows: Vec<AssetRecord> = st.query_map([since], Self::record)?.collect::<std::result::Result<_, _>>()?;
+        let cursor: String = self.conn.query_row("SELECT value FROM meta WHERE key='change_seq'", [], |r| r.get(0))?;
+        Ok((rows, cursor.parse().unwrap_or(0)))
+    }
+
+    /// Path and hash of a shared asset's preview file.
+    pub fn preview_file(&self, asset_id: &str) -> Result<Option<(PathBuf, String, u64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT preview_path, preview_hash, preview_size FROM assets WHERE asset_id=?1 AND shared=1",
+                [asset_id],
+                |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?, r.get::<_, i64>(2)? as u64)),
+            )
+            .optional()?)
+    }
+
+    // ---- edits ---------------------------------------------------------------------
+
+    /// Current parameters and revision.
+    pub fn edit_state(&self, asset_id: &str) -> Result<(EditParams, i64)> {
+        let (p, r): (String, i64) = self
+            .conn
+            .query_row("SELECT params, revision FROM assets WHERE asset_id=?1", [asset_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or_else(|| StoreError::Invalid(format!("unknown asset {asset_id}")))?;
+        Ok((EditParams::from_json(&p).map_err(|e| StoreError::Invalid(e.to_string()))?, r))
+    }
+
+    /// Revision history (revision, params JSON, origin).
+    pub fn history(&self, asset_id: &str) -> Result<Vec<(i64, String, String)>> {
+        let mut st = self.conn.prepare("SELECT revision, params, origin FROM history WHERE asset_id=?1 ORDER BY revision")?;
+        let rows = st.query_map([asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Apply an edit made on the Mac (authoritative; no conflict check because the Mac edits
+    /// its own current state). Returns the new revision.
+    pub fn apply_local_edit(&mut self, asset_id: &str, changes: &[(Field, Value)]) -> Result<i64> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut params, rev) = Self::load(&tx, asset_id)?;
+        let mut changed = vec![];
+        for (f, v) in changes {
+            let before = params.get_field(*f);
+            params.set_field(*f, v).map_err(|e| StoreError::Invalid(e.to_string()))?;
+            if params.get_field(*f) != before {
+                changed.push(*f);
+            }
+        }
+        if changed.is_empty() {
+            return Ok(rev);
+        }
+        let new_rev = Self::commit_revision(&tx, asset_id, rev, &params, &changed, DESKTOP_ORIGIN, None)?;
+        tx.commit()?;
+        Ok(new_rev)
+    }
+
+    fn load(tx: &Connection, asset_id: &str) -> Result<(EditParams, i64)> {
+        let (p, r): (String, i64) = tx
+            .query_row("SELECT params, revision FROM assets WHERE asset_id=?1", [asset_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or_else(|| StoreError::Invalid(format!("unknown asset {asset_id}")))?;
+        Ok((EditParams::from_json(&p).map_err(|e| StoreError::Invalid(e.to_string()))?, r))
+    }
+
+    fn commit_revision(
+        tx: &Connection,
+        asset_id: &str,
+        rev: i64,
+        params: &EditParams,
+        changed: &[Field],
+        origin: &str,
+        op_id: Option<&str>,
+    ) -> Result<i64> {
+        let new_rev = rev + 1;
+        let seq = Self::next_seq(tx)?;
+        let json = params.to_json();
+        tx.execute("UPDATE assets SET params=?2, revision=?3, change_seq=?4 WHERE asset_id=?1", params![asset_id, json, new_rev, seq])?;
+        for f in changed {
+            tx.execute(
+                "INSERT INTO field_versions(asset_id, field, revision, origin) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(asset_id, field) DO UPDATE SET revision=excluded.revision, origin=excluded.origin",
+                params![asset_id, f.name(), new_rev, origin],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO history(asset_id, revision, params, origin, op_id) VALUES (?1,?2,?3,?4,?5)",
+            params![asset_id, new_rev, json, origin, op_id],
+        )?;
+        Ok(new_rev)
+    }
+
+    /// Apply one device op atomically and idempotently.
+    pub fn apply_op(&mut self, device_id: &str, op: &Op) -> Result<OpResult> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(prev) = tx
+            .query_row("SELECT result FROM applied_ops WHERE op_id=?1", [&op.op_id], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            let mut res: OpResult = serde_json::from_str(&prev).map_err(|e| StoreError::Invalid(e.to_string()))?;
+            res.duplicate = true;
+            return Ok(res);
+        }
+        let result = match Self::load(&tx, &op.asset_id) {
+            Err(StoreError::Invalid(msg)) => OpResult {
+                op_id: op.op_id.clone(),
+                status: "rejected".into(),
+                duplicate: false,
+                revision: 0,
+                params: EditParams::default().to_json(),
+                conflicts: vec![],
+                error: Some(msg),
+            },
+            Err(e) => return Err(e),
+            Ok((mut params, rev)) => Self::merge(&tx, device_id, op, &mut params, rev)?,
+        };
+        tx.execute(
+            "INSERT INTO applied_ops(op_id, device_id, asset_id, result) VALUES (?1,?2,?3,?4)",
+            params![op.op_id, device_id, op.asset_id, serde_json::to_string(&result).unwrap()],
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn merge(tx: &Connection, device_id: &str, op: &Op, params: &mut EditParams, rev: i64) -> Result<OpResult> {
+        let mut applied = vec![];
+        let mut conflicts = vec![];
+        let mut error = None;
+        // Conflict resolutions first: the op's changes (if any) express the chosen value.
+        for cid in &op.resolves {
+            let seq = Self::next_seq(tx)?;
+            tx.execute(
+                "UPDATE conflicts SET state='resolved', resolution=?2, change_seq=?4 WHERE conflict_id=?1 AND state='open' AND device_id=?3",
+                params![cid, format!("resolved by {device_id} via op {}", op.op_id), device_id, seq],
+            )?;
+        }
+        for (name, value) in &op.changes {
+            let Some(field) = Field::parse(name) else {
+                error = Some(format!("unknown field `{name}` ignored"));
+                continue;
+            };
+            let fv: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT revision, origin FROM field_versions WHERE asset_id=?1 AND field=?2",
+                    params![op.asset_id, name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let current = params.get_field(field);
+            let mut probe = *params;
+            let incoming = match probe.set_field(field, value) {
+                Ok(v) => v,
+                Err(e) => {
+                    error = Some(e.to_string());
+                    continue;
+                }
+            };
+            if incoming == current {
+                continue; // same value: nothing to do, never a conflict
+            }
+            let concurrent = match &fv {
+                Some((frev, origin)) => *frev > op.base_revision && origin != device_id,
+                None => false,
+            };
+            if concurrent && !op.resolves.is_empty() && Self::resolves_field(tx, &op.resolves, &op.asset_id, name)? {
+                // An explicit resolution choosing this device's value wins.
+                *params = probe;
+                applied.push(field);
+            } else if concurrent {
+                let (frev, origin) = fv.unwrap();
+                let seq = Self::next_seq(tx)?;
+                tx.execute(
+                    "INSERT INTO conflicts(asset_id, field, op_id, device_id, incoming_value, base_revision, server_value,
+                         server_revision, server_origin, state, change_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'open',?10)",
+                    params![op.asset_id, name, op.op_id, device_id, incoming.to_string(), op.base_revision, current.to_string(), frev, origin, seq],
+                )?;
+                conflicts.push(ConflictInfo {
+                    conflict_id: tx.last_insert_rowid(),
+                    asset_id: op.asset_id.clone(),
+                    field: name.clone(),
+                    server_value: current,
+                    server_origin: origin,
+                    incoming_value: incoming,
+                    op_id: op.op_id.clone(),
+                    state: "open".into(),
+                });
+            } else {
+                *params = probe;
+                applied.push(field);
+            }
+        }
+        let revision = if applied.is_empty() {
+            rev
+        } else {
+            Self::commit_revision(tx, &op.asset_id, rev, params, &applied, device_id, Some(&op.op_id))?
+        };
+        let status = match (applied.is_empty(), conflicts.is_empty()) {
+            (true, true) => "noop",
+            (false, true) => "applied",
+            (false, false) => "partial",
+            (true, false) => "conflict",
+        };
+        Ok(OpResult {
+            op_id: op.op_id.clone(),
+            status: status.into(),
+            duplicate: false,
+            revision,
+            params: params.to_json(),
+            conflicts,
+            error,
+        })
+    }
+
+    fn resolves_field(tx: &Connection, ids: &[i64], asset: &str, field: &str) -> Result<bool> {
+        for id in ids {
+            let hit: Option<i64> = tx
+                .query_row("SELECT 1 FROM conflicts WHERE conflict_id=?1 AND asset_id=?2 AND field=?3", params![id, asset, field], |r| r.get(0))
+                .optional()?;
+            if hit.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Conflicts raised by a device: open ones, plus any resolved after `since`.
+    pub fn conflicts_for(&self, device_id: &str, since: i64) -> Result<Vec<ConflictInfo>> {
+        let mut st = self.conn.prepare(
+            "SELECT conflict_id, asset_id, field, server_value, server_origin, incoming_value, op_id, state FROM conflicts
+             WHERE device_id=?1 AND (state='open' OR change_seq > ?2) ORDER BY conflict_id",
+        )?;
+        let rows = st.query_map(params![device_id, since], Self::conflict_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    fn conflict_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictInfo> {
+        Ok(ConflictInfo {
+            conflict_id: r.get(0)?,
+            asset_id: r.get(1)?,
+            field: r.get(2)?,
+            server_value: jv(&r.get::<_, String>(3)?),
+            server_origin: r.get(4)?,
+            incoming_value: jv(&r.get::<_, String>(5)?),
+            op_id: r.get(6)?,
+            state: r.get(7)?,
+        })
+    }
+
+    /// All conflicts (for the Mac CLI).
+    pub fn all_conflicts(&self, open_only: bool) -> Result<Vec<ConflictInfo>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT conflict_id, asset_id, field, server_value, server_origin, incoming_value, op_id, state FROM conflicts {} ORDER BY conflict_id",
+            if open_only { "WHERE state='open'" } else { "" }
+        ))?;
+        let rows = st.query_map([], Self::conflict_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Resolve a conflict on the Mac: keep the current value, or take the incoming one (which
+    /// becomes a new desktop revision).
+    pub fn resolve_on_mac(&mut self, conflict_id: i64, take_incoming: bool) -> Result<()> {
+        let c = self
+            .all_conflicts(true)?
+            .into_iter()
+            .find(|c| c.conflict_id == conflict_id)
+            .ok_or_else(|| StoreError::Invalid(format!("no open conflict {conflict_id}")))?;
+        if take_incoming {
+            let f = Field::parse(&c.field).ok_or_else(|| StoreError::Invalid("bad field".into()))?;
+            self.apply_local_edit(&c.asset_id, &[(f, c.incoming_value.clone())])?;
+        }
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seq = Self::next_seq(&tx)?;
+        tx.execute(
+            "UPDATE conflicts SET state='resolved', resolution=?2, change_seq=?3 WHERE conflict_id=?1",
+            params![conflict_id, if take_incoming { "mac: took device value" } else { "mac: kept mac value" }, seq],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Number of ops ever applied (tests and diagnostics).
+    pub fn applied_op_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM applied_ops", [], |r| r.get(0))?)
+    }
+}

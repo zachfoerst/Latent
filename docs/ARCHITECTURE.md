@@ -25,6 +25,19 @@ desktop/ (C++)       links latent-capi statically; Qt Widgets only
 latent-cli           depends on app; the headless driver and benchmark tool
 ```
 
+Phase 3 (0.1 mobile) adds, without changing the edges above:
+
+```
+latent-edit          depends on core + color(no lcms); edit params latent-edit/v1 + CPU reference renderer
+latent-smartpreview  depends on core + edit; the .lsp scene-linear proxy format
+latent-sync          depends on edit; protocol, Noise channel, Mac store, device store/outbox
+latent-mobile        depends on edit, smartpreview, sync; the iOS C ABI (staticlib → XCFramework)
+latent-syncd         depends on app, render, edit, smartpreview, sync; Mac endpoint + CLI
+ios/ (Swift)         links latent-mobile only; SwiftUI, Network, ImageIO, Security
+```
+
+The iOS build never links LibRaw, Little CMS or Qt (docs/decisions/0002-ios-core.md).
+
 Forbidden edges, and why:
 
 - `desktop/` → anything below `latent-capi`. The shell must not reach into the catalog or the

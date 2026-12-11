@@ -1,0 +1,16 @@
+[package]
+name = "latent-edit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Edit parameter model (latent-edit/v1) and the pure-Rust reference renderer shared by desktop and iOS."
+
+[dependencies]
+latent-core.workspace = true
+# Pure-Rust parts only (matrices, Bradford CAT, tone curve): no Little CMS, so this crate
+# builds for iOS. See docs/decisions/0002-ios-core.md.
+latent-color = { path = "../latent-color", default-features = false }
+serde.workspace = true
+serde_json.workspace = true

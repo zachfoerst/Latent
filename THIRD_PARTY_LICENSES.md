@@ -64,6 +64,26 @@ requires this acknowledgement, which is recorded here and in the crate manifest.
 |---|---|---|---|
 | `jpeg-decoder` | 0.3.2 | MIT OR Apache-2.0 | latent-app tests: decodes exported JPEGs with an independent decoder so export tests verify pixels rather than trusting the encoder that wrote them |
 
+### Added in phase 3 (mobile + sync; all pure Rust, linked statically into `latent-mobile` for iOS and into `latent-syncd`)
+
+| Crate | Version | Licence | Used by | How |
+|---|---|---|---|---|
+| `snow` | 0.10.3 | Apache-2.0 OR MIT | latent-sync | static; Noise protocol (features: curve25519, chacha20poly1305, blake2, getrandom) |
+| `curve25519-dalek` | 5.1.0 | BSD-3-Clause | latent-sync (via `snow`) | static; **BSD-3: reproduce copyright notice in shipped app** |
+| `subtle` | 2.6.1 | BSD-3-Clause | latent-sync (via crypto crates) | static; **BSD-3: reproduce copyright notice** |
+| `chacha20poly1305` / `chacha20` / `poly1305` | 0.11.0 / 0.10.2 / 0.9.1 | Apache-2.0 OR MIT | latent-sync (via `snow`) | static |
+| `blake2` | 0.11.0 | MIT OR Apache-2.0 | latent-sync (via `snow`) | static |
+| `aead`, `cipher`, `digest`, `crypto-common`, `universal-hash`, `inout`, `block-buffer`, `hybrid-array`, `ctutils`, `cmov`, `typenum` | see Cargo.lock | MIT OR Apache-2.0 | latent-sync (RustCrypto support crates) | static |
+| `getrandom` | 0.4.4 | MIT OR Apache-2.0 | latent-sync | static; OS CSPRNG (SecRandomCopyBytes on Apple) |
+| `serde` / `serde_derive` / `serde_core` | 1.0.230 | MIT OR Apache-2.0 | latent-edit, latent-sync, latent-smartpreview | static (derive is a build-time proc macro) |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | latent-edit, latent-sync, latent-smartpreview | static |
+| `itoa`, `memchr`, `zmij` | see Cargo.lock | MIT OR Apache-2.0 / MIT | via `serde_json` | static |
+| `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 | latent-smartpreview | static; smart-preview payload DEFLATE |
+
+The iOS app additionally links only Apple system frameworks (SwiftUI, Network, ImageIO,
+Security). Bonjour on the Mac uses `dns_sd.h` from libSystem. No LibRaw, Little CMS or Qt
+code is linked into the iOS build (`latent-color` is built with `default-features = false`).
+
 ## Rust crates — build-time only, never linked into a shipped binary
 
 | Crate | Version | Licence | Purpose |
