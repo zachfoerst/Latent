@@ -290,15 +290,25 @@ static void fill_info(const libraw_data_t &d, LatentRawInfo *out) {
 }
 
 /* Copy a libraw_processed_image_t into a LatentRawImage with a malloc'd buffer, so that
- * ownership of the pixels is entirely the shim's to define. */
+ * ownership of the pixels is entirely the shim's to define.
+ *
+ * `need_dims` separates the two payloads LibRaw can return:
+ *   - a processed decode always carries its own width/height, so a zero there means the
+ *     decoder produced nothing usable;
+ *   - a JPEG thumbnail is passed through as an encoded stream and LibRaw deliberately
+ *     leaves width/height at 0 because it has not decoded the JPEG. The dimensions are
+ *     known from the container and are filled in by the caller. Rejecting that case as
+ *     "corrupt" would discard every real camera preview, which is the bug this flag
+ *     exists to prevent.
+ */
 static int adopt_image(libraw_processed_image_t *img, LatentRawImage *out, char *err,
-                       size_t err_len) {
+                       size_t err_len, int need_dims) {
     void *buf;
     if (img == NULL) {
         set_err(err, err_len, "decoder returned no image");
         return LATENT_RAW_ERR_ENGINE;
     }
-    if (img->data_size == 0 || img->width == 0 || img->height == 0) {
+    if (img->data_size == 0 || (need_dims && (img->width == 0 || img->height == 0))) {
         libraw_dcraw_clear_mem(img);
         set_err(err, err_len,
                 "decoder returned an empty image (%u x %u, %u bytes)", img->width,
@@ -531,7 +541,7 @@ int32_t latent_raw_session_decode(void *session, const LatentRawOptions *opts,
         if (mem_rc != LIBRAW_SUCCESS)
             return report_libraw(err, err_len, "dcraw_make_mem_image", mem_rc);
 
-        int adopted = adopt_image(img, out, err, err_len);
+        int adopted = adopt_image(img, out, err, err_len, 1);
         if (adopted != LATENT_RAW_OK) return adopted;
         out->format = 0; /* a decode, not a thumbnail */
 
@@ -581,9 +591,17 @@ int32_t latent_raw_session_thumb(void *session, LatentRawImage *out, char *err,
         /* Report what the payload actually is rather than assuming JPEG: LibRaw can
          * hand back H.265 or JPEG XL previews, and the caller must label them. */
         uint32_t fmt = (uint32_t)lr->imgdata.thumbnail.tformat;
-        int adopted = adopt_image(img, out, err, err_len);
+        /* Thumbnails never require dimensions from the payload: an encoded JPEG stream
+         * carries none, and LibRaw leaves width/height at 0 for it. A missing payload is
+         * caught by the data_size check inside adopt_image. */
+        int adopted = adopt_image(img, out, err, err_len, 0);
         if (adopted != LATENT_RAW_OK) return adopted;
         out->format = fmt;
+        if (out->width == 0 || out->height == 0) {
+            /* Fall back to what the container declared during identify. */
+            out->width = lr->imgdata.thumbnail.twidth;
+            out->height = lr->imgdata.thumbnail.theight;
+        }
         return LATENT_RAW_OK;
     } catch (const std::exception &e) {
         set_err(err, err_len, "thumb threw: %s", e.what());

@@ -567,6 +567,79 @@ fn non_raw_content_is_reported_rather_than_guessed_at() {
     assert!(library.render_path(&good, &RenderRequest::default()).is_ok());
 }
 
+/// Regression test for the bug found during real-camera validation: LibRaw reports
+/// width/height 0 for an *encoded JPEG* thumbnail, and the shim used to treat zero
+/// dimensions as corruption, which rejected every real camera preview in existence.
+/// A fixture carrying a synthetic JPEG preview must extract byte-for-byte, with the
+/// dimensions the container declares and the camera-preview provenance label.
+#[test]
+fn an_embedded_jpeg_preview_is_extracted_verbatim_and_labelled() {
+    let dir = TempDir::new("preview-extract");
+    let spec = FixtureSpec {
+        embedded_preview_jpeg: Some(latent_dng_fixture::SYNTHETIC_PREVIEW_JPEG),
+        ..Default::default()
+    };
+    let file = write_fixture(&dir.photos(), "with-preview.dng", spec);
+
+    let preview = embedded_preview(&file)
+        .expect("extraction must not error")
+        .expect("a fixture with a preview IFD must yield a preview");
+    // Not byte-identical to what was written: LibRaw rewrites a thumbnail's APP segments
+    // (JFIF/Exif) on extraction. What must hold is that it is still a well-formed JPEG of
+    // the same image, which the SOF dimensions establish without an image decoder.
+    assert_eq!(&preview.bytes[..2], &[0xff, 0xd8], "extracted payload lost its JPEG SOI");
+    assert_eq!(
+        &preview.bytes[preview.bytes.len() - 2..],
+        &[0xff, 0xd9],
+        "extracted payload lost its JPEG EOI"
+    );
+    assert_eq!(
+        latent_dng_fixture::jpeg_dimensions(&preview.bytes),
+        Some((16, 16)),
+        "the extracted JPEG is not the 16x16 preview that was written"
+    );
+    assert_eq!(preview.format, "JPEG");
+    assert!(preview.displayable, "a JPEG preview is displayable in phase 1");
+    assert_eq!(preview.provenance, PreviewKind::EmbeddedCameraPreview);
+    assert_eq!(
+        (preview.width, preview.height),
+        (16, 16),
+        "dimensions must come from the preview IFD, which mirrors the JPEG's SOF"
+    );
+
+    // And through the application layer: import must cache it and the thumbnail must
+    // carry the label that stops it being mistaken for a Latent render.
+    let mut library = TestLibrary::new("preview-cache");
+    write_fixture(
+        &library.photos(),
+        "with-preview.dng",
+        FixtureSpec {
+            embedded_preview_jpeg: Some(latent_dng_fixture::SYNTHETIC_PREVIEW_JPEG),
+            ..Default::default()
+        },
+    );
+    let report = library.import();
+    assert_eq!(report.imported.len(), 1, "{}", report.summary());
+    assert_eq!(report.previews_cached, 1, "{}", report.summary());
+    assert_eq!(report.preview_failures, vec![]);
+    let id = report.imported[0].photo_id;
+    let thumb = library
+        .library
+        .thumbnail(&id)
+        .expect("thumbnail lookup works")
+        .expect("the cached preview must be returned");
+    assert_eq!(
+        latent_dng_fixture::jpeg_dimensions(&thumb.bytes),
+        Some((16, 16)),
+        "the cached thumbnail must be the preview JPEG that was in the file"
+    );
+    assert!(
+        thumb.provenance_label.contains("not a Latent render"),
+        "a camera preview must be labelled as such, got {:?}",
+        thumb.provenance_label
+    );
+}
+
 /// A file with no embedded preview must report that honestly.
 ///
 /// The fixtures deliberately contain no preview IFD. The right answer is "none", not a

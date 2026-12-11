@@ -107,6 +107,8 @@ typedef struct LatentRenderRequest {
     int32_t fixed_reference_white;
     float reference_white;
     int32_t intent;
+    /* 0 = fast 8-bit encoded display transform (default), 1 = high precision 16-bit linear. */
+    int32_t precision;
 } LatentRenderRequest;
 
 typedef struct LatentAvailability {

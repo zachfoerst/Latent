@@ -30,6 +30,7 @@ use latent_render::{
 // record the same engine identity, order the grid and configure a decode without depending
 // on the catalog or decoder crates directly.
 pub use latent_catalog::{sqlite_version, ImportLogEntry as CatalogImportLogEntry, SortOrder, ENGINE_VERSION};
+pub use latent_color::display::DisplayPrecision;
 pub use latent_render::{
     camera_count, camera_list, decoder_summary, dng_version_text, libraw_version, DecodeOptions,
     Demosaic, HighlightMode, OutputSpace, RawFileInfo,
@@ -310,6 +311,8 @@ pub struct RenderRequest {
     pub exposure_mode: ExposureMode,
     /// Little CMS render intent.
     pub intent: RenderIntent,
+    /// Numeric precision of the display transform.
+    pub precision: DisplayPrecision,
 }
 
 impl Default for RenderRequest {
@@ -319,6 +322,7 @@ impl Default for RenderRequest {
             exposure_stops: 0.0,
             exposure_mode: ExposureMode::Auto,
             intent: RenderIntent::default(),
+            precision: DisplayPrecision::default(),
         }
     }
 }
@@ -344,6 +348,7 @@ impl RenderRequest {
             exposure_mode: self.exposure_mode,
             exposure_stops: self.exposure_stops,
             intent: self.intent,
+            precision: self.precision,
         }
     }
 }

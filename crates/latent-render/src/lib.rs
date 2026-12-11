@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use latent_color::display::{DisplayOutput, DisplayProfile};
 use latent_color::spaces::{prophoto_to_acescg, WORKING_SPACE_NAME, WORKING_SPACE_VERSION};
 use latent_color::tone::{DisplayTransform, ToneStats, DISPLAY_TRANSFORM_NAME};
+use latent_color::display::DisplayPrecision;
 use latent_color::{ExposureMode, ExposureStats, Mat3f, RenderIntent};
 use latent_core::error::{Error, Result};
 use latent_core::image::{ImageRgb8, ImageRgbF32};
@@ -134,6 +135,8 @@ pub struct RenderReport {
     pub intent: RenderIntent,
     /// Whether that intent could have any visible effect against this profile, and why.
     pub intent_note: String,
+    /// Numeric precision the display transform ran at.
+    pub precision: DisplayPrecision,
     /// The display profile the output was transformed through.
     pub display_profile: String,
     /// Output width.
@@ -165,7 +168,7 @@ impl RenderReport {
              scene-linear range before tone map: [{lo:.6}, {hi:.6}]\n\
              {dt}: reference_white {rw:.6} ({rwsrc}) exposure {ev:+.2} stops shoulder {sh:.2}\n\
              clipped samples: {ch} high, {cl} low ({clp:.4}% of {ts})\n\
-             colour managed: intent {intent:?} to {prof}\n\
+             colour managed: intent {intent:?} to {prof} at {prec:?} precision\n\
              {intent_note}\n\
              output: {ow}x{oh}\n\
              timings: {timings}\n",
@@ -196,6 +199,7 @@ impl RenderReport {
             ts = self.tone_stats.total_samples,
             intent = self.intent,
             prof = self.display_profile,
+            prec = self.precision,
             intent_note = self.intent_note,
             ow = self.width,
             oh = self.height,
@@ -224,6 +228,9 @@ pub struct RenderOptions {
     pub exposure_stops: f32,
     /// Little CMS render intent.
     pub intent: RenderIntent,
+    /// Numeric precision of the display transform. Interactive paths use the fast
+    /// [`DisplayPrecision::Display8`]; export-quality rendering will use `High`.
+    pub precision: DisplayPrecision,
 }
 
 impl Default for RenderOptions {
@@ -233,6 +240,7 @@ impl Default for RenderOptions {
             exposure_mode: ExposureMode::Auto,
             exposure_stops: 0.0,
             intent: RenderIntent::default(),
+            precision: DisplayPrecision::default(),
         }
     }
 }
@@ -453,6 +461,7 @@ pub fn render_working(
         options.exposure_mode,
         options.exposure_stops,
         options.intent,
+        options.precision,
         &mut timings,
     )?;
     timings.total = timings.sum();
@@ -470,6 +479,7 @@ pub fn render_working(
         exposure_stats: output.exposure_stats,
         intent: options.intent,
         intent_note: output.intent_note.clone(),
+        precision: output.precision,
         display_profile: output.profile_label,
         width: output.image.width(),
         height: output.image.height(),
@@ -496,6 +506,7 @@ fn render_to_display_timed(
     mode: ExposureMode,
     exposure_stops: f32,
     intent: RenderIntent,
+    options_precision: DisplayPrecision,
     timings: &mut Timings,
 ) -> Result<DisplayOutput> {
     let t = Instant::now();
@@ -506,8 +517,13 @@ fn render_to_display_timed(
         reference_white,
         ..Default::default()
     };
-    let (image, tone_stats) =
-        latent_color::display::render_with_tone(scene_linear, display, tone, intent)?;
+    let (image, tone_stats) = latent_color::display::render_with_tone(
+        scene_linear,
+        display,
+        tone,
+        intent,
+        options_precision,
+    )?;
     // The tone curve and the Little CMS transform are fused inside `render_with_tone`
     // because that fusion is what lets the colour management run on bands instead of on a
     // full-size buffer. Report the combined span rather than inventing a split that was
@@ -523,6 +539,7 @@ fn render_to_display_timed(
         intent,
         profile_label: display.label(),
         intent_note: display.intent_note(),
+        precision: options_precision,
         working_space_version: WORKING_SPACE_VERSION,
     })
 }
@@ -718,6 +735,7 @@ mod tests {
             ExposureMode::Auto,
             0.0,
             RenderIntent::RelativeColorimetric,
+            DisplayPrecision::Display8,
         )
         .unwrap();
 
@@ -728,6 +746,7 @@ mod tests {
             ExposureMode::Auto,
             0.0,
             RenderIntent::RelativeColorimetric,
+            DisplayPrecision::Display8,
             &mut timings,
         )
         .unwrap();

@@ -115,6 +115,158 @@ static cmsHPROFILE build_acescg_profile(void) {
     return prof;
 }
 
+/* Build the working space as a *display-referred* profile: AP1 primaries and the ACES D60
+ * white point, but with the sRGB (IEC 61966-2-1) transfer function instead of a linear one.
+ *
+ * This exists for speed, not for looks. lcms2 evaluates 16-bit and float curves with
+ * per-sample floating-point maths (~70 ns/pixel measured on this Mac) but has a precomputed
+ * 8-bit path (~4 ns/pixel). Handing it 8-bit values requires those values to be encoded
+ * with a transfer function that has enough shadow precision, which is exactly what the sRGB
+ * curve provides. Latent therefore tone-maps to display-linear, encodes with the sRGB OETF,
+ * and lets lcms2 decode through this profile's TRC on its fast path. The colour maths --
+ * primaries, white point adaptation, destination TRC -- is still entirely lcms2's.
+ */
+static cmsHPROFILE build_acescg_display_referred_profile(void) {
+    cmsCIExyY wp;
+    cmsCIExyYTRIPLE prim;
+    /* IEC 61966-2-1 as an lcms2 parametric curve of type 1:
+     *   Y = (a*X + b)^g  for X >= d,  else Y = c*X
+     * with g = 2.4, a = 1/1.055, b = 0.055/1.055, c = 1/12.92, d = 0.04045. */
+    cmsFloat64Number srgb[5] = { 2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045 };
+    cmsToneCurve *trc;
+    cmsToneCurve *trcs[3];
+    cmsHPROFILE prof;
+
+    wp.x = LATENT_AP1_WP_X;
+    wp.y = LATENT_AP1_WP_Y;
+    wp.Y = 1.0;
+    prim.Red.x = LATENT_AP1_R_X;
+    prim.Red.y = LATENT_AP1_R_Y;
+    prim.Red.Y = 1.0;
+    prim.Green.x = LATENT_AP1_G_X;
+    prim.Green.y = LATENT_AP1_G_Y;
+    prim.Green.Y = 1.0;
+    prim.Blue.x = LATENT_AP1_B_X;
+    prim.Blue.y = LATENT_AP1_B_Y;
+    prim.Blue.Y = 1.0;
+
+    trc = cmsBuildParametricToneCurve(NULL, 1, srgb);
+    if (trc == NULL) return NULL;
+    trcs[0] = trcs[1] = trcs[2] = trc;
+    prof = cmsCreateRGBProfile(&wp, &prim, trcs);
+    cmsFreeToneCurve(trc);
+    return prof;
+}
+
+/* Build the display-referred working-space profile with a *tabulated* transfer function
+ * supplied by the caller.
+ *
+ * A parametric sRGB curve would be the obvious choice, but lcms2's ICC serialisation
+ * downgraded it to a plain X^2.4 gamma when measured through a round trip (mid-tones came
+ * back 13% dark), so the curve is instead supplied as samples of the exact function Latent
+ * encodes with. `curve16` holds `entries` 16-bit values of the device->linear direction,
+ * shared by all three channels.
+ */
+void *latent_cms_acescg_display_referred_icc_from_curve(const uint16_t *curve16,
+                                                        uint32_t entries, size_t *out_len,
+                                                        char *err, size_t err_len) {
+    cmsCIExyY wp;
+    cmsCIExyYTRIPLE prim;
+    cmsToneCurve *trc;
+    cmsToneCurve *trcs[3];
+    cmsHPROFILE prof;
+    cmsUInt32Number needed = 0;
+    void *buf;
+
+    if (out_len != NULL) *out_len = 0;
+    if (curve16 == NULL || entries < 2) {
+        set_err(err, err_len, "a tabulated transfer function needs at least two entries");
+        return NULL;
+    }
+
+    wp.x = LATENT_AP1_WP_X;
+    wp.y = LATENT_AP1_WP_Y;
+    wp.Y = 1.0;
+    prim.Red.x = LATENT_AP1_R_X;
+    prim.Red.y = LATENT_AP1_R_Y;
+    prim.Red.Y = 1.0;
+    prim.Green.x = LATENT_AP1_G_X;
+    prim.Green.y = LATENT_AP1_G_Y;
+    prim.Green.Y = 1.0;
+    prim.Blue.x = LATENT_AP1_B_X;
+    prim.Blue.y = LATENT_AP1_B_Y;
+    prim.Blue.Y = 1.0;
+
+    trc = cmsBuildTabulatedToneCurve16(NULL, entries, curve16);
+    if (trc == NULL) {
+        set_err(err, err_len, "lcms2 could not build the tabulated transfer function");
+        return NULL;
+    }
+    trcs[0] = trcs[1] = trcs[2] = trc;
+    prof = cmsCreateRGBProfile(&wp, &prim, trcs);
+    cmsFreeToneCurve(trc);
+    if (prof == NULL) {
+        set_err(err, err_len,
+                "lcms2 could not build the display-referred ACEScg (AP1 + tabulated sRGB) profile");
+        return NULL;
+    }
+    if (!cmsSaveProfileToMem(prof, NULL, &needed) || needed == 0) {
+        cmsCloseProfile(prof);
+        set_err(err, err_len, "lcms2 could not size the display-referred working profile");
+        return NULL;
+    }
+    buf = malloc(needed);
+    if (buf == NULL) {
+        cmsCloseProfile(prof);
+        set_err(err, err_len, "out of memory sizing the display-referred working profile");
+        return NULL;
+    }
+    if (!cmsSaveProfileToMem(prof, buf, &needed)) {
+        free(buf);
+        cmsCloseProfile(prof);
+        set_err(err, err_len, "lcms2 could not serialise the display-referred working profile");
+        return NULL;
+    }
+    cmsCloseProfile(prof);
+    if (out_len != NULL) *out_len = (size_t)needed;
+    return buf;
+}
+
+/* Serialised bytes of the display-referred working-space profile, or NULL with a message
+ * in `err`. Free with latent_cms_free(). */
+void *latent_cms_acescg_display_referred_icc(size_t *out_len, char *err, size_t err_len) {
+    cmsHPROFILE prof = build_acescg_display_referred_profile();
+    cmsUInt32Number needed = 0;
+    void *buf;
+
+    if (out_len != NULL) *out_len = 0;
+    if (prof == NULL) {
+        set_err(err, err_len,
+                "lcms2 could not build the display-referred ACEScg (AP1 + sRGB TRC) profile");
+        return NULL;
+    }
+    if (!cmsSaveProfileToMem(prof, NULL, &needed) || needed == 0) {
+        cmsCloseProfile(prof);
+        set_err(err, err_len, "lcms2 could not size the display-referred working profile");
+        return NULL;
+    }
+    buf = malloc(needed);
+    if (buf == NULL) {
+        cmsCloseProfile(prof);
+        set_err(err, err_len, "out of memory sizing the display-referred working profile");
+        return NULL;
+    }
+    if (!cmsSaveProfileToMem(prof, buf, &needed)) {
+        free(buf);
+        cmsCloseProfile(prof);
+        set_err(err, err_len, "lcms2 could not serialise the display-referred working profile");
+        return NULL;
+    }
+    cmsCloseProfile(prof);
+    if (out_len != NULL) *out_len = (size_t)needed;
+    return buf;
+}
+
 /* Version of the Little CMS headers this shim was compiled against, in lcms2's own
  * packed form (e.g. 2190 for 2.19). */
 uint32_t latent_cms_version(void) { return (uint32_t)LCMS_VERSION; }
@@ -221,11 +373,16 @@ void *latent_cms_transform_new(const void *src_icc, size_t src_len, const void *
     switch (intent) {
     case LATENT_CMS_INTENT_RELATIVE:
         cms_intent = INTENT_RELATIVE_COLORIMETRIC;
-        flags = cmsFLAGS_BLACKPOINTCOMPENSATION;
+        /* No black point compensation here, deliberately. In lcms2 BPC forces the
+         * transform onto a CLUT path, which measured roughly 6x slower per pixel on real
+         * photographs (3.1 s vs 0.5 s for a 44 MP frame) while changing nothing: both ends
+         * of this transform have a black point of zero, so there is no black to compensate.
+         * The pixel-equivalence of dropping it is asserted in tests against real renders. */
+        flags = 0;
         break;
     case LATENT_CMS_INTENT_PERCEPTUAL:
         cms_intent = INTENT_PERCEPTUAL;
-        flags = cmsFLAGS_BLACKPOINTCOMPENSATION;
+        flags = 0;
         break;
     case LATENT_CMS_INTENT_ABSOLUTE:
         /* Black point compensation would defeat the point of absolute colorimetric. */

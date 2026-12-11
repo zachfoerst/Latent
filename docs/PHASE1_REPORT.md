@@ -155,3 +155,111 @@ camera list (spec §4/§12), and a distribution/licensing decision for Qt (spec 
 4. **P2-4** Gamut mapping / ACES RRT+ODT to replace the per-channel clip.
 5. **P2-12** A fixture DNG with an embedded JPEG preview so the extraction path has an
    end-to-end test.
+
+
+---
+
+# Addendum — real-camera validation (2026-12-11)
+
+The owner supplied six real RAW files in `/Users/zacharyfoerst/Desktop/Testshotslatent`,
+treated strictly as read-only originals: all work used a catalog and outputs under a temp
+directory, and SHA-256 hashes, mtimes, sizes and the directory listing were recorded before and
+after and compared. **All identical; nothing was written into the owner's folder.**
+
+## The files
+
+| File | Camera (from EXIF) | Pixels | Raw bits | White level | Decoder routine | Embedded preview |
+|---|---|---|---|---|---|---|
+| P1022703.RW2 (59.8 MB) | Panasonic DC-S1RM2 | 8152×5432 (44.3 MP) | 14 | 16319 | `panasonicC8_load_raw()` | 1920×1280 JPEG |
+| P1022746.RW2 (50.2 MB) | Panasonic DC-S1RM2 | 8152×5432 | 14 | 16319 | `panasonicC8_load_raw()` | 1920×1280 JPEG |
+| P1022758.RW2 (57.9 MB) | Panasonic DC-S1RM2 | 8152×5432 | 14 | 16319 | `panasonicC8_load_raw()` | 1920×1280 JPEG |
+| P1022766.RW2 (55.6 MB) | Panasonic DC-S1RM2 | 8152×5432 | 14 | 16319 | `panasonicC8_load_raw()` | 1920×1280 JPEG |
+| P1022771.RW2 (56.3 MB) | Panasonic DC-S1RM2 | 8152×5432 | 14 | 16319 | `panasonicC8_load_raw()` | 1920×1280 JPEG |
+| P1022779.RW2 (55.1 MB) | Panasonic DC-S1RM2 | 8152×5432 | 14 | 16319 | `panasonicC8_load_raw()` | 1920×1280 JPEG |
+
+So the set is the **Lumix S1R II**, the spec's high-priority high-resolution benchmark camera
+(spec §4). Note that LibRaw 0.22.3's camera table lists "Panasonic DC-S1R" but *not*
+"DC-S1RM2"; the files nonetheless decode correctly through the family codec. This is direct
+evidence for spec §4's warning that a camera table is not the authority — only decoding a real
+file is.
+
+## Results
+
+- `import --verify`: 6/6 imported, 0 rejected, 0 undecodable, **6 embedded previews cached**.
+  Verify decodes every file at preview quality; all six decoded.
+- Full-quality render of each: all six succeed, 8152×5432 output, no failures.
+- Benchmark (largest file, P1022703.RW2, 59.8 MB), release build, `/usr/bin/time -l`:
+
+```
+mean 1.114s | best 1.072s | worst 1.198s over 3 runs
+  libraw decode+demosaic (AHD) 664-764ms | to-working-space 20-38ms | tone+lcms 331-335ms
+maximum resident set size 1622376448 bytes (1.51 GiB)
+```
+
+- Scene-linear ranges before tone mapping, e.g. `[-0.005382, 1.052113]`: out-of-range values
+  preserved, no premature clipping. Clipped samples after the display transform: 0.015% of
+  132.8 M, all in specular/emissive areas.
+
+## Visual assessment (made by looking at the renders, not at numbers)
+
+Renders were inspected at 1000-1100 px wide for all six frames. Findings:
+
+- **White balance: plausible.** Overcast daylight reads neutral-cool; tungsten and fluorescent
+  fixtures under the canopy read warm against it, i.e. mixed lighting is preserved rather than
+  flattened. No green/magenta cast in any frame.
+- **No magenta or coloured highlights.** Blown sky and lamp areas stay neutral.
+- **Colour: plausible.** The yellow tactile strip, red signage, green window frames and MTA blue
+  all land where they should; the hue sweep and primary-patch fixtures confirm channel routing.
+- **Exposure: highlights correct, mid-tones conservative.** Measured against the camera's own
+  embedded JPEG (which for these files is a *monochrome* picture style, so only luminance is
+  comparable):
+
+  | Region | Latent Y | Camera JPEG Y |
+  |---|---|---|
+  | sky, top-left | 236 | 246 |
+  | sky, right | 31 | 29 |
+  | platform concrete | 66 | 92 |
+  | yellow strip | 123 | 150 |
+  | dark canopy | 54 | 72 |
+  | bench shadow | 18 | 8 |
+
+  Highlights and deep shadows agree within ~10/255; mid-tones sit ~0.4-0.5 stop lower and deep
+  shadows are held rather than crushed. That signature is a *tone-curve* difference, not an
+  exposure error: the camera applies a styled S-curve (and a monochrome mix), while Latent's
+  phase-1 transform is deliberately colorimetric and look-free. The reference-white statistic
+  lands on the sky (0.94 of saturation), which is the correct diffuse white for these frames.
+  The missing photographic look is backlog P2-4; it is not patched over here with an unvalidated
+  curve.
+- **The grid shows the camera's monochrome previews while the detail view shows Latent's colour
+  render** — visible proof that provenance labelling works, since the two deliberately disagree.
+
+Screenshot: `docs/screenshots/desktop-real-s1rII-render.png`.
+
+## Bugs found by real files, fixed, with regression tests that do not use them
+
+1. **Every real embedded preview was rejected as "corrupt".** LibRaw returns width/height 0 for
+   an *encoded JPEG* thumbnail (it has not decoded it); the shim treated zero dimensions as a
+   corrupt image. Fixed by taking dimensions from the container and only requiring dimensions
+   for decoded bitmaps. Regression: the fixture generator now writes a second IFD with a
+   synthetic 16×16 JPEG preview (`SYNTHETIC_PREVIEW_JPEG`, Latent's own pixels), and
+   `an_embedded_jpeg_preview_is_extracted_verbatim_and_labelled` extracts it end to end. This
+   also closes backlog P2-12. Note the test asserts structure, not byte equality: LibRaw rewrites
+   a thumbnail's APP segments on extraction.
+2. **The 48 MP benchmark was misleading.** The synthetic fixture is flat, and lcms2's 1-pixel
+   cache made it look 6× faster than real photographs. Real-file measurement exposed that
+   lcms2's 16-bit and float paths cost ~70 ns/pixel on cache-miss data. Fixed by adding
+   `DisplayPrecision::Display8`: tone-map, encode with the sRGB OETF through a 64 KiB LUT, and
+   hand lcms2 8-bit values against a display-referred AP1 profile (AP1 primaries, D60 white,
+   tabulated sRGB TRC). 44.3 MP went from 3.89 s to **1.10 s**. Equivalence with the 16-bit path
+   is bounded by tests (mean < 0.75 levels, worst ≤ 12 on worst-case saturated input, >2-level
+   differences < 1% of samples). A parametric sRGB TRC was tried first and *rejected*: lcms2's
+   ICC serialisation downgraded it to a plain X^2.4 gamma, which measured 13% dark in mid-tones;
+   the tabulated curve matches the sRGB EOTF to 4 decimals and is asserted.
+3. **Specular highlights hijacked the reference white.** Emissive pixels at sensor saturation
+   anchored the auto exposure, darkening scenes that contain lights. Pixels at or above 0.98
+   scene luminance are now excluded from the percentile (with a fallback for all-saturated
+   frames), counted in `ExposureStats::specular_pixels_excluded`, and covered by
+   `specular_highlights_do_not_hijack_the_reference_white`. On P1022703 the reference moved
+   0.9985 → 0.9422.
+
+Test count after Part A: **181 passing**.

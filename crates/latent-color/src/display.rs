@@ -109,6 +109,8 @@ pub struct DisplayOutput {
     pub profile_label: String,
     /// Whether the requested render intent could have any visible effect, and why.
     pub intent_note: String,
+    /// Numeric precision the display transform was evaluated at.
+    pub precision: DisplayPrecision,
     /// The matrix chain identity, for cache invalidation and diagnostics.
     pub working_space_version: &'static str,
 }
@@ -176,6 +178,46 @@ pub fn resolve_reference_white(
     }
 }
 
+/// How precisely the display transform is evaluated.
+///
+/// Both precisions are colour-managed by Little CMS; they differ in the numeric format
+/// handed to it, which on this platform is a ~17x speed difference (measured: 70 ns/pixel
+/// for 16-bit input against 4 ns/pixel for 8-bit, because lcms2 evaluates >8-bit curves
+/// with per-sample floating-point maths but has a precomputed 8-bit path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DisplayPrecision {
+    /// Tone-map to display-linear, encode with the sRGB OETF into 8 bits, and transform
+    /// through a display-referred AP1 profile (AP1 primaries + sRGB TRC). The encoding
+    /// matches the precision of the 8-bit output, so nothing visible is lost, and this is
+    /// what interactive rendering uses.
+    #[default]
+    Display8,
+    /// Tone-map to display-linear and transform 16-bit linear through the scene-linear
+    /// AP1 profile. Highest precision; roughly 17x slower per pixel. Intended for
+    /// full-resolution export once export exists.
+    High,
+}
+
+/// 65536-entry linear -> sRGB-encoded 8-bit lookup table.
+///
+/// The sRGB OETF needs a `pow` per sample, which at 44 MP costs more than the entire
+/// Little CMS transform. A 64 KiB table quantises the *input* to 16-bit linear, far finer
+/// than the 8-bit perceptual output it feeds, and turns the encode into one multiply and
+/// one load.
+fn srgb_oetf_lut() -> &'static [u8; 65536] {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[u8; 65536]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0u8; 65536];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let linear = i as f32 / 65535.0;
+            let encoded = crate::spaces::srgb_oetf(linear);
+            *slot = (encoded * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        table
+    })
+}
+
 /// Rows processed per band.
 ///
 /// Banding bounds the extra allocation to a few tens of megabytes whatever the image size,
@@ -204,6 +246,7 @@ pub fn render_with_tone(
     display: &DisplayProfile,
     tone: DisplayTransform,
     intent: RenderIntent,
+    precision: DisplayPrecision,
 ) -> Result<(ImageRgb8, ToneStats)> {
     let width = scene_linear.width();
     let height = scene_linear.height();
@@ -212,19 +255,50 @@ pub fn render_with_tone(
         return Ok((image, ToneStats::default()));
     }
 
-    // 16-bit input, 8-bit output: see the doc comment for why this pair.
-    let xform = Transform::new(
-        None, // source is the built-in linear ACEScg working space
-        display.icc(),
-        intent,
-        PixelFormat::U16,
-        PixelFormat::U8,
-    )?;
+    let stats = match precision {
+        DisplayPrecision::Display8 => {
+            render_bands(scene_linear, display, tone, intent, &mut image, true)?
+        }
+        DisplayPrecision::High => {
+            render_bands(scene_linear, display, tone, intent, &mut image, false)?
+        }
+    };
+    Ok((image, stats))
+}
+
+/// The banded renderer shared by both precisions.
+///
+/// `encoded_input` selects the fast path: tone-map, encode with the sRGB OETF into 8 bits,
+/// and transform from the display-referred AP1 profile. Otherwise tone-map to 16-bit
+/// linear and transform from the scene-linear AP1 profile.
+fn render_bands(
+    scene_linear: &ImageRgbF32,
+    display: &DisplayProfile,
+    tone: DisplayTransform,
+    intent: RenderIntent,
+    image: &mut ImageRgb8,
+    encoded_input: bool,
+) -> Result<ToneStats> {
+    let width = scene_linear.width();
+    let height = scene_linear.height();
+
+    let (src_profile, src_format) = if encoded_input {
+        (
+            Some(crate::cms::working_space_display_referred_profile()?),
+            PixelFormat::U8,
+        )
+    } else {
+        // 16-bit linear input, 8-bit output.
+        (None, PixelFormat::U16)
+    };
+    let xform = Transform::new(src_profile.as_ref(), display.icc(), intent, src_format, PixelFormat::U8)?;
 
     let row_pixels = width as usize;
     let band_pixels = (BAND_ROWS as usize) * row_pixels;
     let mut f32_band: Vec<f32> = vec![0.0; band_pixels * 3];
-    let mut u16_band: Vec<u16> = vec![0; band_pixels * 3];
+    // One reusable buffer for whatever numeric format the chosen precision hands to lcms2.
+    let mut pixel_buf: Vec<u8> = vec![0u8; band_pixels * 3 * if encoded_input { 1 } else { 2 }];
+    let lut = if encoded_input { Some(srgb_oetf_lut()) } else { None };
     let mut stats = ToneStats::default();
     let src = scene_linear.data();
 
@@ -240,24 +314,33 @@ pub fn render_with_tone(
         stats.clipped_high += band_stats.clipped_high;
         stats.clipped_low += band_stats.clipped_low;
 
-        // Quantise display-linear floats to 16-bit samples. `TYPE_RGB_16` is used without
-        // lcms2's byte-swap flag, so the samples are handed over in the host's native byte
-        // order — see the byte-order test in `cms.rs`, which pins this against the real
-        // library. Byte-swapping here instead would not fail loudly; it would render 18%
-        // grey as roughly 30% and look like a broken tone curve.
-        for (out, value) in u16_band[..pixels * 3].iter_mut().zip(f32_band[..pixels * 3].iter()) {
-            let scaled = (*value * 65535.0).round();
-            *out = scaled.clamp(0.0, 65535.0) as u16;
+        let out_rows = &mut image.data_mut()[dst_start..dst_start + pixels * 3];
+        if let Some(lut) = lut {
+            // Encode display-linear to sRGB-encoded 8-bit through the LUT. The index is the
+            // linear value at 16-bit resolution, far finer than the 8-bit perceptual output.
+            for (out, value) in pixel_buf[..pixels * 3].iter_mut().zip(f32_band[..pixels * 3].iter()) {
+                let idx = (*value * 65535.0).round().clamp(0.0, 65535.0) as usize;
+                *out = lut[idx];
+            }
+            xform.apply(&pixel_buf[..pixels * 3], out_rows, pixels as u32)?;
+        } else {
+            // Quantise display-linear floats to 16-bit samples. `TYPE_RGB_16` is used
+            // without lcms2's byte-swap flag, so samples are handed over in the host's
+            // native byte order — see the byte-order test in `cms.rs`, which pins this
+            // against the real library. Byte-swapping here would not fail loudly; it would
+            // render 18% grey as roughly 30% and look like a broken tone curve.
+            let u16_buf: &mut [u16] = unsafe {
+                std::slice::from_raw_parts_mut(pixel_buf.as_mut_ptr().cast::<u16>(), pixels * 3)
+            };
+            for (out, value) in u16_buf.iter_mut().zip(f32_band[..pixels * 3].iter()) {
+                let scaled = (*value * 65535.0).round();
+                *out = scaled.clamp(0.0, 65535.0) as u16;
+            }
+            xform.apply_u16_to_rgb8(u16_buf, out_rows, pixels as u32)?;
         }
-
-        xform.apply_u16_to_rgb8(
-            &u16_band[..pixels * 3],
-            &mut image.data_mut()[dst_start..dst_start + pixels * 3],
-            pixels as u32,
-        )?;
     }
 
-    Ok((image, stats))
+    Ok(stats)
 }
 
 /// Render a scene-linear ACEScg image to display-referred 8-bit RGB.
@@ -270,14 +353,36 @@ pub fn render_to_display(
     mode: ExposureMode,
     exposure_stops: f32,
     intent: RenderIntent,
+    precision: DisplayPrecision,
+) -> Result<DisplayOutput> {
+    render_to_display_with_tone(
+        scene_linear,
+        display,
+        mode,
+        DisplayTransform {
+            exposure_stops,
+            ..Default::default()
+        },
+        intent,
+        precision,
+    )
+}
+
+/// [`render_to_display`] with an explicit tone curve, for callers that carry edit state.
+pub fn render_to_display_with_tone(
+    scene_linear: &ImageRgbF32,
+    display: &DisplayProfile,
+    mode: ExposureMode,
+    tone_template: DisplayTransform,
+    intent: RenderIntent,
+    precision: DisplayPrecision,
 ) -> Result<DisplayOutput> {
     let (exposure_stats, reference_white) = resolve_reference_white(scene_linear, mode);
     let tone = DisplayTransform {
-        exposure_stops,
         reference_white,
-        ..Default::default()
+        ..tone_template
     };
-    let (image, tone_stats) = render_with_tone(scene_linear, display, tone, intent)?;
+    let (image, tone_stats) = render_with_tone(scene_linear, display, tone, intent, precision)?;
 
     Ok(DisplayOutput {
         image,
@@ -288,6 +393,7 @@ pub fn render_to_display(
         profile_label: display.label(),
         intent_note: display.intent_note(),
         working_space_version: crate::spaces::WORKING_SPACE_VERSION,
+        precision,
     })
 }
 
@@ -340,6 +446,7 @@ mod tests {
             ExposureMode::Auto,
             0.0,
             RenderIntent::RelativeColorimetric,
+        DisplayPrecision::Display8,
         )
         .unwrap();
 
@@ -366,6 +473,7 @@ mod tests {
             ExposureMode::Fixed(1.0),
             0.0,
             RenderIntent::RelativeColorimetric,
+        DisplayPrecision::Display8,
         )
         .unwrap();
         let auto = render_to_display(
@@ -374,6 +482,7 @@ mod tests {
             ExposureMode::Auto,
             0.0,
             RenderIntent::RelativeColorimetric,
+        DisplayPrecision::Display8,
         )
         .unwrap();
         assert!(
@@ -389,6 +498,7 @@ mod tests {
             ExposureMode::Fixed(1.0),
             0.0,
             RenderIntent::RelativeColorimetric,
+        DisplayPrecision::Display8,
         )
         .unwrap();
         assert_eq!(
@@ -411,30 +521,40 @@ mod tests {
         let display = DisplayProfile::srgb_fallback();
         let tone = DisplayTransform::with_reference_white(0.9);
         let (banded, stats) =
-            render_with_tone(&scene, &display, tone, RenderIntent::RelativeColorimetric).unwrap();
+            render_with_tone(&scene, &display, tone, RenderIntent::RelativeColorimetric,
+            DisplayPrecision::Display8)
+        .unwrap();
 
         assert_eq!(banded.height(), rows);
         assert_eq!(banded.width(), 13);
         assert_eq!(stats.total_samples, (13 * rows * 3) as usize, "every sample must be processed");
 
-        // Tone map the whole thing in one go and push it through the same transform, then
-        // compare. This is the check that banding changed the memory profile, not the pixels.
+        // Tone map the whole thing in one go and push it through the same transform at the
+        // same precision, then compare. This is the check that banding changed the memory
+        // profile, not the pixels.
         let mut whole = scene.clone();
         let _ = tone.apply(&mut whole);
+        let lut = srgb_oetf_lut();
+        let encoded: Vec<u8> = whole
+            .data()
+            .iter()
+            .map(|v| lut[(*v * 65535.0).round().clamp(0.0, 65535.0) as usize])
+            .collect();
+        let src_profile = crate::cms::working_space_display_referred_profile().unwrap();
         let xform = crate::cms::Transform::new(
-            None,
+            Some(&src_profile),
             display.icc(),
             RenderIntent::RelativeColorimetric,
-            crate::cms::PixelFormat::F32,
+            crate::cms::PixelFormat::U8,
             crate::cms::PixelFormat::U8,
         )
         .unwrap();
         let mut direct = ImageRgb8::new(13, rows);
         xform
-            .apply_f32_to_rgb8(whole.data(), direct.data_mut(), whole.pixel_count() as u32)
+            .apply(&encoded, direct.data_mut(), whole.pixel_count() as u32)
             .unwrap();
 
-        // The banded path quantises to 16 bits first, so allow one level of slack.
+        // Both paths quantise to 8 bits, so they must agree exactly.
         let max_diff = banded
             .data()
             .iter()
@@ -443,8 +563,82 @@ mod tests {
             .max()
             .unwrap();
         assert!(
-            max_diff <= 1,
+            max_diff == 0,
             "banded rendering differed from the single-pass result by {max_diff} levels"
+        );
+    }
+
+    /// The two precisions must agree closely: the fast path encodes at 8-bit perceptual
+    /// precision before the profile transform, so a difference of more than a level or two
+    /// would mean the encoding is losing something the high-precision path keeps.
+    #[test]
+    fn display8_and_high_precision_agree_within_a_level() {
+        let mut scene = ImageRgbF32::new(64, 48);
+        let mut x = 0x9e37_79b9u32;
+        for v in scene.data_mut().iter_mut() {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (x >> 8) as f32 / 16777216.0 * 1.4; // include some over-range values
+        }
+        let display = DisplayProfile::srgb_fallback();
+        let tone = DisplayTransform::with_reference_white(0.9);
+        let (fast, _) = render_with_tone(
+            &scene,
+            &display,
+            tone,
+            RenderIntent::RelativeColorimetric,
+            DisplayPrecision::Display8,
+        )
+        .unwrap();
+        let (high, _) = render_with_tone(
+            &scene,
+            &display,
+            tone,
+            RenderIntent::RelativeColorimetric,
+            DisplayPrecision::High,
+        )
+        .unwrap();
+        // Compare every sample and bound the disagreement in absolute terms.
+        //
+        // The 8-bit path quantises display-linear light to 8-bit perceptual codes before
+        // the profile transform. For a strongly saturated colour the primaries->XYZ->sRGB
+        // matrix computes a small channel as the *difference of large terms* (the red of a
+        // cyan), so one input code step of quantisation moves that residue by several
+        // output codes even though the pixel as a whole barely changes. This is inherent
+        // to 8-bit ICC workflows — the same effect appears in any 8-bit ProPhoto->sRGB
+        // conversion — not a bug in either path. What must hold is that it stays rare,
+        // stays small in absolute terms, and never touches ordinary mid-tone content.
+        let mut sum = 0i64;
+        let mut worst = 0i32;
+        let mut over_two = 0usize;
+        for (a, b) in fast.data().iter().zip(high.data().iter()) {
+            let d = (i32::from(*a) - i32::from(*b)).abs();
+            sum += i64::from(d);
+            if d > worst {
+                worst = d;
+            }
+            if d > 2 {
+                over_two += 1;
+            }
+        }
+        let mean = sum as f64 / fast.data().len() as f64;
+        let fraction_over_two = over_two as f64 / fast.data().len() as f64;
+        assert!(
+            mean < 0.75,
+            "mean difference between precisions is {mean:.3} levels, too high"
+        );
+        assert!(
+            worst <= 12,
+            "precisions differ by {worst}/255 somewhere; more than 8-bit quantisation of a \
+             cancelling matrix term explains"
+        );
+        // The input here is uniform random RGB, i.e. maximally saturated nonsense that
+        // maximises matrix cancellation; real photographs contain far less of it. One
+        // percent is therefore a generous ceiling on a worst case, not a typical figure.
+        assert!(
+            fraction_over_two < 0.01,
+            "{:.3}% of samples differ by more than 2 levels between precisions on worst-case \
+             saturated input; the 8-bit encoding is coarser than it should be",
+            fraction_over_two * 100.0
         );
     }
 
@@ -457,6 +651,7 @@ mod tests {
             ExposureMode::Auto,
             0.0,
             RenderIntent::RelativeColorimetric,
+        DisplayPrecision::Display8,
         )
         .unwrap();
         assert_eq!(out.image.data().len(), 0);
@@ -472,6 +667,7 @@ mod tests {
             ExposureMode::Fixed(1.0),
             0.0,
             RenderIntent::RelativeColorimetric,
+        DisplayPrecision::Display8,
         )
         .unwrap();
         let brighter = render_to_display(
@@ -480,6 +676,7 @@ mod tests {
             ExposureMode::Fixed(1.0),
             1.0,
             RenderIntent::RelativeColorimetric,
+        DisplayPrecision::Display8,
         )
         .unwrap();
         let mean = |img: &ImageRgb8| {

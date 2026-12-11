@@ -66,6 +66,8 @@ RENDER OPTIONS
     --intent <name>       relative | perceptual | absolute (default: relative)
     --highlight <mode>    clip | blend             (default: clip)
     --16bit               Write a 16-bit PNG instead of 8-bit
+    --high-precision      Evaluate the display transform at 16-bit linear instead of the
+                          default fast 8-bit encoded path (~17x slower per pixel)
     --quiet               Suppress the render report
 
 IMPORT OPTIONS
@@ -857,7 +859,13 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
     };
 
     let half = args.boolean(&["half"]);
+    let precision = if args.boolean(&["high-precision", "high"]) {
+        latent_app::DisplayPrecision::High
+    } else {
+        latent_app::DisplayPrecision::Display8
+    };
     Ok(RenderRequest {
+        precision,
         // `--half` and an explicit `--demosaic` compose: the flag halves the resolution and
         // the demosaic choice is whatever was asked for, defaulting to the fast one when
         // half size is requested and AHD otherwise.

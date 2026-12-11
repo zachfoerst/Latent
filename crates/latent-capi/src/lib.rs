@@ -783,6 +783,8 @@ pub struct LatentRenderRequest {
     pub reference_white: f32,
     /// Little CMS render intent: 0 relative colorimetric, 1 perceptual, 2 absolute.
     pub intent: i32,
+    /// Display transform precision: 0 = fast 8-bit encoded (default), 1 = high (16-bit linear).
+    pub precision: i32,
 }
 
 impl Default for LatentRenderRequest {
@@ -793,6 +795,7 @@ impl Default for LatentRenderRequest {
             fixed_reference_white: 0,
             reference_white: 1.0,
             intent: 0,
+            precision: 0,
         }
     }
 }
@@ -891,10 +894,16 @@ fn build_request(
     } else {
         RenderRequest::default()
     };
+    let precision = match req.precision {
+        0 => latent_app::DisplayPrecision::Display8,
+        1 => latent_app::DisplayPrecision::High,
+        other => return Err(format!("unknown display precision {other}")),
+    };
     Ok(RenderRequest {
         exposure_stops: req.exposure_stops,
         exposure_mode,
         intent,
+        precision,
         ..base
     })
 }

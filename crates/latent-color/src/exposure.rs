@@ -42,6 +42,16 @@ pub const MAX_ANALYSIS_PIXELS: usize = 1 << 20;
 /// frame from producing an enormous gain.
 pub const MIN_REFERENCE_WHITE: f32 = 1e-4;
 
+/// Scene luminance above which a pixel is treated as a specular or emissive highlight and
+/// excluded from the reference-white statistic.
+///
+/// A light bulb, a specular glint or a clipped sky gap sits at or above sensor saturation and
+/// carries no usable information about where diffuse white should land. Anchoring on those
+/// pixels is what makes an overcast scene containing fluorescent lights render about a stop
+/// dark: the statistic sees the bulbs, not the sky. Measured on the owner's Panasonic RW2s,
+/// excluding them moves the reference white from the bulbs to the diffuse highlights.
+pub const SPECULAR_EXCLUSION: f32 = 0.98;
+
 /// Default percentile treated as "reference white".
 ///
 /// 99.5% means the brightest half a percent of the frame is allowed to roll off into
@@ -60,6 +70,8 @@ pub struct ExposureStats {
     pub percentile: f64,
     /// Number of pixels examined (may be fewer than the image contains).
     pub pixels_analysed: usize,
+    /// Sampled pixels at or above [`SPECULAR_EXCLUSION`], excluded from the percentile.
+    pub specular_pixels_excluded: u64,
     /// True when the analysis found no usable signal and fell back to a neutral default.
     pub degenerate: bool,
 }
@@ -84,6 +96,7 @@ pub fn analyse(img: &ImageRgbF32, percentile: f64) -> ExposureStats {
             max_luminance: 0.0,
             percentile,
             pixels_analysed: 0,
+            specular_pixels_excluded: 0,
             degenerate: true,
         };
     }
@@ -94,7 +107,9 @@ pub fn analyse(img: &ImageRgbF32, percentile: f64) -> ExposureStats {
     let mut hist = [0u64; HISTOGRAM_BINS];
     let mut max_lum = 0.0f32;
     let mut analysed = 0usize;
+    let mut specular = 0u64;
     let scale = HISTOGRAM_BINS as f32 / HISTOGRAM_MAX;
+    let specular_bin = (SPECULAR_EXCLUSION * scale) as usize;
 
     for px in (0..pixels).step_by(stride) {
         let i = px * 3;
@@ -111,16 +126,39 @@ pub fn analyse(img: &ImageRgbF32, percentile: f64) -> ExposureStats {
             max_lum = y;
         }
         let bin = (y * scale) as usize;
-        hist[bin.min(HISTOGRAM_BINS - 1)] += 1;
+        let bin = bin.min(HISTOGRAM_BINS - 1);
+        if bin >= specular_bin {
+            specular += 1;
+            continue;
+        }
+        hist[bin] += 1;
     }
 
-    let positive: u64 = hist.iter().sum();
+    let mut positive: u64 = hist.iter().sum();
+    if positive == 0 && specular > 0 {
+        // A frame that is entirely at or above saturation (a photograph of a light box) has
+        // no diffuse information to anchor on; fall back to including everything rather
+        // than reporting a degenerate white.
+        for px in (0..pixels).step_by(stride) {
+            let i = px * 3;
+            if i + 2 >= data.len() {
+                break;
+            }
+            let y = luma[0] * data[i] + luma[1] * data[i + 1] + luma[2] * data[i + 2];
+            if y > 0.0 {
+                let bin = ((y * scale) as usize).min(HISTOGRAM_BINS - 1);
+                hist[bin] += 1;
+            }
+        }
+        positive = hist.iter().sum();
+    }
     if positive == 0 || max_lum <= 0.0 {
         return ExposureStats {
             reference_white: 1.0,
             max_luminance: max_lum,
             percentile,
             pixels_analysed: analysed,
+            specular_pixels_excluded: specular,
             degenerate: true,
         };
     }
@@ -158,6 +196,7 @@ pub fn analyse(img: &ImageRgbF32, percentile: f64) -> ExposureStats {
                 max_luminance: max_lum,
                 percentile,
                 pixels_analysed: analysed,
+                specular_pixels_excluded: specular,
                 degenerate: false,
             };
         }
@@ -168,6 +207,7 @@ pub fn analyse(img: &ImageRgbF32, percentile: f64) -> ExposureStats {
         max_luminance: max_lum,
         percentile,
         pixels_analysed: analysed,
+        specular_pixels_excluded: specular,
         degenerate: false,
     }
 }
@@ -249,6 +289,40 @@ mod tests {
         let stats = analyse(&ImageRgbF32::new(0, 0), DEFAULT_PERCENTILE);
         assert!(stats.degenerate);
         assert_eq!(stats.pixels_analysed, 0);
+    }
+
+    #[test]
+    fn specular_highlights_do_not_hijack_the_reference_white() {
+        // A mostly-mid-tone frame with a small area of emissive highlights above saturation:
+        // the reference white must come from the diffuse top end (0.5), not from the bulbs.
+        let mut img = ImageRgbF32::new(100, 100);
+        for (i, px) in img.data_mut().chunks_exact_mut(3).enumerate() {
+            let v = if i % 500 == 0 { 1.4 } else { 0.5 };
+            px.copy_from_slice(&[v, v, v]);
+        }
+        let stats = analyse(&img, 0.995);
+        assert!(
+            stats.specular_pixels_excluded > 0,
+            "saturated pixels must be counted as excluded"
+        );
+        assert!(
+            (stats.reference_white - 0.5).abs() < 0.02,
+            "reference white {} followed the specular highlights instead of the diffuse top",
+            stats.reference_white
+        );
+
+        // A frame that is entirely above saturation must still produce a usable white via
+        // the fallback, not a degenerate one.
+        let mut blown = ImageRgbF32::new(64, 64);
+        for px in blown.data_mut().chunks_exact_mut(3) {
+            px.copy_from_slice(&[1.2, 1.2, 1.2]);
+        }
+        let stats = analyse(&blown, 0.995);
+        assert!(
+            stats.reference_white > 0.9,
+            "all-saturated frame got reference white {}",
+            stats.reference_white
+        );
     }
 
     #[test]

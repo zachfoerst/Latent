@@ -32,6 +32,18 @@ mod ffi {
             err: *mut c_char,
             err_len: usize,
         ) -> *mut c_void;
+        pub fn latent_cms_acescg_display_referred_icc(
+            out_len: *mut usize,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> *mut c_void;
+        pub fn latent_cms_acescg_display_referred_icc_from_curve(
+            curve16: *const u16,
+            entries: u32,
+            out_len: *mut usize,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> *mut c_void;
         pub fn latent_cms_profile_description(
             icc: *const c_void,
             icc_len: usize,
@@ -241,6 +253,60 @@ pub fn working_space_profile() -> Result<IccProfile> {
     let icc = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
     unsafe { ffi::latent_cms_free(ptr) };
     IccProfile::from_icc(icc, ProfileSource::Explicit)
+}
+
+/// The working space expressed as a *display-referred* profile: AP1 primaries and the ACES
+/// D60 white point with the sRGB transfer function.
+///
+/// Pairs with [`DisplayPrecision::Display8`]: Latent encodes tone-mapped values with the
+/// sRGB OETF and hands them to lcms2 as 8-bit, which uses lcms2's fast precomputed path
+/// instead of its per-sample floating-point curve evaluation (measured 4 ns/pixel vs
+/// 70 ns/pixel). Cached because it is immutable and every render needs it.
+pub fn working_space_display_referred_profile() -> Result<IccProfile> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+
+    /// Samples of the sRGB EOTF (device -> linear), the exact inverse of the OETF Latent
+    /// encodes with before handing pixels to lcms2.
+    const TRC_ENTRIES: usize = 4096;
+
+    fn build() -> Result<Vec<u8>> {
+        let curve: Vec<u16> = (0..TRC_ENTRIES)
+            .map(|i| {
+                let device = i as f32 / (TRC_ENTRIES - 1) as f32;
+                let linear = crate::spaces::srgb_eotf(device);
+                (linear * 65535.0).round().clamp(0.0, 65535.0) as u16
+            })
+            .collect();
+        let mut len: usize = 0;
+        let mut err = [0i8; ERR_BUF];
+        let ptr = unsafe {
+            ffi::latent_cms_acescg_display_referred_icc_from_curve(
+                curve.as_ptr(),
+                TRC_ENTRIES as u32,
+                &mut len,
+                err.as_mut_ptr(),
+                ERR_BUF,
+            )
+        };
+        if ptr.is_null() {
+            return Err(Error::engine(
+                "build display-referred working-space ICC profile",
+                c_str(&err),
+            ));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
+        unsafe { ffi::latent_cms_free(ptr) };
+        Ok(bytes)
+    }
+
+    // An empty cached value means the one-time build failed; report it every time rather
+    // than handing out a bogus profile.
+    let icc = CACHE.get_or_init(|| build().unwrap_or_default());
+    if icc.is_empty() {
+        return build().and_then(|bytes| IccProfile::from_icc(bytes, ProfileSource::Explicit));
+    }
+    IccProfile::from_icc(icc.clone(), ProfileSource::Explicit)
 }
 
 /// Version of the Little CMS headers the shim was compiled against, e.g. `(2, 19)`.
