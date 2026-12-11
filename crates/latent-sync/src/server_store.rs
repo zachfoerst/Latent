@@ -27,6 +27,9 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod desktop;
+pub use desktop::{DesktopEdits, LocalAsset, TimelineEntry};
+
 /// Origin name for edits made on the Mac itself.
 pub const DESKTOP_ORIGIN: &str = "desktop";
 
@@ -213,6 +216,7 @@ impl ServerStore {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(desktop::DESKTOP_SCHEMA)?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('schema','latent-sync-server/1')", [])?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('change_seq','0')", [])?;
         Ok(ServerStore { conn })
@@ -431,11 +435,14 @@ impl ServerStore {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Changes after `since`, plus the new cursor.
+    /// Changes after `since`, plus the new cursor. Rows that were never shared (the desktop's
+    /// edit state for photos it has not offered to any device) are not sent; an unshared row
+    /// that *was* shared still is, so devices learn it went away.
     pub fn changes_since(&self, since: i64) -> Result<(Vec<AssetRecord>, i64)> {
-        let mut st = self.conn.prepare(&format!("SELECT {} FROM assets WHERE change_seq > ?1 ORDER BY change_seq", Self::RECORD_COLS))?;
+        let tx = self.conn.unchecked_transaction()?;
+        let mut st = tx.prepare(&format!("SELECT {} FROM assets WHERE change_seq > ?1 AND preview_hash != '' ORDER BY change_seq", Self::RECORD_COLS))?;
         let rows: Vec<AssetRecord> = st.query_map([since], Self::record)?.collect::<std::result::Result<_, _>>()?;
-        let cursor: String = self.conn.query_row("SELECT value FROM meta WHERE key='change_seq'", [], |r| r.get(0))?;
+        let cursor: String = tx.query_row("SELECT value FROM meta WHERE key='change_seq'", [], |r| r.get(0))?;
         Ok((rows, cursor.parse().unwrap_or(0)))
     }
 
@@ -486,6 +493,7 @@ impl ServerStore {
         if changed.is_empty() {
             return Ok(rev);
         }
+        desktop::adopt_current(&tx, asset_id)?;
         let new_rev = Self::commit_revision(&tx, asset_id, rev, &params, &changed, DESKTOP_ORIGIN, None)?;
         tx.commit()?;
         Ok(new_rev)
@@ -537,7 +545,14 @@ impl ServerStore {
             res.duplicate = true;
             return Ok(res);
         }
-        let result = match Self::load(&tx, &op.asset_id) {
+        let shared: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE asset_id=?1 AND shared=1)",
+            [&op.asset_id], |r| r.get(0),
+        )?;
+        let state = if shared { Self::load(&tx, &op.asset_id) } else {
+            Err(StoreError::Invalid("asset is unavailable".into()))
+        };
+        let result = match state {
             Err(StoreError::Invalid(msg)) => OpResult {
                 op_id: op.op_id.clone(),
                 status: "rejected".into(),
@@ -628,6 +643,7 @@ impl ServerStore {
         let revision = if applied.is_empty() {
             rev
         } else {
+            desktop::adopt_current(tx, &op.asset_id)?;
             Self::commit_revision(tx, &op.asset_id, rev, params, &applied, device_id, Some(&op.op_id))?
         };
         let status = match (applied.is_empty(), conflicts.is_empty()) {
