@@ -84,26 +84,39 @@ the catalog-level tests. Generate a fixture DNG that *does* contain an embedded 
 
 ## P3 — 0.1 mobile
 
-### P3-1 SwiftUI app with the shared Rust core over a narrow FFI
-Spec §3, §13.3. `latent-capi` is already the versioned C ABI this needs; the remaining work is
-the iOS build, packaging and the SwiftUI surface.
+Phase 3 delivered P3-1…P3-3 (see `docs/PHASE3_REPORT.md`). What remains:
 
-### P3-2 Smart preview format
-Spec §10. A downsampled scene-linear (or equivalent RAW-like) proxy plus metadata, so phone edits
-behave like RAW edits for exposure and white balance. Ordinary baked JPEGs are explicitly
-insufficient. Must document precision, resolution and limitations.
+### P3-4 Acceptance walkthrough on real hardware
+Spec §2. Run the seven-step walkthrough on a physical iPhone + the 16 GB Mac, including
+Wi-Fi disconnect/reconnect and the matched-profile comparison against the desktop export
+(needs phase 2's JPEG/TIFF export, see P3-10).
 
-### P3-3 Secure LAN pairing and two-way sync
-Spec §10. Explicit device authorisation, revocation, authenticated encryption, no anonymous
-access, no automatic public port forwarding. Stable asset IDs, revision numbers, unique operation
-IDs, durable local outbox, idempotent retries, transactional application, offline edit queues,
-conflict handling that preserves rather than discards.
+### P3-5 Desktop integration of synced edits
+Reconcile phase 2's edit model with `latent-edit/v1` and route desktop edits through
+`ServerStore::apply_local_edit` (docs/decisions/0005-edit-params-v1.md); add share/unshare,
+pairing approval and conflict resolution to the Qt shell via the Rust API.
 
-### P3-4 Acceptance walkthrough
-Spec §2. The seven-step walkthrough, including the disconnect/reconnect and matched-profile
-comparison steps, run on real hardware.
+### P3-6 Kelvin temperature labels
+Expose LibRaw `cam_mul` from the shim, store the as-shot CCT in smart-preview metadata and
+show Kelvin in both UIs (parameter semantics unchanged).
 
----
+### P3-7 Smaller smart previews
+Lossy wavelet/transform codec on log-encoded data (target 1–3 MB at 2048 px), with the
+precision documented and tested like `.lsp` v1.
+
+### P3-8 GPU renderer on iOS and macOS
+wgpu/Metal compute pass for `EditKernel`, validated against the CPU reference.
+
+### P3-9 Mac sync key in the Keychain
+Move the Mac's static Noise key from `sync.sqlite` to the macOS Keychain.
+
+### P3-10 Full-resolution export of synced edits
+`latent-syncd render-full` renders PNG through the edit kernel; replace with phase 2's
+JPEG/TIFF export with embedded profile once it lands.
+
+### P3-11 Phone niceties
+Undo/redo on the phone, Display P3 output, background sync, multiple Macs, before/after
+split view, star ratings sync.
 
 ## P4 — quality and workflow
 

@@ -20,3 +20,8 @@ compile_commands.json
 # Real photographs are NEVER committed (spec section 12).
 # Keep this exception list explicit rather than blanket-ignoring images.
 !/tests/fixtures/*.png
+
+# iOS build products (regenerate with ios/build-rust.sh and xcodegen)
+/ios/build/
+/ios/Latent.xcodeproj/
+/ios/DerivedData/

@@ -513,6 +513,13 @@ dependencies = [
 [[package]]
 name = "latent-mobile"
 version = "0.1.0"
+dependencies = [
+ "latent-edit",
+ "latent-smartpreview",
+ "latent-sync",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "latent-raw"
