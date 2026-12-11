@@ -1,0 +1,6 @@
+[package]
+name = "latent-mobile"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

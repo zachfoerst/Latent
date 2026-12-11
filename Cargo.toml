@@ -11,6 +11,12 @@ members = [
     "crates/latent-capi",
     "crates/latent-cli",
     "crates/latent-dng-fixture",
+    # Phase 3 (0.1 mobile). Portable crates first, then the Mac endpoint and the iOS ABI.
+    "crates/latent-edit",
+    "crates/latent-smartpreview",
+    "crates/latent-sync",
+    "crates/latent-syncd",
+    "crates/latent-mobile",
 ]
 
 [workspace.package]
@@ -36,11 +42,22 @@ latent-render = { path = "crates/latent-render", version = "0.1.0" }
 latent-catalog = { path = "crates/latent-catalog", version = "0.1.0" }
 latent-app = { path = "crates/latent-app", version = "0.1.0" }
 latent-dng-fixture = { path = "crates/latent-dng-fixture", version = "0.1.0" }
+latent-edit = { path = "crates/latent-edit", version = "0.1.0" }
+latent-smartpreview = { path = "crates/latent-smartpreview", version = "0.1.0" }
+latent-sync = { path = "crates/latent-sync", version = "0.1.0" }
 
 blake3 = "=1.8.9"
 thiserror = "=2.0.21"
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 png = "=0.18.1"
+
+# Phase 3 (mobile + sync). All pure Rust so they cross-compile to the iOS targets with no
+# extra native toolchain; licences recorded in THIRD_PARTY_LICENSES.md.
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+snow = { version = "=0.10.3", default-features = false, features = ["std", "default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+miniz_oxide = "=0.9.1"
+getrandom = "=0.4.4"
 
 # Build-time only (never linked into a shipped artifact).
 cc = "=1.13.0"
