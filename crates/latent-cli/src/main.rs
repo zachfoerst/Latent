@@ -81,7 +81,32 @@ BENCH OPTIONS
     --iterations <n>      Repeat the decode this many times (default: 3)
 ";
 
+/// Make `latent x | head` exit quietly instead of dying with a backtrace.
+///
+/// Rust's `println!` panics on any stdout write error, including EPIPE, by design. That is
+/// correct for a program whose output must not be lost, and wrong for a CLI whose output is
+/// routinely piped through `head` or `less`. The panic hook turns a broken pipe into a
+/// clean exit 0 and leaves every other panic on the default path.
+fn install_pipe_tolerant_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let msg = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default();
+        if msg.contains("Broken pipe") {
+            // Flush nothing: the reader is gone. Exit without unwinding so no further
+            // output is attempted.
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() {
+    install_pipe_tolerant_panic_hook();
     let args = Args::parse();
     let command = args.positional.first().cloned().unwrap_or_else(|| "help".to_string());
 
@@ -551,7 +576,7 @@ fn cmd_list(args: &Args) -> Result<(), String> {
         println!("The catalog is empty. Import a folder with `latent import <dir>`.");
         return Ok(());
     }
-    println!("{:<32} {:<28} {:<10} {:<19} {}", "PHOTO ID", "FILE", "SIZE", "CAPTURED", "PREVIEW");
+    println!("{:<32} {:<28} {:<10} {:<19} {}", "PHOTO ID", "FILE", "PIXELS", "CAPTURED", "PREVIEW");
     for p in &photos {
         let captured = match p.captured_at_unix {
             Some(t) => format_unix(t),
