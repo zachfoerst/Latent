@@ -3,6 +3,8 @@
 Phase 1 implemented spec section 13 step 1 ("Foundation") only. This file is the authoritative
 list of what remains, written as explicit items so that "not built" is never mistaken for
 "broken" or "secretly stubbed". Each item cites the specification section that asks for it.
+Items finished by phase 2 (spec §13.2) are marked **done** with what shipped and, where
+relevant, what deliberately remains.
 
 Priority bands:
 - **P2** — the 0.1 desktop milestone (spec §13.2).
@@ -16,31 +18,41 @@ Priority bands:
 
 ## P2 — 0.1 desktop
 
-### P2-1 Cache real Latent-render thumbnails for files with no embedded preview
-Spec §6, §7. Today a file without an embedded camera preview gets a text placeholder tile.
-Add an import option that decodes at preview quality, downsamples with a proper area filter
-(not the nearest-neighbour `downscale_to_fit`), and stores the result with
-`previews.kind = 'latent-render'` so the grid can label it as a Latent render. The schema
-column already exists; only the generation path is missing.
+### P2-1 Cache real Latent-render thumbnails for files with no embedded preview — done (phase 2)
+Shipped: import renders a preview-quality Latent render for files whose camera embeds no
+preview (preference `render_thumbnails_on_import`, CLI `--no-thumbs-on-import` to disable),
+downsamples it with a box area filter (`ImageRgb8::downscale_box`), and stores it with
+`previews.kind = 'latent-render'`; the grid labels it with the core's provenance string, so a
+rendered tile never passes for a camera preview. Covered by `latent-app` tests.
 
-### P2-2 Basic editing with undo/redo and persistence
-Spec §2, §8, §5. Exposure, white balance (temperature/tint), contrast, saturation, crop; reset;
-undo/redo; before/after. Edits are parameters on a versioned graph, stored in the catalog, and
-re-applied at render time — the `RenderRequest` in `latent-app` is the seam where they enter.
-Must include the spec's ordering rule: the photographer edits in any order and adding a stage
-later must not discard or reorder existing parameters.
+### P2-2 Basic editing with undo/redo and persistence — done (phase 2)
+Shipped: exposure, white balance (temperature/tint), contrast, saturation and crop as
+parameters in `latent-core::edits` (versioned `EDIT_SCHEMA_VERSION`), persisted in the catalog
+(`edits` + append-only `edit_history`, schema v2) and re-applied at render time; reset,
+undo/redo over the persisted history (cursor seeded from the persisted current revision, so it
+survives restarts), before/after, and crop by dragging on the image. The desktop shell gained
+an Adjustments dock with debounced preview renders (drag previews write nothing; release
+commits one revision). The ordering rule holds by construction: edits are one flat parameter
+state applied in a fixed pipeline order, so adding a stage later cannot discard or reorder
+existing parameters.
 
-### P2-3 JPEG and TIFF export with an embedded output profile
-Spec §2, §8. sRGB default; Adobe RGB, Display P3 and ProPhoto where supported. Full-resolution
-export must use the full-quality path, never a preview. TIFF must embed the ICC profile and
-preserve 16-bit depth.
+### P2-3 JPEG and TIFF export with an embedded output profile — done for sRGB (phase 2)
+Shipped: full-resolution JPEG (`jpeg-encoder`) and uncompressed TIFF at 8 or 16 bits per
+sample, each embedding the exact sRGB profile the render used (JPEG APP2 `ICC_PROFILE`, TIFF
+tag 34675), always through the full-quality path and with the stored edits applied. The
+16-bit TIFF honestly reports that it zero-extends 8-bit display-encoded values rather than
+claiming recovered precision. Remaining: output profiles beyond sRGB (Adobe RGB, Display P3,
+ProPhoto) — the display transform can target them, but export and the UI offer sRGB only.
 
 ### P2-4 Real gamut mapping and a proper display transform
 Spec §5. Replace the phase-1 per-channel clip with an ACES RRT/ODT (or a documented equivalent)
 including gamut mapping, highlight reconstruction interaction and hue preservation. The phase-1
 `Latent Neutral Display Transform v1` is honest but deliberately simple; this item is what makes
 it photographic. Measured today: saturated fixture primaries clip, and the render report counts
-the clipped samples.
+the clipped samples. The real-camera addendum in `docs/PHASE1_REPORT.md` quantifies the look gap
+against the camera's own JPEG on the owner's Panasonic files (sky, platform and shadow regions);
+phase 2 added exposure/contrast/saturation controls that let a photographer compensate by hand,
+but the transform itself is unchanged.
 
 ### P2-5 Tile-based, GPU-accelerated rendering with bounded caches
 Spec §6. wgpu/Metal backend, WGSL shaders, tile borders without seams, preview pyramids,
@@ -52,10 +64,13 @@ pressure response. Phase 1 is single-threaded CPU with one full-size scene-linea
 Spec §5, §8. Re-read the ICC profile when the window moves between displays; calibrated
 wide-gamut display support. Phase 1 reads the main screen once at startup.
 
-### P2-7 Performance preferences and diagnostics panel
-Spec §2, §12. Memory budget (GB or percent), disk cache limit, background concurrency limits,
-and the opt-in local diagnostics report (camera/format, engine and profile versions, edit
-parameters, timings, memory, errors) with a preview before sharing.
+### P2-7 Performance preferences and diagnostics panel — partially done (phase 2)
+Shipped: preferences persisted in the catalog (memory budget, thumbnail edge and quality,
+render-thumbnails-on-import) with a CLI (`latent prefs`) and a Settings dialog in the shell;
+cache statistics and clear (`latent cache`, Settings menu); the diagnostics report already
+exists from phase 1 and now includes preferences and cache state. Remaining: the memory budget
+is stored and reported but only enforced once the bounded cache lands (P2-5), and disk-cache
+limits plus background concurrency limits are still missing.
 
 ### P2-8 Import modes beyond add-in-place
 Spec §7. Copy to a chosen folder/drive/NAS, move (with explicit consent and a verified copy
@@ -75,10 +90,11 @@ metadata unless the user opts out. Phase 1 stores a small EXIF subset in the cat
 Spec §7. Automatic consistent backups, integrity checks (the `integrity_check` plumbing exists),
 crash recovery and restore tests.
 
-### P2-12 Embedded-preview extraction coverage
-Spec §12. The synthetic fixtures carry no preview IFD, so the extraction path is covered only by
-the catalog-level tests. Generate a fixture DNG that *does* contain an embedded JPEG preview so
-`latent_render::embedded_preview` has an end-to-end test.
+### P2-12 Embedded-preview extraction coverage — done (phase 2 validation)
+Shipped: `latent-dng-fixture` can write a second IFD carrying a synthetic embedded JPEG preview
+(`FixtureSpec::embedded_preview_jpeg`), giving `latent_render::embedded_preview` and the
+LibRaw thumbnail path an end-to-end test; this is also what reproduced and fixed the
+zero-dimension thumbnail bug found during real-camera validation.
 
 ---
 

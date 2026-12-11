@@ -2,10 +2,15 @@
 
 #include <QAbstractItemView>
 #include <QApplication>
-#include <QDateTime>
+#include <QCheckBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDir>
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QItemSelectionModel>
 #include <QKeySequence>
@@ -15,15 +20,24 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
-#include <QScrollBar>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QTimer>
 #include <QtConcurrent>
 
+#include "EditPanel.h"
 #include "PhotoListModel.h"
 #include "PhotoView.h"
 
 namespace latent {
+
+namespace {
+// A slider drag emits a change per tick; rendering per tick would queue dozens of 44 MP
+// decodes. Coalesce them: the last change within this window is the one that renders.
+constexpr int kPreviewDebounceMs = 70;
+constexpr int kExportJpegQuality = 90;
+}  // namespace
 
 MainWindow::MainWindow(const QString &catalogPath, const QString &assetDir,
                        const QByteArray &displayIcc, const QString &displayIccNote,
@@ -95,6 +109,20 @@ void MainWindow::buildUi() {
     addDockWidget(Qt::BottomDockWidgetArea, dock);
     m_reportDock = dock;
 
+    m_panel = new EditPanel(this);
+    m_panel->setMinimumWidth(280);
+    m_panel->setPhotoLoaded(false);
+    auto *editDock = new QDockWidget(QStringLiteral("Adjustments"), this);
+    editDock->setWidget(m_panel);
+    editDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+    addDockWidget(Qt::RightDockWidgetArea, editDock);
+    m_editDock = editDock;
+
+    m_previewDebounce = new QTimer(this);
+    m_previewDebounce->setSingleShot(true);
+    m_previewDebounce->setInterval(kPreviewDebounceMs);
+    connect(m_previewDebounce, &QTimer::timeout, this, &MainWindow::onPreviewDebounce);
+
     m_statusLabel = new QLabel(this);
     m_zoomLabel = new QLabel(QStringLiteral("—"), this);
     statusBar()->addWidget(m_statusLabel, 1);
@@ -106,6 +134,20 @@ void MainWindow::buildUi() {
     connect(m_grid->selectionModel(), &QItemSelectionModel::selectionChanged, this,
             [this](const QItemSelection &, const QItemSelection &) { onSelectionChanged(); });
     connect(m_view, &PhotoView::zoomChanged, this, &MainWindow::onZoomChanged);
+    connect(m_view, &PhotoView::cropCommitted, this, &MainWindow::onCropCommitted);
+
+    connect(m_panel, &EditPanel::stateChanged, this, &MainWindow::onEditStateChanged);
+    connect(m_panel, &EditPanel::resetRequested, this, &MainWindow::onResetEdit);
+    connect(m_panel, &EditPanel::undoRequested, this, &MainWindow::onUndo);
+    connect(m_panel, &EditPanel::redoRequested, this, &MainWindow::onRedo);
+    connect(m_panel, &EditPanel::beforePressed, this, &MainWindow::onBeforePressed);
+    connect(m_panel, &EditPanel::beforeReleased, this, &MainWindow::onBeforeReleased);
+    connect(m_panel, &EditPanel::cropModeToggled, this, &MainWindow::onCropModeToggled);
+    connect(m_panel, &EditPanel::cropCleared, this, [this] {
+        m_view->setCropMode(false);
+        m_panel->setCropModeChecked(false);
+        m_view->setCropRect(QRectF());
+    });
 }
 
 void MainWindow::buildActions() {
@@ -117,6 +159,22 @@ void MainWindow::buildActions() {
     file->addSeparator();
     file->addAction(QStringLiteral("&Quit"), qApp, &QApplication::quit)->setShortcut(
         QKeySequence::Quit);
+
+    QMenu *edit = menuBar()->addMenu(QStringLiteral("&Edit"));
+    edit->addAction(QStringLiteral("&Undo"), this, &MainWindow::onUndo)
+        ->setShortcut(QKeySequence::Undo);
+    edit->addAction(QStringLiteral("&Redo"), this, &MainWindow::onRedo)
+        ->setShortcut(QKeySequence::Redo);
+    edit->addSeparator();
+    edit->addAction(QStringLiteral("Re&set Adjustments"), this, &MainWindow::onResetEdit);
+
+    QMenu *exportMenu = menuBar()->addMenu(QStringLiteral("E&xport"));
+    exportMenu->addAction(QStringLiteral("Full-resolution &JPEG (sRGB)…"), this,
+                          &MainWindow::onExportJpeg);
+    exportMenu->addAction(QStringLiteral("Full-resolution TIFF &8-bit (sRGB)…"), this,
+                          &MainWindow::onExportTiff8);
+    exportMenu->addAction(QStringLiteral("Full-resolution TIFF 1&6-bit (sRGB)…"), this,
+                          &MainWindow::onExportTiff16);
 
     QMenu *view = menuBar()->addMenu(QStringLiteral("&View"));
     view->addAction(QStringLiteral("&Fit"), m_view, &PhotoView::zoomToFit)
@@ -131,6 +189,14 @@ void MainWindow::buildActions() {
     QAction *reportAction = m_reportDock->toggleViewAction();
     reportAction->setText(QStringLiteral("&Render Report Panel"));
     view->addAction(reportAction);
+    QAction *editAction = m_editDock->toggleViewAction();
+    editAction->setText(QStringLiteral("&Adjustments Panel"));
+    view->addAction(editAction);
+
+    QMenu *settings = menuBar()->addMenu(QStringLiteral("&Settings"));
+    settings->addAction(QStringLiteral("&Preferences…"), this, &MainWindow::onPreferences);
+    settings->addAction(QStringLiteral("&Cache Statistics…"), this, &MainWindow::onCacheStats);
+    settings->addAction(QStringLiteral("Cl&ear Preview Cache…"), this, &MainWindow::onClearCache);
 
     QMenu *help = menuBar()->addMenu(QStringLiteral("&Help"));
     help->addAction(QStringLiteral("&Diagnostics…"), this, &MainWindow::onShowDiagnostics);
@@ -138,10 +204,13 @@ void MainWindow::buildActions() {
         QMessageBox::about(
             this, QStringLiteral("About Latent"),
             QStringLiteral(
-                "<p><b>Latent</b> — phase 1 (Foundation).</p>"
+                "<p><b>Latent</b> — phase 2: non-destructive editing on the phase 1 "
+                "(Foundation) milestone.</p>"
                 "<p>%1</p>"
-                "<p>Offline-first: no account, no network access, no telemetry. Originals "
-                "are opened read-only and are never modified, moved or renamed.</p>"
+                "<p>Adjustments are stored as parameters in the catalog and re-applied to "
+                "the original at render time; the original file is never rewritten. "
+                "Offline-first: no account, no network access, no telemetry. Originals are "
+                "opened read-only and are never modified, moved or renamed.</p>"
                 "<p>Display profile: %2<br/>%3</p>")
                 .arg(m_core.diagnostics().toHtmlEscaped().replace('\n', "<br/>"),
                      m_core.displayProfileLabel().toHtmlEscaped(),
@@ -164,6 +233,7 @@ void MainWindow::reloadGrid() {
                            "moved, renamed or rewritten."));
         m_report->setPlainText(
             QStringLiteral("Nothing selected.\n\n%1").arg(m_core.diagnostics()));
+        m_panel->setPhotoLoaded(false);
         return;
     }
 
@@ -260,17 +330,58 @@ void MainWindow::onSelectionChanged() {
     if (selected.isEmpty()) {
         return;
     }
+    m_previewDebounce->stop();
     const QModelIndex index = selected.first();
-    const QString id = index.data(PhotoIdRole).toString();
+    m_activePhotoId = index.data(PhotoIdRole).toString();
     const QString provenance = index.data(ProvenanceRole).toString();
     m_report->setPlainText(QStringLiteral("Grid tile provenance: %1\n\n%2")
                                .arg(provenance,
                                     QStringLiteral("Decoding the original through the full "
                                                    "pipeline; the report will replace this…")));
-    renderSelected(/*previewQuality=*/false);
+    m_view->setCropMode(false);
+    m_panel->setCropModeChecked(false);
+    loadStoredEdit();
+    renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
 }
 
-void MainWindow::renderSelected(bool previewQuality) {
+void MainWindow::loadStoredEdit() {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        m_panel->setPhotoLoaded(false);
+        return;
+    }
+    LatentEditState state{};
+    QString error;
+    if (!m_core.edit(m_activePhotoId, &state, &error)) {
+        setStatus(QStringLiteral("Could not read stored adjustments: %1").arg(error));
+        state = LatentEditState{};
+    }
+    m_panel->setPhotoLoaded(true);
+    applyEditState(state);
+}
+
+void MainWindow::applyEditState(const LatentEditState &state) {
+    m_storedEdit = state;
+    m_overrideEdit = state;
+    m_useOverride = false;
+    m_panel->setState(state);
+    m_view->setCropRect(state.crop_enabled != 0
+                            ? QRectF(state.crop_x, state.crop_y, state.crop_width,
+                                     state.crop_height)
+                            : QRectF());
+    refreshEditPosition();
+}
+
+void MainWindow::refreshEditPosition() {
+    LatentEditPosition pos{};
+    QString error;
+    if (m_core.editPosition(m_activePhotoId, &pos, &error)) {
+        m_panel->setHistoryEnabled(pos.can_undo != 0, pos.can_redo != 0);
+    } else {
+        m_panel->setHistoryEnabled(false, false);
+    }
+}
+
+void MainWindow::renderSelected(bool previewQuality, bool useOverride) {
     if (!m_core.isValid()) {
         return;
     }
@@ -283,40 +394,48 @@ void MainWindow::renderSelected(bool previewQuality) {
     if (m_activePhotoId.isEmpty()) {
         return;
     }
-
-    const int generation = ++m_renderGeneration;
-    m_activeGeneration = generation;
+    m_useOverride = useOverride;
     m_view->setBusy(true);
 
     // The worker opens its own Core: the library handle owns a SQLite connection and an
-    // lcms transform, neither of which may be used from two threads at once.
+    // lcms transform, neither of which may be used from two threads at once. The override
+    // state is captured by value so the pointer handed to the C ABI stays valid for the
+    // whole render.
     const QString catalog = m_catalogPath;
     const QString assets = m_assetPath;
     const QByteArray icc = m_displayIccSnapshot;
-    const LatentRenderRequest request = Core::defaultRequest(previewQuality);
+    const LatentRenderRequest base = Core::defaultRequest(previewQuality);
     const QString photoId = m_activePhotoId;
+    const LatentEditState overrideEdit = m_overrideEdit;
+    const bool applyOverride = useOverride;
 
-    m_watcher->setFuture(QtConcurrent::run([catalog, assets, icc, photoId, request]() {
-        RenderedImage out;
-        Core worker;
-        QString error;
-        if (!Core::open(catalog, assets, icc, &worker, &error)) {
-            out.provenance = QStringLiteral("render failed");
-            out.report = QStringLiteral("Could not open a worker catalog handle: %1").arg(error);
+    m_watcher->setFuture(QtConcurrent::run(
+        [catalog, assets, icc, photoId, base, overrideEdit, applyOverride]() {
+            RenderedImage out;
+            Core worker;
+            QString error;
+            if (!Core::open(catalog, assets, icc, &worker, &error)) {
+                out.provenance = QStringLiteral("render failed");
+                out.report =
+                    QStringLiteral("Could not open a worker catalog handle: %1").arg(error);
+                return out;
+            }
+            LatentRenderRequest request = base;
+            if (applyOverride) {
+                request.edits_override = &overrideEdit;
+            }
+            QElapsedTimer timer;
+            timer.start();
+            if (!worker.render(photoId, request, &out, &error)) {
+                out.provenance = QStringLiteral("render failed");
+                out.report = QStringLiteral("Render failed: %1").arg(error);
+                return out;
+            }
+            out.report = QStringLiteral("Shell-side wall clock for this render: %1 ms\n\n%2")
+                             .arg(timer.elapsed())
+                             .arg(out.report);
             return out;
-        }
-        QElapsedTimer timer;
-        timer.start();
-        if (!worker.render(photoId, request, &out, &error)) {
-            out.provenance = QStringLiteral("render failed");
-            out.report = QStringLiteral("Render failed: %1").arg(error);
-            return out;
-        }
-        out.report = QStringLiteral("Shell-side wall clock for this render: %1 ms\n\n%2")
-                         .arg(timer.elapsed())
-                         .arg(out.report);
-        return out;
-    }));
+        }));
 }
 
 void MainWindow::onRenderFinished() {
@@ -336,12 +455,14 @@ void MainWindow::onRenderFinished() {
 
     m_view->setImage(result.image, result.provenance, result.report);
     m_report->setPlainText(result.report);
-    setStatus(QStringLiteral("%1 · %2×%3 · %4 · display: %5")
+    setStatus(QStringLiteral("%1 · %2×%3 · %4%5 · display: %6")
                   .arg(m_activePhotoId.left(12))
                   .arg(result.image.width())
                   .arg(result.image.height())
                   .arg(result.isLatentPipeline ? QStringLiteral("Latent pipeline render")
                                                : QStringLiteral("NOT a Latent render"))
+                  .arg(m_useOverride ? QStringLiteral(" (preview of uncommitted adjustments)")
+                                     : QString())
                   .arg(m_core.displayProfileLabel()));
 }
 
@@ -349,6 +470,319 @@ void MainWindow::onZoomChanged(double zoom) {
     if (m_zoomLabel != nullptr) {
         m_zoomLabel->setText(QStringLiteral("%1%").arg(zoom * 100.0, 0, 'f', 0));
     }
+}
+
+void MainWindow::onEditStateChanged(const LatentEditState &state, bool committed) {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    m_overrideEdit = state;
+    if (!committed) {
+        // Drag: preview only, and only after the hand settles, so a sweep across a slider
+        // does not queue one 44 MP decode per tick. Nothing is written to the catalog.
+        m_previewDebounce->start();
+        m_useOverride = true;
+        return;
+    }
+    m_previewDebounce->stop();
+    qint64 revision = 0;
+    QString error;
+    if (!m_core.setEdit(m_activePhotoId, state, &revision, &error)) {
+        setStatus(QStringLiteral("Could not save adjustments: %1").arg(error));
+        return;
+    }
+    m_storedEdit = state;
+    m_useOverride = false;
+    refreshEditPosition();
+    renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
+    setStatus(QStringLiteral("Adjustments saved as revision %1 for %2")
+                  .arg(revision)
+                  .arg(m_activePhotoId.left(12)));
+}
+
+void MainWindow::onPreviewDebounce() {
+    renderSelected(/*previewQuality=*/true, /*useOverride=*/true);
+}
+
+void MainWindow::onResetEdit() {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    m_previewDebounce->stop();
+    qint64 revision = 0;
+    QString error;
+    if (!m_core.resetEdit(m_activePhotoId, &revision, &error)) {
+        setStatus(QStringLiteral("Reset failed: %1").arg(error));
+        return;
+    }
+    m_view->setCropMode(false);
+    m_panel->setCropModeChecked(false);
+    LatentEditState state{};
+    if (!m_core.edit(m_activePhotoId, &state, &error)) {
+        state = LatentEditState{};
+    }
+    applyEditState(state);
+    renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
+    setStatus(QStringLiteral("Adjustments reset (revision %1)").arg(revision));
+}
+
+void MainWindow::onUndo() {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    m_previewDebounce->stop();
+    LatentEditState state{};
+    bool applied = false;
+    QString error;
+    if (!m_core.undo(m_activePhotoId, &state, &applied, &error)) {
+        setStatus(QStringLiteral("Undo failed: %1").arg(error));
+        return;
+    }
+    if (!applied) {
+        setStatus(QStringLiteral("Nothing to undo for %1").arg(m_activePhotoId.left(12)));
+        return;
+    }
+    applyEditState(state);
+    renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
+    setStatus(QStringLiteral("Undid one adjustment revision for %1")
+                  .arg(m_activePhotoId.left(12)));
+}
+
+void MainWindow::onRedo() {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    m_previewDebounce->stop();
+    LatentEditState state{};
+    bool applied = false;
+    QString error;
+    if (!m_core.redo(m_activePhotoId, &state, &applied, &error)) {
+        setStatus(QStringLiteral("Redo failed: %1").arg(error));
+        return;
+    }
+    if (!applied) {
+        setStatus(QStringLiteral("Nothing to redo for %1").arg(m_activePhotoId.left(12)));
+        return;
+    }
+    applyEditState(state);
+    renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
+    setStatus(QStringLiteral("Redid one adjustment revision for %1")
+                  .arg(m_activePhotoId.left(12)));
+}
+
+void MainWindow::onBeforePressed() {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    m_previewDebounce->stop();
+    // "Before" zeroes the adjustments but keeps the crop: comparing a cropped frame
+    // against an uncropped one would show the framing change, not the tonal one.
+    LatentEditState before = m_storedEdit;
+    before.exposure_stops = 0.0f;
+    before.temperature = 0.0f;
+    before.tint = 0.0f;
+    before.contrast = 0.0f;
+    before.saturation = 0.0f;
+    m_overrideEdit = before;
+    m_useOverride = true;
+    renderSelected(/*previewQuality=*/true, /*useOverride=*/true);
+    setStatus(QStringLiteral("Holding the unadjusted render; release to return"));
+}
+
+void MainWindow::onBeforeReleased() {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    m_useOverride = false;
+    renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
+}
+
+void MainWindow::onCropModeToggled(bool on) {
+    m_view->setCropMode(on);
+    if (on) {
+        setStatus(QStringLiteral("Drag on the image to crop; release to commit the crop"));
+    }
+}
+
+void MainWindow::onCropCommitted(const QRectF &normalized) {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    LatentEditState state = m_panel->state();
+    state.crop_enabled = 1;
+    state.crop_x = static_cast<float>(normalized.x());
+    state.crop_y = static_cast<float>(normalized.y());
+    state.crop_width = static_cast<float>(normalized.width());
+    state.crop_height = static_cast<float>(normalized.height());
+    m_panel->setState(state);
+    m_panel->setCropModeChecked(false);
+    m_view->setCropMode(false);
+    m_view->setCropRect(normalized);
+    onEditStateChanged(state, /*committed=*/true);
+}
+
+void MainWindow::onExportJpeg() {
+    exportCurrent(LATENT_EXPORT_JPEG, QStringLiteral("JPEG image (*.jpg)"),
+                  QStringLiteral("jpg"));
+}
+
+void MainWindow::onExportTiff8() {
+    exportCurrent(LATENT_EXPORT_TIFF8, QStringLiteral("TIFF image, 8-bit (*.tif)"),
+                  QStringLiteral("tif"));
+}
+
+void MainWindow::onExportTiff16() {
+    exportCurrent(LATENT_EXPORT_TIFF16, QStringLiteral("TIFF image, 16-bit (*.tif)"),
+                  QStringLiteral("tif"));
+}
+
+void MainWindow::exportCurrent(int formatCode, const QString &filter,
+                               const QString &defaultSuffix) {
+    if (!m_core.isValid()) {
+        return;
+    }
+    const QModelIndexList selected = m_grid->selectionModel()->selectedIndexes();
+    if (selected.isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("Export"),
+                                 QStringLiteral("Select a photo to export first."));
+        return;
+    }
+    const QString photoId = selected.first().data(PhotoIdRole).toString();
+    const QString sourcePath = selected.first().data(PathRole).toString();
+    const QString base = QFileInfo(sourcePath).completeBaseName();
+    const QString defaultName =
+        QDir::homePath() + QLatin1Char('/') +
+        (base.isEmpty() ? photoId.left(12) : base) + QStringLiteral("-latent.") + defaultSuffix;
+    const QString dest = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export full-resolution render"), defaultName, filter);
+    if (dest.isEmpty()) {
+        return;
+    }
+
+    QApplication::setOverrideCursor(Qt::BusyCursor);
+    LatentExportReport report{};
+    QString error;
+    const bool ok =
+        m_core.exportImage(photoId, dest, formatCode, kExportJpegQuality, &report, &error);
+    QApplication::restoreOverrideCursor();
+
+    if (!ok) {
+        QMessageBox::warning(this, QStringLiteral("Export failed"), error);
+        return;
+    }
+    QMessageBox::information(
+        this, QStringLiteral("Export complete"),
+        QStringLiteral("Wrote %1\n\n%2 × %3 px · %4 bytes\nFormat: %5\nEmbedded profile: %6\n\n"
+                       "The export applies the current adjustments; the original file was not "
+                       "touched.")
+            .arg(dest)
+            .arg(report.width)
+            .arg(report.height)
+            .arg(report.bytes)
+            .arg(QString::fromLatin1(report.format),
+                 QString::fromLatin1(report.embedded_profile)));
+}
+
+void MainWindow::onPreferences() {
+    if (!m_core.isValid()) {
+        return;
+    }
+    LatentPreferences prefs{};
+    QString error;
+    if (!m_core.preferences(&prefs, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Preferences"),
+                             QStringLiteral("Could not read preferences: %1").arg(error));
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Preferences"));
+    auto *form = new QFormLayout(&dialog);
+    auto *memory = new QSpinBox(&dialog);
+    memory->setRange(0, 8192);
+    memory->setSuffix(QStringLiteral(" MB"));
+    memory->setSpecialValueText(QStringLiteral("Automatic"));
+    memory->setValue(prefs.memory_budget_mb);
+    auto *edge = new QSpinBox(&dialog);
+    edge->setRange(64, 4096);
+    edge->setSuffix(QStringLiteral(" px"));
+    edge->setValue(prefs.thumbnail_max_edge);
+    auto *quality = new QSpinBox(&dialog);
+    quality->setRange(1, 100);
+    quality->setValue(prefs.thumbnail_quality);
+    auto *renderThumbs = new QCheckBox(
+        QStringLiteral("Render Latent thumbnails at import when the camera embeds no preview"),
+        &dialog);
+    renderThumbs->setChecked(prefs.render_thumbnails_on_import != 0);
+    form->addRow(QStringLiteral("Decode memory budget:"), memory);
+    form->addRow(QStringLiteral("Thumbnail longest edge:"), edge);
+    form->addRow(QStringLiteral("Thumbnail JPEG quality:"), quality);
+    form->addRow(QString(), renderThumbs);
+    auto *buttons =
+        new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    LatentPreferences next{};
+    next.memory_budget_mb = memory->value();
+    next.thumbnail_max_edge = edge->value();
+    next.thumbnail_quality = quality->value();
+    next.render_thumbnails_on_import = renderThumbs->isChecked() ? 1 : 0;
+    if (!m_core.setPreferences(next, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Preferences"),
+                             QStringLiteral("Could not save preferences: %1").arg(error));
+        return;
+    }
+    setStatus(QStringLiteral("Preferences saved"));
+}
+
+void MainWindow::onCacheStats() {
+    if (!m_core.isValid()) {
+        return;
+    }
+    LatentCacheStats stats{};
+    QString error;
+    if (!m_core.cacheStats(&stats, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Preview cache"),
+                             QStringLiteral("Could not read cache statistics: %1").arg(error));
+        return;
+    }
+    QMessageBox::information(
+        this, QStringLiteral("Preview cache"),
+        QStringLiteral("%1 cached preview(s)\n%2 file(s)\n%3 bytes on disk\n\nCache entries are "
+                       "keyed by a checksum of the original; clearing them removes derived data "
+                       "only.")
+            .arg(stats.rows)
+            .arg(stats.files)
+            .arg(stats.bytes));
+}
+
+void MainWindow::onClearCache() {
+    if (!m_core.isValid()) {
+        return;
+    }
+    if (QMessageBox::question(this, QStringLiteral("Clear preview cache"),
+                              QStringLiteral("Delete every cached preview and rendered "
+                                             "thumbnail? Originals and edits are untouched; "
+                                             "previews are rebuilt on demand.")) !=
+        QMessageBox::Yes) {
+        return;
+    }
+    LatentCacheStats before{};
+    QString error;
+    if (!m_core.clearCache(&before, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Clear preview cache"),
+                             QStringLiteral("Could not clear the cache: %1").arg(error));
+        return;
+    }
+    reloadGrid();
+    setStatus(QStringLiteral("Cache cleared: %1 entr(ies), %2 bytes freed")
+                  .arg(before.rows)
+                  .arg(before.bytes));
 }
 
 void MainWindow::showFatal(const QString &what, const QString &detail) {

@@ -10,6 +10,7 @@
 #pragma once
 
 #include <QImage>
+#include <QRectF>
 #include <QPointF>
 #include <QString>
 #include <QWidget>
@@ -39,6 +40,14 @@ public:
     /// Zoom by a factor about the viewport centre.
     void zoomBy(double factor);
 
+    /// Enter or leave crop-drag mode. While on, dragging draws a rubber band instead of
+    /// panning, and releasing commits it.
+    void setCropMode(bool on);
+    bool cropMode() const { return m_cropMode; }
+
+    /// Show the committed crop rectangle as an overlay; an empty rect hides it.
+    void setCropRect(const QRectF &normalized);
+
     double zoom() const { return m_zoom; }
     bool hasImage() const { return !m_image.isNull(); }
     QString report() const { return m_report; }
@@ -49,6 +58,8 @@ public:
 signals:
     /// Emitted whenever the zoom level changes, so the status bar can show it.
     void zoomChanged(double zoom);
+    /// A crop drag finished. The rectangle is in image-space fractions.
+    void cropCommitted(const QRectF &normalized);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -61,6 +72,8 @@ protected:
 
 private:
     QRectF imageRect() const;
+    QPointF toImageSpace(const QPointF &widgetPos) const;
+    void drawCropOverlay(QPainter &p);
     double fitZoom() const;
     void applyZoom(double zoom, QPointF anchorWidgetPos);
     void clampOffset();
@@ -76,6 +89,11 @@ private:
     QPoint m_lastMousePos;
     bool m_busy = false;
     bool m_fittedOnce = false;
+    bool m_cropMode = false;
+    QRectF m_cropNorm;
+    QPoint m_cropStart;
+    QRect m_cropDrag;
+    bool m_cropDragging = false;
 };
 
 }  // namespace latent

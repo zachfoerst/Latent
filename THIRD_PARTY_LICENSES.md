@@ -29,6 +29,8 @@ Last audited: 2026-12-11, against the crates.io API for crate licence strings an
 
 **Attribution required by the MIT/ISC-family licences above:**
 Little CMS 2 — Copyright (c) 1998-2024 Marti Maria Saguer and contributors, MIT licence.
+jpeg-encoder — carries code derived from the Independent JPEG Group's library; the IJG licence
+requires this acknowledgement, which is recorded here and in the crate manifest.
 
 ---
 
@@ -41,6 +43,7 @@ Little CMS 2 — Copyright (c) 1998-2024 Marti Maria Saguer and contributors, MI
 | `rusqlite` | 0.44.0 | MIT | latent-catalog | static |
 | `libsqlite3-sys` | 0.41.0 | MIT (bundles SQLite, public domain) | latent-catalog | static; compiles SQLite from source |
 | `png` | 0.18.1 | MIT OR Apache-2.0 | latent-cli | static; PNG *writing* only |
+| `jpeg-encoder` | 0.7.1 | (MIT OR Apache-2.0) AND IJG | latent-render | static; JPEG *writing* only (export and rendered thumbnails) |
 | `flate2` | 1.1.11 | MIT OR Apache-2.0 | latent-cli (via `png`) | static; pure-Rust backend (`miniz_oxide`), no system zlib |
 | `miniz_oxide` | 0.8.9 / 0.9.1 | MIT OR Zlib OR Apache-2.0 | latent-cli (via `flate2`) | static |
 | `fdeflate` | 0.3.7 | MIT OR Apache-2.0 | latent-cli (via `png`) | static |
@@ -54,6 +57,12 @@ Little CMS 2 — Copyright (c) 1998-2024 Marti Maria Saguer and contributors, MI
 | `fallible-streaming-iterator` | 0.1.9 | MIT OR Apache-2.0 | latent-catalog (via `rusqlite`) | static |
 | `arrayvec` | 0.7.9 | MIT OR Apache-2.0 | latent-core (via `blake3`) | static |
 | `constant_time_eq` | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | latent-core (via `blake3`) | static |
+
+## Rust crates — dev-dependencies, never linked into a shipped binary
+
+| Crate | Version | Licence | Purpose |
+|---|---|---|---|
+| `jpeg-decoder` | 0.3.2 | MIT OR Apache-2.0 | latent-app tests: decodes exported JPEGs with an independent decoder so export tests verify pixels rather than trusting the encoder that wrote them |
 
 ## Rust crates — build-time only, never linked into a shipped binary
 
@@ -83,8 +92,9 @@ Little CMS 2 — Copyright (c) 1998-2024 Marti Maria Saguer and contributors, MI
   self-contained civil-date conversion.
 - **No RNG / UUID crate.** Photo IDs are deterministic BLAKE3 derivations
   (`crates/latent-core/src/id.rs`), which also makes import idempotent.
-- **No image-decoding crate.** Embedded previews are handed to Qt as JPEG bytes; Latent never
-  decodes them itself.
+- **No image-decoding crate in shipped binaries.** Embedded previews are handed to Qt as JPEG
+  bytes; Latent never decodes them itself. The one decoder in the tree (`jpeg-decoder`) is a
+  dev-dependency used only by tests.
 
 ## Obligations summary
 

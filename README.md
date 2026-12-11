@@ -1,9 +1,10 @@
-# Latent — phase 1 (Foundation)
+# Latent — phase 2 (non-destructive editing on the Foundation milestone)
 
-An offline-first RAW photo catalog and viewer for Apple Silicon macOS, built against
-`docs/SPEC.md` (a verbatim copy of the owner's product specification). This milestone
-implements **section 13, step 1** only: a runnable import/view milestone. Everything else
-is written up as explicit backlog items in `docs/BACKLOG.md` and is *not* built.
+An offline-first RAW photo catalog, viewer and non-destructive editor for Apple Silicon
+macOS, built against `docs/SPEC.md` (a verbatim copy of the owner's product specification).
+Phase 1 implemented **section 13, step 1** (import/view foundation, `docs/PHASE1_REPORT.md`);
+phase 2 implements **section 13, step 2** (editing, undo/redo, export — `docs/PHASE2_REPORT.md`).
+Everything else is written up as explicit backlog items in `docs/BACKLOG.md` and is *not* built.
 
 There is no account, no cloud, no network access and no telemetry anywhere in this code.
 Originals are opened read-only and are never modified, moved or renamed; that is asserted by
@@ -24,7 +25,11 @@ tests, not promised in prose.
 | Colour-managed output through Little CMS to the display profile | **Real** | Reads the panel's ICC profile from macOS; falls back to sRGB and *says so* |
 | Unsupported / malformed files reported clearly | **Real** | `tests/decoder_pipeline.rs`, `tests/originals_untouched.rs` |
 | Originals never modified | **Real, tested** | Hashes, sizes, mtimes, permissions and the *containing directory listing* compared before/after; also tested against a `chmod 444` original |
-| Editing, export, sync, AI, GPU rendering | **Not built** | `docs/BACKLOG.md` |
+| Non-destructive edits: exposure, white balance, contrast, saturation, crop | **Real** | `latent edit`; Adjustments dock; `latent-app/tests/editing_and_export.rs` |
+| Reset, undo/redo, before/after, edits persisted with a processing version | **Real** | Catalog schema v2 (`edits`, `edit_history`); cursor seeded from the persisted revision, so undo/redo survive restarts; reopen and cross-session regression tests |
+| Full-resolution JPEG / TIFF export with an embedded sRGB profile | **Real** | `latent export`; ICC read-back tests plus an independent parser check against real-camera exports |
+| Real Latent-render thumbnails for files with no embedded preview | **Real** | Preference `render_thumbnails_on_import`; stored as `previews.kind='latent-render'` and labelled as such in the grid |
+| Sync, AI, GPU rendering, output profiles beyond sRGB | **Not built** | `docs/BACKLOG.md` |
 
 ### The one number that proves the colour pipeline
 
@@ -106,6 +111,18 @@ core statically.
 # Benchmark one RAW: per-stage timings and resident memory
 ./target/release/latent bench /tmp/photos/fixture-hue-sweep.dng --iterations 3
 
+# Edits: parameters committed to the catalog, never baked into the original
+./target/release/latent edit <id|file> set --exposure 0.75 --temperature 0.25 --crop 0.1,0.1,0.8,0.8
+./target/release/latent edit <id|file> show|history|undo|redo|reset
+
+# Full-resolution export with the embedded sRGB profile (container from flags or extension)
+./target/release/latent export <id|file> -o out.jpg --quality 90
+./target/release/latent export <id|file> -o out.tif --tiff-bits 16
+
+# Preferences and the disposable preview cache
+./target/release/latent prefs --memory-budget 2048 --thumb-edge 320
+./target/release/latent cache stats|clear
+
 # Catalog inspection
 ./target/release/latent list
 ./target/release/latent failures
@@ -131,10 +148,11 @@ including a NAS; they are referenced, never copied into the catalog.
 cargo test --release --workspace
 ```
 
-176 tests as of this milestone: unit tests for the colour transforms, catalog migrations and
+222 tests as of phase 2: unit tests for the colour transforms, catalog migrations and
 FFI struct layouts; integration tests that decode real (synthetic) DNG files through LibRaw and
-assert the originals are byte-identical afterwards. See `docs/TEST_FIXTURES.md` for what the
-fixtures are and are not.
+assert the originals are byte-identical afterwards; edit/export tests that commit, undo, redo,
+reopen and decode exported pixels back with an independent decoder. See `docs/TEST_FIXTURES.md`
+for what the fixtures are and are not.
 
 ---
 
@@ -184,11 +202,11 @@ expected and is the first target for the tile/GPU work in the backlog.
 
 ## Known limitations (honest list)
 
-1. **Grid thumbnails are camera previews, not Latent renders.** Spec section 6 permits embedded
-   previews for fast browsing provided they never masquerade as the final render. Every tile
-   carries the core's own provenance string; the detail view always shows a real decode. Files
-   with no embedded preview (including all synthetic fixtures) show a text placeholder tile.
-   Generating real Latent-render thumbnails for those files is backlog item P2-1.
+1. **Grid thumbnails are labelled by what they are.** A tile is either the camera's embedded
+   preview or a real Latent render, and every tile carries the core's own provenance string
+   saying which; the detail view always shows a real decode. Files with no embedded preview get
+   a Latent-render thumbnail at import when `render_thumbnails_on_import` is on (the default),
+   and an honest text placeholder tile when it is off or the render fails.
 2. **No gamut mapping.** Out-of-gamut colours are clipped per channel after the tone curve.
    Saturated fixture primaries clip visibly (the render report counts them). A real gamut
    mapping is part of the ACES RRT/ODT work (P2-4).
@@ -203,7 +221,9 @@ expected and is the first target for the tile/GPU work in the backlog.
    The 48 MP numbers above are what a single core-ish pipeline achieves today.
 6. **Display profile is read once, for the main screen.** Moving the window to another monitor
    does not re-read that monitor's profile (P2-6).
-7. **No editing, export, sync, AI, or Windows.** All backlog.
+7. **Edits adjust, they do not yet grade.** The phase-2 controls are parameter adjustments on
+   the phase-1 display transform; there are no looks, curves or HSL (P4-2), and export offers
+   sRGB only. Sync, AI, and Windows remain backlog.
 8. **Synthetic fixtures cannot validate camera coverage.** They exercise the decode path; they
    say nothing about whether a Lumix S9 or a Ricoh GR IV decodes correctly. That needs the
    owner's own files (spec section 12). `latent capabilities --cameras` prints what the linked
@@ -229,7 +249,9 @@ crates/
 desktop/                    Qt Widgets shell (C++ / Objective-C++), CMake build
 docs/
   SPEC.md                   verbatim copy of the product specification
-  BACKLOG.md                everything not built in phase 1, as explicit items
+  BACKLOG.md                everything not built, as explicit items, with done-items marked
+  PHASE1_REPORT.md          foundation milestone report + real-camera validation addendum
+  PHASE2_REPORT.md          editing milestone report: what shipped, how it was verified
   TEST_FIXTURES.md          what the synthetic DNGs are, their licence, their limits
   ARCHITECTURE.md           crate boundaries and the data flow between them
   decisions/qt.md           the Qt/Rust spike result and the LGPL analysis
@@ -243,7 +265,8 @@ THIRD_PARTY_LICENSES.md     every third-party component, its licence and how it 
 
 See `docs/BACKLOG.md`. The first three, in order:
 
-1. **P2-1** Cache real Latent-render thumbnails for files with no embedded preview.
-2. **P2-2** Basic editing (exposure, WB, contrast, saturation, crop) with undo/redo and
-   persistence — the 0.1 desktop milestone.
-3. **P2-3** JPEG/TIFF export with an embedded output profile.
+1. **P2-4** Real gamut mapping and a proper display transform (ACES RRT/ODT or documented
+   equivalent) — the item that makes the look photographic instead of honest-but-simple.
+2. **P2-5** Tile-based, GPU-accelerated rendering with bounded caches and an enforced memory
+   budget (the preference for it already persists).
+3. **P2-3 remainder** Output profiles beyond sRGB for export (Adobe RGB, Display P3, ProPhoto).

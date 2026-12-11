@@ -115,6 +115,59 @@ void PhotoView::zoomToFit() {
 
 void PhotoView::zoomActual() { applyZoom(1.0, QPointF(width() / 2.0, height() / 2.0)); }
 
+void PhotoView::setCropMode(bool on) {
+    m_cropMode = on;
+    m_cropDragging = false;
+    setCursor(on ? Qt::CrossCursor : (m_image.isNull() ? Qt::ArrowCursor : Qt::OpenHandCursor));
+    update();
+}
+
+void PhotoView::setCropRect(const QRectF &normalized) {
+    m_cropNorm = normalized;
+    update();
+}
+
+QPointF PhotoView::toImageSpace(const QPointF &widgetPos) const {
+    return m_topLeft + widgetPos / m_zoom;
+}
+
+void PhotoView::drawCropOverlay(QPainter &p) {
+    const QRectF img = imageRect();
+    if (m_cropDragging && m_cropDrag.isValid()) {
+        p.setBrush(QColor(0, 0, 0, 110));
+        p.setPen(Qt::NoPen);
+        QRectF full = QRectF(rect());
+        p.drawRect(full);
+        p.setCompositionMode(QPainter::CompositionMode_Clear);
+        p.drawRect(QRectF(m_cropDrag));
+        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        p.setPen(QPen(QColor(240, 200, 60), 2));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(m_cropDrag);
+        return;
+    }
+    if (!m_cropNorm.isValid() || m_cropNorm.isEmpty() || m_image.isNull()) {
+        return;
+    }
+    const QRectF crop(img.x() + m_cropNorm.x() * img.width(),
+                      img.y() + m_cropNorm.y() * img.height(),
+                      m_cropNorm.width() * img.width(), m_cropNorm.height() * img.height());
+    p.setBrush(QColor(0, 0, 0, 120));
+    p.setPen(Qt::NoPen);
+    QRectF top(img.x(), img.y(), img.width(), crop.y() - img.y());
+    QRectF bottom(crop.x(), crop.bottom(), crop.width(), img.bottom() - crop.bottom());
+    QRectF left(img.x(), crop.y(), crop.x() - img.x(), crop.height());
+    QRectF right(crop.right(), crop.y(), img.right() - crop.right(), crop.height());
+    for (const QRectF &r : {top, bottom, left, right}) {
+        if (r.isValid() && !r.isEmpty()) {
+            p.drawRect(r);
+        }
+    }
+    p.setPen(QPen(QColor(240, 200, 60), 2));
+    p.setBrush(Qt::NoBrush);
+    p.drawRect(crop);
+}
+
 void PhotoView::zoomBy(double factor) {
     applyZoom(m_zoom * factor, QPointF(width() / 2.0, height() / 2.0));
 }
@@ -136,6 +189,14 @@ void PhotoView::wheelEvent(QWheelEvent *event) {
 }
 
 void PhotoView::mousePressEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton && m_cropMode && !m_image.isNull()) {
+        m_cropDragging = true;
+        m_cropStart = event->pos();
+        m_cropDrag = QRect(m_cropStart, m_cropStart);
+        update();
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton && !m_image.isNull()) {
         m_panning = true;
         m_lastMousePos = event->pos();
@@ -147,6 +208,12 @@ void PhotoView::mousePressEvent(QMouseEvent *event) {
 }
 
 void PhotoView::mouseMoveEvent(QMouseEvent *event) {
+    if (m_cropDragging) {
+        m_cropDrag = QRect(m_cropStart, event->pos()).normalized();
+        update();
+        event->accept();
+        return;
+    }
     if (m_panning) {
         const QPoint delta = event->pos() - m_lastMousePos;
         m_lastMousePos = event->pos();
@@ -160,6 +227,23 @@ void PhotoView::mouseMoveEvent(QMouseEvent *event) {
 }
 
 void PhotoView::mouseReleaseEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton && m_cropDragging) {
+        m_cropDragging = false;
+        const QRectF img = imageRect();
+        if (m_cropDrag.width() >= 8 && m_cropDrag.height() >= 8 && img.isValid() && m_zoom > 0) {
+            QRectF dragged = QRectF(m_cropDrag).intersected(img);
+            if (dragged.width() >= 4 && dragged.height() >= 4) {
+                QRectF normalized((dragged.x() - img.x()) / img.width(),
+                                  (dragged.y() - img.y()) / img.height(),
+                                  dragged.width() / img.width(),
+                                  dragged.height() / img.height());
+                emit cropCommitted(normalized);
+            }
+        }
+        update();
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton && m_panning) {
         m_panning = false;
         setCursor(Qt::OpenHandCursor);
@@ -245,6 +329,7 @@ void PhotoView::paintEvent(QPaintEvent *) {
     p.setBrush(Qt::NoBrush);
     p.drawRect(target);
 
+    drawCropOverlay(p);
     drawProvenanceBanner(p);
 }
 

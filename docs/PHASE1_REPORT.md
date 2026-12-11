@@ -263,3 +263,6 @@ Screenshot: `docs/screenshots/desktop-real-s1rII-render.png`.
    0.9985 → 0.9422.
 
 Test count after Part A: **181 passing**.
+
+Phase 2 (editing, undo/redo, export) builds on this validation; its results, the bugs it found
+in the edit-history model and its real-camera checks are in `docs/PHASE2_REPORT.md`.

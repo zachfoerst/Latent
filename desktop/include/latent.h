@@ -101,6 +101,26 @@ typedef struct LatentPhotoSummary {
     int32_t raw_bits;
 } LatentPhotoSummary;
 
+typedef struct LatentEditState {
+    float exposure_stops;
+    float temperature;
+    float tint;
+    float contrast;
+    float saturation;
+    float crop_x;
+    float crop_y;
+    float crop_width;
+    float crop_height;
+    int32_t crop_enabled;
+} LatentEditState;
+
+typedef struct LatentEditPosition {
+    int32_t history_len;
+    int32_t cursor;
+    int32_t can_undo;
+    int32_t can_redo;
+} LatentEditPosition;
+
 typedef struct LatentRenderRequest {
     int32_t preview_quality;
     float exposure_stops;
@@ -109,7 +129,30 @@ typedef struct LatentRenderRequest {
     int32_t intent;
     /* 0 = fast 8-bit encoded display transform (default), 1 = high precision 16-bit linear. */
     int32_t precision;
+    /* Edit state to apply instead of the stored one; NULL means "use what is stored". */
+    const LatentEditState *edits_override;
 } LatentRenderRequest;
+
+typedef struct LatentExportReport {
+    int64_t bytes;
+    int32_t width;
+    int32_t height;
+    char format[LATENT_TEXT_MAX];
+    char embedded_profile[LATENT_TEXT_MAX];
+} LatentExportReport;
+
+typedef struct LatentPreferences {
+    int32_t memory_budget_mb;      /* 0 = automatic */
+    int32_t thumbnail_max_edge;
+    int32_t thumbnail_quality;
+    int32_t render_thumbnails_on_import;
+} LatentPreferences;
+
+typedef struct LatentCacheStats {
+    int32_t rows;
+    int32_t files;
+    int64_t bytes;
+} LatentCacheStats;
 
 typedef struct LatentAvailability {
     int32_t checked;
@@ -163,6 +206,28 @@ const uint8_t *latent_render_rgb(void *render, size_t *out_len);
 const char *latent_render_report(void *render);
 int32_t latent_render_is_latent_pipeline(void *render);
 void latent_render_free(void *render);
+
+/* ---- edits ---- */
+int32_t latent_library_edit(void *handle, const char *photo_id, LatentEditState *out);
+int32_t latent_library_set_edit(void *handle, const char *photo_id,
+                                const LatentEditState *state, int64_t *out_revision);
+int32_t latent_library_reset_edit(void *handle, const char *photo_id, int64_t *out_revision);
+int32_t latent_library_undo(void *handle, const char *photo_id, LatentEditState *out);
+int32_t latent_library_redo(void *handle, const char *photo_id, LatentEditState *out);
+int32_t latent_library_edit_position(void *handle, const char *photo_id, LatentEditPosition *out);
+
+/* ---- export ---- */
+#define LATENT_EXPORT_JPEG 0
+#define LATENT_EXPORT_TIFF8 1
+#define LATENT_EXPORT_TIFF16 2
+int32_t latent_library_export(void *handle, const char *photo_id, const char *dest,
+                              int32_t format, int32_t jpeg_quality, LatentExportReport *out);
+
+/* ---- preferences and cache ---- */
+int32_t latent_library_preferences(void *handle, LatentPreferences *out);
+int32_t latent_library_set_preferences(void *handle, const LatentPreferences *prefs);
+int32_t latent_library_cache_stats(void *handle, LatentCacheStats *out);
+int32_t latent_library_clear_cache(void *handle, LatentCacheStats *out_before);
 
 /* ---- availability ---- */
 int32_t latent_library_refresh_availability(void *handle, LatentAvailability *out);

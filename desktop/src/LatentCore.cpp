@@ -279,6 +279,188 @@ bool Core::renderPath(const QString &path, const LatentRenderRequest &request, R
     return true;
 }
 
+bool Core::edit(const QString &photoId, LatentEditState *out, QString *error) const {
+    const QByteArray id = photoId.toUtf8();
+    LatentEditState state{};
+    if (latent_library_edit(m_handle.get(), id.constData(), &state) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (out != nullptr) {
+        *out = state;
+    }
+    return true;
+}
+
+bool Core::setEdit(const QString &photoId, const LatentEditState &state, qint64 *revision,
+                   QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    int64_t rev = 0;
+    if (latent_library_set_edit(m_handle.get(), id.constData(), &state, &rev) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (revision != nullptr) {
+        *revision = rev;
+    }
+    return true;
+}
+
+bool Core::resetEdit(const QString &photoId, qint64 *revision, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    int64_t rev = 0;
+    if (latent_library_reset_edit(m_handle.get(), id.constData(), &rev) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (revision != nullptr) {
+        *revision = rev;
+    }
+    return true;
+}
+
+bool Core::undo(const QString &photoId, LatentEditState *out, bool *applied, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    LatentEditState state{};
+    const int32_t rc = latent_library_undo(m_handle.get(), id.constData(), &state);
+    if (rc == LATENT_ABSENT) {
+        if (applied != nullptr) {
+            *applied = false;
+        }
+        return true;
+    }
+    if (rc != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (applied != nullptr) {
+        *applied = true;
+    }
+    if (out != nullptr) {
+        *out = state;
+    }
+    return true;
+}
+
+bool Core::redo(const QString &photoId, LatentEditState *out, bool *applied, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    LatentEditState state{};
+    const int32_t rc = latent_library_redo(m_handle.get(), id.constData(), &state);
+    if (rc == LATENT_ABSENT) {
+        if (applied != nullptr) {
+            *applied = false;
+        }
+        return true;
+    }
+    if (rc != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (applied != nullptr) {
+        *applied = true;
+    }
+    if (out != nullptr) {
+        *out = state;
+    }
+    return true;
+}
+
+bool Core::editPosition(const QString &photoId, LatentEditPosition *out, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    LatentEditPosition pos{};
+    if (latent_library_edit_position(m_handle.get(), id.constData(), &pos) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (out != nullptr) {
+        *out = pos;
+    }
+    return true;
+}
+
+bool Core::exportImage(const QString &photoId, const QString &dest, int format, int jpegQuality,
+                       LatentExportReport *out, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray path = QFile::encodeName(dest);
+    LatentExportReport report{};
+    if (latent_library_export(m_handle.get(), id.constData(), path.constData(),
+                              static_cast<int32_t>(format), static_cast<int32_t>(jpegQuality),
+                              &report) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (out != nullptr) {
+        *out = report;
+    }
+    return true;
+}
+
+bool Core::preferences(LatentPreferences *out, QString *error) const {
+    LatentPreferences prefs{};
+    if (latent_library_preferences(m_handle.get(), &prefs) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (out != nullptr) {
+        *out = prefs;
+    }
+    return true;
+}
+
+bool Core::setPreferences(const LatentPreferences &prefs, QString *error) {
+    if (latent_library_set_preferences(m_handle.get(), &prefs) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool Core::cacheStats(LatentCacheStats *out, QString *error) const {
+    LatentCacheStats stats{};
+    if (latent_library_cache_stats(m_handle.get(), &stats) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (out != nullptr) {
+        *out = stats;
+    }
+    return true;
+}
+
+bool Core::clearCache(LatentCacheStats *before, QString *error) {
+    LatentCacheStats stats{};
+    if (latent_library_clear_cache(m_handle.get(), &stats) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (before != nullptr) {
+        *before = stats;
+    }
+    return true;
+}
+
 bool Core::refreshAvailability(int *checked, int *online, int *missing, QString *error) {
     LatentAvailability avail{};
     if (latent_library_refresh_availability(m_handle.get(), &avail) != LATENT_OK) {

@@ -123,6 +123,27 @@ public:
                     QString *error);
     bool refreshAvailability(int *checked, int *online, int *missing, QString *error);
 
+    /// The photo's current edit state (identity when it was never edited).
+    bool edit(const QString &photoId, LatentEditState *out, QString *error) const;
+    /// Commit a new edit state; returns the new revision through `revision`.
+    bool setEdit(const QString &photoId, const LatentEditState &state, qint64 *revision,
+                 QString *error);
+    bool resetEdit(const QString &photoId, qint64 *revision, QString *error);
+    /// `applied` is false when there was nothing to undo/redo (not an error).
+    bool undo(const QString &photoId, LatentEditState *out, bool *applied, QString *error);
+    bool redo(const QString &photoId, LatentEditState *out, bool *applied, QString *error);
+    bool editPosition(const QString &photoId, LatentEditPosition *out, QString *error);
+
+    /// Full-resolution export of the photo with its current edits applied.
+    bool exportImage(const QString &photoId, const QString &dest, int format, int jpegQuality,
+                     LatentExportReport *out, QString *error);
+
+    bool preferences(LatentPreferences *out, QString *error) const;
+    bool setPreferences(const LatentPreferences &prefs, QString *error);
+    bool cacheStats(LatentCacheStats *out, QString *error) const;
+    /// Delete every cached preview; reports what was there through `before`.
+    bool clearCache(LatentCacheStats *before, QString *error);
+
     /// Build the default request the shell uses.
     static LatentRenderRequest defaultRequest(bool previewQuality);
 

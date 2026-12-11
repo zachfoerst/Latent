@@ -1,7 +1,9 @@
-// Main application window: a catalog grid, a detail view, and the diagnostics that prove
-// what the pixels on screen actually came from.
+// Main application window: catalog grid, detail view, adjustment panel and the
+// diagnostics that prove what the pixels on screen actually came from.
 
 #pragma once
+
+#include <latent.h>
 
 #include <QFutureWatcher>
 #include <QMainWindow>
@@ -13,9 +15,11 @@ class QDockWidget;
 class QLabel;
 class QListView;
 class QPlainTextEdit;
+class QTimer;
 
 namespace latent {
 
+class EditPanel;
 class PhotoListModel;
 class PhotoView;
 
@@ -35,13 +39,34 @@ private slots:
     void onRenderFinished();
     void onZoomChanged(double zoom);
 
+    void onEditStateChanged(const LatentEditState &state, bool committed);
+    void onResetEdit();
+    void onUndo();
+    void onRedo();
+    void onBeforePressed();
+    void onBeforeReleased();
+    void onCropModeToggled(bool on);
+    void onCropCommitted(const QRectF &normalized);
+    void onExportJpeg();
+    void onExportTiff8();
+    void onExportTiff16();
+    void onPreferences();
+    void onCacheStats();
+    void onClearCache();
+    void onPreviewDebounce();
+
 private:
     void buildUi();
     void buildActions();
     void reloadGrid();
-    void renderSelected(bool previewQuality);
+    void renderSelected(bool previewQuality, bool useOverride);
+    void loadStoredEdit();
+    /// Push a state obtained from the catalog (load, undo, redo) into panel, view and render.
+    void applyEditState(const LatentEditState &state);
+    void refreshEditPosition();
     void setStatus(const QString &text);
     void showFatal(const QString &what, const QString &detail);
+    void exportCurrent(int formatCode, const QString &filter, const QString &defaultSuffix);
 
     Core m_core;
     QString m_catalogPath;
@@ -55,14 +80,20 @@ private:
     PhotoView *m_view = nullptr;
     QPlainTextEdit *m_report = nullptr;
     QDockWidget *m_reportDock = nullptr;
+    QDockWidget *m_editDock = nullptr;
+    EditPanel *m_panel = nullptr;
     QLabel *m_statusLabel = nullptr;
     QLabel *m_zoomLabel = nullptr;
+    QTimer *m_previewDebounce = nullptr;
 
     QFutureWatcher<RenderedImage> *m_watcher = nullptr;
-    /// Increments per request so a slow render cannot overwrite a newer one.
-    int m_renderGeneration = 0;
-    int m_activeGeneration = -1;
     QString m_activePhotoId;
+
+    LatentEditState m_storedEdit{};
+    /// The panel's live state, used for debounced previews and for before/after.
+    LatentEditState m_overrideEdit{};
+    /// True while the view shows an override rather than the stored edits.
+    bool m_useOverride = false;
 };
 
 }  // namespace latent
