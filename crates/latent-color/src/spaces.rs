@@ -65,15 +65,22 @@ pub const PROPHOTO_PRIMARIES: [(f64, f64); 3] =
 /// ACES AP1 primaries in CIE xy: R, G, B. AP1 is the primary set **ACEScg** uses.
 ///
 /// Do not confuse these with AP0. AP0 (the ACES2065-1 primaries) is
-/// `[(0.7347, 0.2653), (0.0, 1.0), (0.0001, -0.0001)]` — a much wider set used for
+/// `[(0.7347, 0.2653), (0.0, 1.0), (0.0001, -0.0770)]` — a much wider set used for
 /// interchange, not for ACEScg. Mixing them up produces a matrix that still round-trips
 /// and still maps white to white, so the error is invisible to most sanity checks and
 /// shows up only as wrong colours; the test comparing against the published ACEScg
 /// matrix is what catches it.
 pub const AP1_PRIMARIES: [(f64, f64); 3] = [(0.713, 0.293), (0.165, 0.830), (0.128, 0.044)];
 
-/// ACES AP0 (ACES2065-1) primaries, for reference and for future AP0 interchange work.
-pub const AP0_PRIMARIES: [(f64, f64); 3] = [(0.7347, 0.2653), (0.0, 1.0), (0.0001, -0.0001)];
+/// ACES AP0 (ACES2065-1) primaries, for the RRT's AP1 ↔ AP0 conversions and future
+/// AP0 interchange work.
+///
+/// The blue primary is `(0.0001, -0.0770)` per SMPTE ST 2065-1 and the Academy's own
+/// CTL (`ACESlib.Utilities_Color.ctl`). A widely copied variant lists `-0.0001`, which
+/// is wrong: it changes the derived AP0 matrix enough to shift saturated blues. The
+/// `ap0_ap1_matrices_match_the_published_values` test in [`crate::aces`] pins the
+/// matrices derived from these primaries against the published constants.
+pub const AP0_PRIMARIES: [(f64, f64); 3] = [(0.7347, 0.2653), (0.0, 1.0), (0.0001, -0.0770)];
 
 fn derive(primaries: [(f64, f64); 3], white: Vec3) -> Mat3 {
     rgb_to_xyz_from_primaries(primaries, white)

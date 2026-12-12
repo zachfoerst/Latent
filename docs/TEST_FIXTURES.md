@@ -46,7 +46,8 @@ binary to a repository is a problem that only appears later.
 
 - The container parsing, CFA handling, black/white-level subtraction, demosaic and camera-matrix
   stages of the real decoder run and produce the analytically expected values.
-- The colour pipeline end to end: an 18%-grey fixture renders to sRGB 118; a neutral stays neutral
+- The colour pipeline end to end: an 18%-grey fixture renders to sRGB 91 (the ACES
+  mid-grey design point; phase 1's colorimetric transform rendered 118); a neutral stays neutral
   to five decimals; a neutral ramp decodes linearly in the sensor code value; saturated primaries
   land on the correct channels; all four Bayer layouts decode to the same intended image.
 - The decoder hand-off: ProPhoto output converted by Latent's matrix agrees with LibRaw's own XYZ

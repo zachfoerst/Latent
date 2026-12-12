@@ -32,15 +32,18 @@ use latent_render::{decode_to_working_space, embedded_preview, identify};
 /// The golden test for the whole colour pipeline.
 ///
 /// A fixture written at exactly 18% of the sensor's white level must come out as sRGB
-/// 118, which is the textbook encoding of 18% scene grey (`1.055 * 0.18^(1/2.4) - 0.055`
-/// = 0.4614 -> 117.65 -> 118). Getting that number requires every stage to be right at
-/// once: the black level subtracted, the white level normalised, no gamma applied by the
-/// decoder, the camera matrix honoured, the ProPhoto -> ACEScg conversion using the
-/// correct D50 white point, the tone curve leaving the mid-tones alone, and Little CMS
-/// applying the sRGB transfer function. A wrong white point or a stray gamma shows up
-/// here as a different number.
+/// 91, the ACES anchor for mid grey: the RRT maps scene 0.18 to 4.8 of the cinema's
+/// 48 nits (~10.4% display luminance), which encodes to `1.055 * 0.104^(1/2.4)
+/// - 0.055 = 0.356 -> 91`. (Phase 1's colorimetric transform rendered the textbook
+/// 118 here; the darker mid grey is the Academy curve's deliberate design point, see
+/// decision 0007.) Getting *that* number still requires every stage to be right at
+/// once: the black level subtracted, the white level normalised, no gamma applied by
+/// the decoder, the camera matrix honoured, the ProPhoto -> ACEScg conversion using
+/// the correct D50 white point, the ACES RRT/ODT port exact, and Little CMS applying
+/// the sRGB transfer function. A wrong white point or a stray gamma shows up here as
+/// a different number.
 #[test]
-fn eighteen_percent_grey_renders_to_srgb_118() {
+fn eighteen_percent_grey_renders_to_the_aces_srgb_anchor() {
     let dir = TempDir::new("golden-grey");
     let file = write_fixture(&dir.photos(), "grey.dng", mid_grey_spec());
     let library = Library::open(&dir.join("t.latent"), &dir.join("assets"), None).unwrap();
@@ -68,23 +71,23 @@ fn eighteen_percent_grey_renders_to_srgb_118() {
     );
 
     assert!(
-        (r - 118).abs() <= 1,
-        "18% scene grey rendered to R={r}, expected 118 (sRGB encoding of 0.18)"
+        (r - 91).abs() <= 1,
+        "18% scene grey rendered to R={r}, expected 91 (the ACES mid-grey anchor)"
     );
     assert!(
-        (g - 118).abs() <= 1,
-        "18% scene grey rendered to G={g}, expected 118"
+        (g - 91).abs() <= 1,
+        "18% scene grey rendered to G={g}, expected 91"
     );
     assert!(
-        (b - 118).abs() <= 1,
-        "18% scene grey rendered to B={b}, expected 118"
+        (b - 91).abs() <= 1,
+        "18% scene grey rendered to B={b}, expected 91"
     );
 
     // The whole frame must be that value: a flat field must stay flat, with no vignetting,
     // no demosaic banding and no gradient introduced anywhere in the chain.
     for (i, chunk) in data.chunks_exact(3).enumerate() {
         assert!(
-            chunk.iter().all(|&v| (i32::from(v) - 118).abs() <= 1),
+            chunk.iter().all(|&v| (i32::from(v) - 91).abs() <= 1),
             "pixel {i} of a flat field rendered to {chunk:?}"
         );
     }
@@ -431,11 +434,16 @@ fn all_four_bayer_layouts_decode_to_the_same_image() {
                 "{name} put the energy in a different channel than {reference_name} at x={x}: \
                  {got:?} vs {want:?} — the CFA layout is not being honoured"
             );
-            // The dominant channel must match almost exactly: inside a flat saturated band
-            // there is nothing to interpolate.
+            // The dominant channel must match closely, but not bit-exactly. Measured
+            // reason for the slack: inside a saturated band the CFA phase decides which
+            // green samples are direct sensor hits and which are interpolated, so the
+            // layouts legitimately differ by ~1-2% of scene light there. The phase-1
+            // curve clamped saturated bands to identical 255s and hid that; the ACES
+            // curve renders it (worst measured: 7 levels on the green and blue bands).
+            // A real CFA misread swaps the dominant channel or misses by hundreds.
             let (want_dom, got_dom) = (channel(want, want_dominant), channel(got, want_dominant));
             assert!(
-                (i32::from(want_dom) - i32::from(got_dom)).abs() <= 2,
+                (i32::from(want_dom) - i32::from(got_dom)).abs() <= 8,
                 "{name} vs {reference_name} at x={x}: dominant channel {got_dom} vs {want_dom}"
             );
             // The non-dominant channels are allowed a little slack. Measured reason: the
@@ -694,7 +702,7 @@ fn the_render_report_describes_the_real_pipeline() {
         "LibRaw decode",
         "linear ProPhoto RGB (D50)",
         "ACEScg",
-        "Latent Neutral Display Transform",
+        "Latent ACES Display Transform v2",
         "camera matrix=true",
         "auto-bright disabled=true",
         "gamma=1/1",

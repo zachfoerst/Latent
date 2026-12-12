@@ -35,9 +35,12 @@ tests, not promised in prose.
 ### The one number that proves the colour pipeline
 
 A fixture written at exactly 18% of the sensor white level renders, through LibRaw demosaic →
-linear ProPhoto → ACEScg → tone curve → Little CMS → sRGB, to **RGB (118, 118, 118)**. That is
-the textbook sRGB encoding of 18% scene grey (`1.055·0.18^(1/2.4) − 0.055 = 0.4614 → 117.65`).
-It is asserted by `eighteen_percent_grey_renders_to_srgb_118` in
+linear ProPhoto → ACEScg → the Academy's RRT/ODT display transform → Little CMS → sRGB, to
+**RGB (91, 91, 91)**. That is the ACES design point: the RRT maps scene 0.18 to ~10.4% display
+luminance (4.8 of the cinema's 48 nits), which encodes to `1.055·0.104^(1/2.4) − 0.055 = 0.356
+→ 90.8`. (Phase 1's colorimetric transform rendered the textbook 118 here; the darker mid
+grey is the Academy curve's deliberate design point, see [decision 0007](docs/decisions/0007-aces-display-transform.md).)
+It is asserted by `eighteen_percent_grey_renders_to_the_aces_srgb_anchor` in
 `crates/latent-app/tests/decoder_pipeline.rs`. Getting it requires every stage to be correct at
 once; a wrong white point or a stray gamma curve shows up as a different number.
 

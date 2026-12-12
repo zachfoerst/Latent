@@ -36,15 +36,24 @@ tag 34675), always through the full-quality path and with the stored edits appli
 claiming recovered precision. Remaining: output profiles beyond sRGB (Adobe RGB, Display P3,
 ProPhoto) — the display transform can target them, but export and the UI offer sRGB only.
 
-### P2-4 Real gamut mapping and a proper display transform
-Spec §5. Replace the phase-1 per-channel clip with an ACES RRT/ODT (or a documented equivalent)
-including gamut mapping, highlight reconstruction interaction and hue preservation. The phase-1
-`Latent Neutral Display Transform v1` is honest but deliberately simple; this item is what makes
-it photographic. Measured today: saturated fixture primaries clip, and the render report counts
-the clipped samples. The real-camera addendum in `docs/PHASE1_REPORT.md` quantifies the look gap
-against the camera's own JPEG on the owner's Panasonic files (sky, platform and shadow regions);
-phase 2 added exposure/contrast/saturation controls that let a photographer compensate by hand,
-but the transform itself is unchanged.
+### P2-4 Real gamut mapping and a proper display transform — done
+Shipped: the phase-1 per-channel clip is replaced by a faithful Rust port of the
+Academy's official ACES 1.3.1 transforms (`RRT.a1.0.3` plus the front half of
+`ODT.Academy.RGBmonitor_100nits_dim.a1.0.3`): glow module, red modifier, global
+desaturation (0.96), the c5 filmic spline per channel, the c9 output spline, cinema
+white/black scaling (48 / 0.02 nits), dim-surround gamma (Y^0.9811 in xyY) and ODT
+desaturation (0.93). The ODT's output matrix, D60→D65 Bradford adaptation and the
+display's transfer function are delegated to Little CMS against the *real* display
+or export profile. The port is validated against an independent pure-Python f32
+transcription of the same CTL files (33 vectors, including the CTL ground-truth
+knot points `c5(0.18)=4.8`, `c9(c5(0.18))=4.8`, `c9(c5(0.18·2^6.5))=48`).
+Measured on the owner's 44.3 MP Panasonic RW2s: **0 clipped samples** (phase 1 was
+0.015%); the mid-grey anchor moved from sRGB 118 (colorimetric) to sRGB 91 (the
+Academy's design point); tone+lcms went from 0.33 s to 4.2 s per render (the
+splines and RRT helpers cost more per pixel; P2-5's GPU path is the fix). Decision
+[0007](decisions/0007-aces-display-transform.md) covers the port, the two
+documented deviations (non-finite sanitisation, AP1 clamp before Little CMS), the
+look changes and the remaining open items.
 
 ### P2-5 Tile-based, GPU-accelerated rendering with bounded caches
 Spec §6. wgpu/Metal backend, WGSL shaders, tile borders without seams, preview pyramids,

@@ -7,7 +7,7 @@
 //!   │ exposure            gain = 2^ev / reference_white            (same gain as desktop)
 //!   │ contrast            luminance power curve, pivot 0.18, ratio-preserving
 //!   │ saturation          lerp from AP1 luminance, factor 1 + s/100
-//!   │ tone                latent_color::DisplayTransform shoulder (shared code, not a copy)
+//!   │ tone                latent_color ACES RRT/ODT front end (shared code, not a copy)
 //!   │ output              AP1(D60) → sRGB / Display P3 (D65) via Bradford, clip, OETF
 //!   ▼
 //! 8-bit RGBA, tagged by the caller with the matching colour space
@@ -119,14 +119,14 @@ impl EditKernel {
             contrast_power,
             saturation: 1.0 + p.saturation / 100.0,
             luma: acescg_luma(),
-            // exposure/reference white are folded into `gain` above, so the shared tone curve
-            // runs with unit gain and only contributes its shoulder and clamp.
+            // exposure/reference white are folded into `gain` above, so the shared tone
+            // curve runs with unit gain and only contributes the ACES transform and clamp.
             tone: DisplayTransform::default(),
         }
     }
 
     /// Scene-linear AP1 in → display-linear AP1 (0..1) out, in place on a row of RGB.
-    /// Returns the shoulder/clamp statistics for the row, so a caller that bands its
+    /// Returns the tone/clamp statistics for the row, so a caller that bands its
     /// Little CMS transform can still report what clipped.
     pub fn process_row(&self, row: &mut [f32], scratch: &mut Vec<f32>) -> ToneStats {
         let l = self.luma;
@@ -326,12 +326,14 @@ mod tests {
     }
 
     #[test]
-    fn eighteen_percent_grey_renders_to_srgb_118() {
-        // Same anchor as the desktop pipeline test: 0.18 scene grey at reference white 1.0.
+    fn eighteen_percent_grey_renders_to_the_aces_srgb_anchor() {
+        // Same anchor as the desktop pipeline test: 0.18 scene grey at reference white
+        // 1.0. The ACES RRT/ODT maps mid grey to ~10.4% display luminance (the
+        // Academy's design point), which encodes to sRGB 91 — see decision 0007.
         let data = flat(8, 8, [0.18, 0.18, 0.18]);
         let img = SceneImage { width: 8, height: 8, data: &data, reference_white: 1.0 };
         let r = render(&img, &EditParams::default(), 8, 8, OutputSpace::Srgb);
-        assert_eq!(&r.rgba[..4], &[118, 118, 118, 255]);
+        assert_eq!(&r.rgba[..4], &[91, 91, 91, 255]);
     }
 
     #[test]
@@ -340,7 +342,7 @@ mod tests {
         let img = SceneImage { width: 4, height: 4, data: &data, reference_white: 1.0 };
         let p = EditParams { exposure: 1.0, ..Default::default() };
         let r = render(&img, &p, 4, 4, OutputSpace::Srgb);
-        assert_eq!(&r.rgba[..3], &[118, 118, 118]);
+        assert_eq!(&r.rgba[..3], &[91, 91, 91]);
     }
 
     #[test]
@@ -374,7 +376,7 @@ mod tests {
         let g = flat(2, 2, [0.18, 0.18, 0.18]);
         let img = SceneImage { width: 2, height: 2, data: &g, reference_white: 1.0 };
         let r = render(&img, &EditParams { contrast: 80.0, ..Default::default() }, 2, 2, OutputSpace::Srgb);
-        assert_eq!(&r.rgba[..3], &[118, 118, 118], "pivot grey does not move");
+        assert_eq!(&r.rgba[..3], &[91, 91, 91], "pivot grey does not move");
     }
 
     #[test]
@@ -392,6 +394,6 @@ mod tests {
         let data = flat(2, 2, [0.18, 0.18, 0.18]);
         let img = SceneImage { width: 2, height: 2, data: &data, reference_white: 1.0 };
         let r = render(&img, &EditParams::default(), 2, 2, OutputSpace::DisplayP3);
-        assert_eq!(&r.rgba[..3], &[118, 118, 118]);
+        assert_eq!(&r.rgba[..3], &[91, 91, 91]);
     }
 }

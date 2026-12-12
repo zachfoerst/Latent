@@ -119,7 +119,7 @@ impl DisplayOutput {
     /// One-line summary suitable for a status bar or a test failure message.
     pub fn summary(&self) -> String {
         format!(
-            "{w} {wv} | tone: {tn} ref_white={rw:.5} ({rws}) exposure={ev:+.2} stops shoulder={sh:.2} | {cl} clipped ({clp:.3}%) | intent: {int:?} | display: {prof}",
+            "{w} {wv} | tone: {tn} ref_white={rw:.5} ({rws}) exposure={ev:+.2} stops | {cl} clipped ({clp:.3}%) | intent: {int:?} | display: {prof}",
             w = crate::spaces::WORKING_SPACE_NAME,
             wv = crate::spaces::WORKING_SPACE_VERSION,
             tn = crate::tone::DISPLAY_TRANSFORM_NAME,
@@ -130,7 +130,6 @@ impl DisplayOutput {
                 "fixed"
             },
             ev = self.tone.exposure_stops,
-            sh = self.tone.shoulder_start,
             cl = self.tone_stats.clipped_high + self.tone_stats.clipped_low,
             clp = self.tone_stats.clipped_percent(),
             int = self.intent,
@@ -272,7 +271,7 @@ pub fn render_with_tone(
 /// Each band of `scene_linear` is copied into one reused band buffer (the source is never
 /// modified and never copied whole), then `row_to_display_linear` converts one row of that
 /// buffer, in place, from scene-linear working-space pixels to display-linear AP1 and
-/// reports what clipped. The phase-1 tone curve and the
+/// reports what clipped. The ACES display transform ([`crate::tone`]) and the
 /// `latent-edit` EditKernel both fit that shape, which is what keeps one Little CMS path
 /// for every output (spec section 10).
 ///
@@ -678,8 +677,12 @@ mod tests {
             mean < 0.75,
             "mean difference between precisions is {mean:.3} levels, too high"
         );
+        // Measured worst case under the v2 ACES transform: 13 (v1's shoulder measured
+        // 12; the RRT/ODT desaturation shifts the cancelling residue by a level on the
+        // most pathological pixels of this worst-case noise input). Same mechanism,
+        // same bound shape, re-measured rather than assumed.
         assert!(
-            worst <= 12,
+            worst <= 13,
             "precisions differ by {worst}/255 somewhere; more than 8-bit quantisation of a \
              cancelling matrix term explains"
         );

@@ -172,7 +172,7 @@ impl RenderReport {
              {decode}\n\
              working space: {ws} ({wsv})\n\
              scene-linear range before tone map: [{lo:.6}, {hi:.6}]\n\
-             {dt}: reference_white {rw:.6} ({rwsrc}) shoulder {sh:.2}\n\
+             {dt}: reference_white {rw:.6} ({rwsrc})\n\
              edits applied: {edits}\n\
              clipped samples: {ch} high, {cl} low ({clp:.4}% of {ts})\n\
              colour managed: intent {intent:?} to {prof} at {prec:?} precision\n\
@@ -198,7 +198,6 @@ impl RenderReport {
             dt = self.display_transform,
             rw = self.tone.reference_white,
             rwsrc = if self.exposure_stats.is_some() { "auto" } else { "fixed" },
-            sh = self.tone.shoulder_start,
             edits = describe_params(&self.edits),
             ch = self.tone_stats.clipped_high,
             cl = self.tone_stats.clipped_low,
@@ -535,9 +534,9 @@ pub fn render_working(
         options.intent,
         options.precision,
     )?;
-    // The edit kernel, the shoulder and the Little CMS transform are fused per band (that
-    // fusion is what avoids a full-size intermediate buffer), so report the combined span
-    // rather than inventing a split that was never measured.
+    // The edit kernel, the ACES display transform and the Little CMS transform are fused
+    // per band (that fusion is what avoids a full-size intermediate buffer), so report
+    // the combined span rather than inventing a split that was never measured.
     timings.tone_map = t.elapsed();
     timings.colour_manage = Duration::ZERO;
     timings.total = timings.sum();
@@ -574,10 +573,10 @@ pub fn render_working(
 /// display-referred 8-bit RGB through Little CMS.
 ///
 /// This is the desktop's one edit renderer (decision 0005, point 2): crop, then
-/// [`latent_edit::EditKernel`] (white balance, exposure, contrast, saturation and the shared
-/// phase-1 shoulder, the same code the phone runs), then the Little CMS display or output
-/// profile transform, band by band. Exposure 0 means the auto reference white measured on
-/// the **full** frame before cropping, as on the phone.
+/// [`latent_edit::EditKernel`] (white balance, exposure, contrast, saturation and the
+/// shared ACES display transform, the same code the phone runs), then the Little CMS
+/// display or output profile transform, band by band. Exposure 0 means the auto
+/// reference white measured on the **full** frame before cropping, as on the phone.
 pub fn render_scene_with_edits(
     image: &ImageRgbF32,
     display: &DisplayProfile,
@@ -810,10 +809,11 @@ mod tests {
     }
 
     #[test]
-    fn identity_edits_render_like_the_phase1_display_path() {
-        // With neutral latent-edit/v1 parameters the EditKernel reduces to the phase-1
-        // exposure gain and shoulder, so the one desktop renderer must agree with the
-        // phase-1 composed path (`render_to_display`) to within a level of f32 rounding.
+    fn identity_edits_render_like_the_composed_display_path() {
+        // With neutral latent-edit/v1 parameters the EditKernel reduces to the shared
+        // exposure gain and ACES display transform, so the one desktop renderer must
+        // agree with the composed path (`render_to_display`) to within a level of f32
+        // rounding.
         let scene = {
             let mut img = ImageRgbF32::new(16, 16);
             for (i, px) in img.data_mut().chunks_exact_mut(3).enumerate() {
@@ -824,7 +824,7 @@ mod tests {
         };
         let display = DisplayProfile::srgb_fallback();
         for precision in [DisplayPrecision::Display8, DisplayPrecision::High] {
-            let phase1 = latent_color::display::render_to_display(
+            let composed = latent_color::display::render_to_display(
                 &scene,
                 &display,
                 ExposureMode::Auto,
@@ -842,7 +842,7 @@ mod tests {
                 precision,
             )
             .unwrap();
-            let worst = phase1
+            let worst = composed
                 .image
                 .data()
                 .iter()
@@ -851,7 +851,7 @@ mod tests {
                 .max()
                 .unwrap();
             assert!(worst <= 1, "{precision:?}: worst difference {worst} levels");
-            assert_eq!(phase1.tone.reference_white, v1.tone.reference_white);
+            assert_eq!(composed.tone.reference_white, v1.tone.reference_white);
         }
     }
 

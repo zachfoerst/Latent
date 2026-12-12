@@ -10,15 +10,16 @@
 //!    place.
 //! 2. **How much of it is "white"?** [`exposure`] derives a reference white from the
 //!    image's luminance distribution.
-//! 3. **How does scene light become display light?** [`tone`] maps scene-referred to
-//!    display-referred; [`cms`] then colour-manages that to the actual display profile
-//!    through Little CMS. Those two stages are separate on purpose — ACEScg is not a
-//!    display profile, and pretending otherwise is exactly the kind of faking the
-//!    specification forbids.
+//! 3. **How does scene light become display light?** [`aces`] ports the Academy's RRT
+//!    and ODT front end; [`tone`] applies the exposure gain and runs it per pixel;
+//!    [`cms`] then colour-manages that to the actual display profile through Little CMS.
+//!    Those stages are separate on purpose — ACEScg is not a display profile, and
+//!    pretending otherwise is exactly the kind of faking the specification forbids.
 
 #![deny(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod aces;
 #[cfg(feature = "lcms")]
 pub mod cms;
 #[cfg(feature = "lcms")]
@@ -28,6 +29,7 @@ pub mod matrix;
 pub mod spaces;
 pub mod tone;
 
+pub use aces::{segmented_spline_c5_fwd, segmented_spline_c9_fwd, AcesRrtOdt};
 #[cfg(feature = "lcms")]
 pub use cms::{lcms_version, srgb_profile_bytes, working_space_profile, IccProfile, PixelFormat, ProfileSource, RenderIntent, Transform};
 #[cfg(feature = "lcms")]

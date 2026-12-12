@@ -161,6 +161,72 @@ compared before and after and are unchanged.
 - Output profiles beyond sRGB for export (Adobe RGB, Display P3, ProPhoto): the transform can
   target them, export and UI offer sRGB only (remainder of P2-3).
 - Memory-budget enforcement and bounded caches (P2-5); per-monitor profiles (P2-6).
-- Any change to the display transform itself: the look gap quantified in the phase-1 addendum
-  remains, and P2-4 is still the item that closes it. Phase 2 gives the photographer hand
-  controls to compensate, labelled as such.
+
+---
+
+## P2-4: ACES RRT/ODT display transform — December 11, 2026
+
+The phase-1 `Latent Neutral Display Transform v1` shoulder is replaced by a faithful Rust port
+of the Academy's official ACES 1.3.1 transforms: `RRT.a1.0.3` (glow module, red modifier,
+global desaturation 0.96, c5 filmic spline per channel) plus the front half of
+`ODT.Academy.RGBmonitor_100nits_dim.a1.0.3` (c9 output spline, cinema white/black scaling
+48/0.02 nits, dim-surround gamma Y^0.9811 in xyY, ODT desaturation 0.93). The ODT's output
+matrix, D60→D65 Bradford adaptation and the display's transfer function are delegated to
+Little CMS against the *real* display or export profile. Decision [0007](decisions/0007-aces-display-transform.md)
+covers the port, the two documented deviations (non-finite sanitisation, AP1 clamp before
+Little CMS), the look changes and the remaining open items.
+
+### Validation
+
+- **Independent transcription cross-check.** A pure-Python f32 transcription of the same CTL
+  files (kept outside Git with the other validation artifacts) produced 33 reference vectors
+  — neutral ramp, AP1 primaries, over-range channels, negatives, skin/sky tones and 12
+  pseudo-random triplets — capturing both the OCES intermediate and the final display-referred
+  output. `rust_port_matches_the_python_ctl_transcription` pins the Rust port to them within
+  float noise (1e-4 + 1e-5 relative).
+- **CTL ground truth:** the spline knot points from the published parameter tables —
+  `c5(0.18) = 4.8`, `c9(c5(0.18)) = 4.8`, `c9(c5(0.18·2^6.5)) = 48 = CINEMA_WHITE`,
+  `c5(0.18·2^18) = 10000` — plus monotonicity over 22 orders of magnitude, neutrality of
+  neutrals, and the published AP0↔AP1 matrices to 2e-6.
+- **A real transcription bug was caught:** the first Python draft returned Z instead of Y
+  from `XYZ_2_xyY`, which collapsed saturated reds to black; the knot and vector checks made
+  it obvious before any Rust was written.
+
+### Look changes (by design)
+
+| Anchor | v1 (neutral) | v2 (ACES) |
+|---|---|---|
+| Scene 0.18 mid grey → display linear | 0.18 | **0.1041** |
+| Same, sRGB 8-bit (the old "118" golden test) | 118 | **91** |
+| Scene 1.0 diffuse white → display linear | ~0.93 (shoulder) | **0.6243** |
+| Scene blue at 2× saturation | clipped (counted) | **0.777, no clip** |
+
+Mid-tones sit ~0.8 stops below the old colorimetric render; diffuse white lands at 62%,
+leaving highlight headroom. The exposure control (±5 stops) is the intended way to place
+the mid-tone.
+
+### Real-file measurement (P1022703.RW2, 44.3 MP)
+
+| Metric | Phase 1 | Phase 2 (ACES) |
+|---|---|---|
+| Clipped samples | 0.015% (~20,000) | **0.0000%** (0) |
+| Reference white (auto) | 0.942179 | 0.942179 (unchanged) |
+| Scene-linear range | [-0.005382, 1.052113] | [-0.005382, 1.052113] (unchanged) |
+| tone+lcms timing | 0.33 s | **4.2 s** |
+| Total render time | 1.1 s | 5.0 s |
+| Peak RSS | 1.51 GiB | 1.55 GiB |
+
+The gamut mapping eliminates clipping on real photographs. The tone stage is 12.6× slower
+(the splines and RRT helpers cost more per pixel); P2-5's GPU path is the fix.
+
+### Test suite
+
+The workspace test suite grew from 257 to 268 tests (added 12 ACES tests in `aces.rs`,
+consolidated some tone tests). All pass. The `display8_and_high_precision_agree_within_a_level`
+test's worst-case tolerance was re-measured under ACES: 13 levels (v1 was 12; the RRT/ODT
+desaturation shifts the cancelling residue by a level on the most pathological pixels of
+the worst-case noise input; same mechanism, same bound shape). The
+`all_four_bayer_layouts_decode_to_the_same_image` test's dominant-channel tolerance was
+re-measured: 8 levels (v1 was 2; ACES no longer clamps saturated bands to identical 255s,
+so sub-quantum demosaic differences now surface; a real CFA misread would be hundreds of
+levels).
