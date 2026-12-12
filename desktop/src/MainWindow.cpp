@@ -3,6 +3,7 @@
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -155,8 +156,59 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
 
 void MainWindow::buildUi() {
     auto *central = new QWidget(this);
-    auto *layout = new QHBoxLayout(central);
-    layout->setContentsMargins(0, 0, 0, 0);
+    auto *mainLayout = new QVBoxLayout(central);
+    mainLayout->setContentsMargins(0, 0, 0, 0);
+    mainLayout->setSpacing(0);
+
+    // Filter bar
+    auto *filterBar = new QWidget(central);
+    filterBar->setStyleSheet(QStringLiteral("background: #2a2c30; border-bottom: 1px solid #3a3c40;"));
+    auto *filterLayout = new QHBoxLayout(filterBar);
+    filterLayout->setContentsMargins(8, 4, 8, 4);
+    filterLayout->setSpacing(8);
+
+    filterLayout->addWidget(new QLabel(QStringLiteral("Sort:"), filterBar));
+    m_sortCombo = new QComboBox(filterBar);
+    m_sortCombo->addItem(QStringLiteral("Capture date ↓"), LATENT_SORT_CAPTURE_DESC);
+    m_sortCombo->addItem(QStringLiteral("Capture date ↑"), LATENT_SORT_CAPTURE_ASC);
+    m_sortCombo->addItem(QStringLiteral("File name"), LATENT_SORT_FILE_NAME);
+    m_sortCombo->addItem(QStringLiteral("Import order"), LATENT_SORT_IMPORT_ORDER);
+    m_sortCombo->addItem(QStringLiteral("Camera"), LATENT_SORT_CAMERA);
+    m_sortCombo->addItem(QStringLiteral("Rating ↓"), LATENT_SORT_RATING_DESC);
+    m_sortCombo->addItem(QStringLiteral("Rating ↑"), LATENT_SORT_RATING_ASC);
+    m_sortCombo->addItem(QStringLiteral("Label"), LATENT_SORT_COLOR_LABEL);
+    filterLayout->addWidget(m_sortCombo);
+
+    filterLayout->addSpacing(12);
+    filterLayout->addWidget(new QLabel(QStringLiteral("Rating ≥"), filterBar));
+    m_ratingFilter = new QComboBox(filterBar);
+    m_ratingFilter->addItem(QStringLiteral("Any"), 0);
+    m_ratingFilter->addItem(QStringLiteral("1 ★"), 1);
+    m_ratingFilter->addItem(QStringLiteral("2 ★"), 2);
+    m_ratingFilter->addItem(QStringLiteral("3 ★"), 3);
+    m_ratingFilter->addItem(QStringLiteral("4 ★"), 4);
+    m_ratingFilter->addItem(QStringLiteral("5 ★"), 5);
+    filterLayout->addWidget(m_ratingFilter);
+
+    filterLayout->addSpacing(12);
+    filterLayout->addWidget(new QLabel(QStringLiteral("Label:"), filterBar));
+    m_labelFilter = new QComboBox(filterBar);
+    m_labelFilter->addItem(QStringLiteral("Any"), 0);
+    m_labelFilter->addItem(QStringLiteral("None"), -1);
+    m_labelFilter->addItem(QStringLiteral("Red"), 1);
+    m_labelFilter->addItem(QStringLiteral("Orange"), 2);
+    m_labelFilter->addItem(QStringLiteral("Yellow"), 3);
+    m_labelFilter->addItem(QStringLiteral("Green"), 4);
+    m_labelFilter->addItem(QStringLiteral("Blue"), 5);
+    filterLayout->addWidget(m_labelFilter);
+
+    filterLayout->addSpacing(12);
+    m_hideRejectedCheck = new QCheckBox(QStringLiteral("Hide rejected"), filterBar);
+    filterLayout->addWidget(m_hideRejectedCheck);
+
+    filterLayout->addStretch();
+
+    mainLayout->addWidget(filterBar);
 
     auto *splitter = new QSplitter(Qt::Horizontal, central);
 
@@ -180,7 +232,7 @@ void MainWindow::buildUi() {
     splitter->setStretchFactor(1, 1);
     splitter->setSizes({320, 900});
 
-    layout->addWidget(splitter);
+    mainLayout->addWidget(splitter, 1);
     setCentralWidget(central);
 
     m_report = new QPlainTextEdit(this);
@@ -234,6 +286,12 @@ void MainWindow::buildUi() {
         m_view->setCropMode(false);
         m_panel->setCropModeChecked(false);
     });
+
+    // Filter bar signals
+    connect(m_sortCombo, &QComboBox::currentIndexChanged, this, &MainWindow::reloadGrid);
+    connect(m_ratingFilter, &QComboBox::currentIndexChanged, this, &MainWindow::reloadGrid);
+    connect(m_labelFilter, &QComboBox::currentIndexChanged, this, &MainWindow::reloadGrid);
+    connect(m_hideRejectedCheck, &QCheckBox::toggled, this, &MainWindow::reloadGrid);
 }
 
 void MainWindow::buildActions() {
@@ -305,7 +363,26 @@ void MainWindow::buildActions() {
 }
 
 void MainWindow::reloadGrid() {
-    m_model->reload(&m_core, LATENT_SORT_FILE_NAME);
+    int sort = m_sortCombo ? m_sortCombo->currentData().toInt() : LATENT_SORT_FILE_NAME;
+    LatentPhotoFilter filter{};
+    if (m_ratingFilter && m_ratingFilter->currentData().toInt() > 0) {
+        filter.has_min_rating = 1;
+        filter.min_rating = m_ratingFilter->currentData().toInt();
+    }
+    if (m_labelFilter) {
+        int labelData = m_labelFilter->currentData().toInt();
+        if (labelData == -1) {
+            filter.has_color_label = 1;
+            filter.color_label = 0;
+        } else if (labelData > 0) {
+            filter.has_color_label = 1;
+            filter.color_label = labelData;
+        }
+    }
+    if (m_hideRejectedCheck && m_hideRejectedCheck->isChecked()) {
+        filter.exclude_rejected = 1;
+    }
+    m_model->reload(&m_core, sort, filter);
     const int count = m_model->rowCount();
     setStatus(QStringLiteral("Catalog: %1 · %2 photo(s) · display: %3")
                   .arg(m_catalogPath)

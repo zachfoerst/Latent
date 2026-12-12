@@ -118,6 +118,7 @@ public:
     QString displayProfileLabel() const;
 
     QVector<PhotoEntry> photos(int sort) const;
+    QVector<PhotoEntry> photosFiltered(int sort, const LatentPhotoFilter &filter) const;
     bool importFolder(const QString &dir, bool verifyDecode, ImportResult *out, QString *error);
     bool thumbnail(const QString &photoId, Thumbnail *out);
     bool render(const QString &photoId, const LatentRenderRequest &request, RenderedImage *out,

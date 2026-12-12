@@ -476,6 +476,21 @@ impl Library {
         Ok(out)
     }
 
+    /// Photos matching the filter, ready for the grid.
+    pub fn photos_filtered(
+        &self,
+        sort: SortOrder,
+        filter: &latent_catalog::PhotoFilter,
+    ) -> Result<Vec<PhotoSummary>> {
+        let records = self.catalog.photos_filtered(sort, filter)?;
+        let mut out = Vec::with_capacity(records.len());
+        for r in &records {
+            let has_preview = self.catalog.preview(&r.photo_id)?.is_some();
+            out.push(PhotoSummary::from_record(r, has_preview));
+        }
+        Ok(out)
+    }
+
     /// Number of photos in the catalog.
     pub fn photo_count(&self) -> Result<usize> {
         self.catalog.photo_count()

@@ -48,6 +48,9 @@ extern "C" {
 #define LATENT_SORT_FILE_NAME 2
 #define LATENT_SORT_IMPORT_ORDER 3
 #define LATENT_SORT_CAMERA 4
+#define LATENT_SORT_RATING_DESC 5
+#define LATENT_SORT_RATING_ASC 6
+#define LATENT_SORT_COLOR_LABEL 7
 
 /* Render intents, matching Little CMS's. */
 #define LATENT_INTENT_RELATIVE_COLORIMETRIC 0
@@ -103,6 +106,21 @@ typedef struct LatentPhotoSummary {
     int32_t color_label;   /* 0 = none, 1-5 = red/orange/yellow/green/blue */
     int32_t pick_flag;     /* -1 = reject, 0 = unflagged, 1 = pick */
 } LatentPhotoSummary;
+
+/* Filter criteria for the photo list. All fields are optional; set the corresponding
+ * `has_*` flag to enable a constraint. Multiple constraints are ANDed together. */
+typedef struct LatentPhotoFilter {
+    int32_t has_min_rating;
+    int32_t min_rating;       /* 0-5; only photos with at least this many stars */
+    int32_t has_color_label;
+    int32_t color_label;      /* 0-5; only photos with exactly this label */
+    int32_t has_pick_flag;
+    int32_t pick_flag;        /* -1, 0, or 1; only photos with this flag */
+    int32_t exclude_rejected; /* non-zero to hide pick_flag == -1 photos */
+    /* Keywords: comma-separated UTF-8 string, or NULL for no keyword filter.
+     * A photo matches if it has *any* of the listed keywords (OR). */
+    const char *any_keyword_csv;
+} LatentPhotoFilter;
 
 /* latent-edit/v1 units (ABI 2): exposure in stops -5..+5; temperature, tint, contrast and
  * saturation -100..+100 (temperature = mireds relative to the as-shot balance, + warmer;
@@ -199,6 +217,7 @@ void latent_import_report_free(void *report);
 
 /* ---- photo list ---- */
 void *latent_library_photos(void *handle, int32_t sort);
+void *latent_library_photos_filtered(void *handle, int32_t sort, const LatentPhotoFilter *filter);
 int32_t latent_photo_list_count(void *list);
 int32_t latent_photo_list_at(void *list, int32_t index, LatentPhotoSummary *out);
 void latent_photo_list_free(void *list);

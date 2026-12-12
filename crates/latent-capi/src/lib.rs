@@ -546,6 +546,12 @@ pub const LATENT_SORT_FILE_NAME: i32 = 2;
 pub const LATENT_SORT_IMPORT_ORDER: i32 = 3;
 /// Camera, then capture date.
 pub const LATENT_SORT_CAMERA: i32 = 4;
+/// Highest rating first; unrated last.
+pub const LATENT_SORT_RATING_DESC: i32 = 5;
+/// Lowest rating first; unrated first.
+pub const LATENT_SORT_RATING_ASC: i32 = 6;
+/// Colour label, then capture date.
+pub const LATENT_SORT_COLOR_LABEL: i32 = 7;
 
 fn sort_order(code: i32) -> Result<SortOrder, String> {
     Ok(match code {
@@ -554,6 +560,9 @@ fn sort_order(code: i32) -> Result<SortOrder, String> {
         LATENT_SORT_FILE_NAME => SortOrder::FileNameAsc,
         LATENT_SORT_IMPORT_ORDER => SortOrder::ImportOrderAsc,
         LATENT_SORT_CAMERA => SortOrder::CameraAsc,
+        LATENT_SORT_RATING_DESC => SortOrder::RatingDesc,
+        LATENT_SORT_RATING_ASC => SortOrder::RatingAsc,
+        LATENT_SORT_COLOR_LABEL => SortOrder::ColorLabelAsc,
         other => return Err(format!("unknown sort order {other}")),
     })
 }
@@ -603,6 +612,63 @@ pub unsafe extern "C" fn latent_library_photos(
     let result = guard("latent_library_photos", || {
         let lib = as_library(handle)?.library_ref()?;
         let photos = lib.photos(sort_order(sort)?).map_err(|e| e.to_string())?;
+        Ok(Box::new(PhotoListHandle { photos }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Filter criteria for the photo list.
+#[repr(C)]
+pub struct LatentPhotoFilter {
+    pub has_min_rating: i32,
+    pub min_rating: i32,
+    pub has_color_label: i32,
+    pub color_label: i32,
+    pub has_pick_flag: i32,
+    pub pick_flag: i32,
+    pub exclude_rejected: i32,
+    pub any_keyword_csv: *const c_char,
+}
+
+/// Snapshot the photo list with filter criteria. Returns an opaque handle, or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_photos_filtered(
+    handle: *mut c_void,
+    sort: i32,
+    filter: *const LatentPhotoFilter,
+) -> *mut c_void {
+    let result = guard("latent_library_photos_filtered", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let sort = sort_order(sort)?;
+        let filter = if filter.is_null() {
+            latent_catalog::PhotoFilter::default()
+        } else {
+            let f = &*filter;
+            let mut pf = latent_catalog::PhotoFilter::default();
+            if f.has_min_rating != 0 {
+                pf.min_rating = Some(f.min_rating as u8);
+            }
+            if f.has_color_label != 0 {
+                pf.color_label = Some(f.color_label as u8);
+            }
+            if f.has_pick_flag != 0 {
+                pf.pick_flag = Some(f.pick_flag as i8);
+            }
+            pf.exclude_rejected = f.exclude_rejected != 0;
+            if !f.any_keyword_csv.is_null() {
+                let csv = cstr_to_str(f.any_keyword_csv)?;
+                pf.any_keyword = csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            pf
+        };
+        let photos = lib.photos_filtered(sort, &filter).map_err(|e| e.to_string())?;
         Ok(Box::new(PhotoListHandle { photos }))
     });
     match result {

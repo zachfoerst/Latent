@@ -269,6 +269,12 @@ pub enum SortOrder {
     ImportOrderAsc,
     /// Camera model, then capture date.
     CameraAsc,
+    /// Highest rating first; unrated (0) sorts last.
+    RatingDesc,
+    /// Lowest rating first; unrated (0) sorts first.
+    RatingAsc,
+    /// Colour label, then capture date.
+    ColorLabelAsc,
 }
 
 impl SortOrder {
@@ -285,7 +291,43 @@ impl SortOrder {
             SortOrder::CameraAsc => {
                 "ORDER BY model ASC, (captured_at_unix IS NULL), captured_at_unix ASC"
             }
+            SortOrder::RatingDesc => {
+                "ORDER BY rating DESC, (captured_at_unix IS NULL), captured_at_unix DESC"
+            }
+            SortOrder::RatingAsc => {
+                "ORDER BY rating ASC, (captured_at_unix IS NULL), captured_at_unix DESC"
+            }
+            SortOrder::ColorLabelAsc => {
+                "ORDER BY color_label ASC, (captured_at_unix IS NULL), captured_at_unix DESC"
+            }
         }
+    }
+}
+
+/// Criteria for filtering the photo list. All fields are optional; `None` means "no
+/// constraint on this axis". Multiple constraints are ANDed together.
+#[derive(Clone, Debug, Default)]
+pub struct PhotoFilter {
+    /// Only photos with at least this many stars.
+    pub min_rating: Option<u8>,
+    /// Only photos with exactly this colour label (0 = none).
+    pub color_label: Option<u8>,
+    /// Only photos with this pick flag (-1, 0, or 1).
+    pub pick_flag: Option<i8>,
+    /// Only photos that have at least one of these keywords (case-insensitive).
+    pub any_keyword: Vec<String>,
+    /// If true, photos with pick_flag = -1 (reject) are excluded.
+    pub exclude_rejected: bool,
+}
+
+impl PhotoFilter {
+    /// True when no constraints are set — equivalent to "show everything".
+    pub fn is_empty(&self) -> bool {
+        self.min_rating.is_none()
+            && self.color_label.is_none()
+            && self.pick_flag.is_none()
+            && self.any_keyword.is_empty()
+            && !self.exclude_rejected
     }
 }
 
@@ -704,6 +746,84 @@ impl Catalog {
         );
         let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite)?;
         let rows = stmt.query_map([], row_to_photo).map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    /// Photos matching the filter, in the given order.
+    ///
+    /// When the filter is empty this is equivalent to [`Catalog::photos`]. Keyword
+    /// filtering joins against the `photo_keywords` table; multiple keywords are ORed
+    /// (a photo matches if it has *any* of them).
+    pub fn photos_filtered(&self, sort: SortOrder, filter: &PhotoFilter) -> Result<Vec<PhotoRecord>> {
+        let mut where_clauses: Vec<String> = Vec::new();
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+
+        if let Some(min) = filter.min_rating {
+            where_clauses.push(format!("rating >= ?{}", params.len() + 1));
+            params.push(Box::new(min as i64));
+        }
+        if let Some(label) = filter.color_label {
+            where_clauses.push(format!("color_label = ?{}", params.len() + 1));
+            params.push(Box::new(label as i64));
+        }
+        if let Some(flag) = filter.pick_flag {
+            where_clauses.push(format!("pick_flag = ?{}", params.len() + 1));
+            params.push(Box::new(flag as i64));
+        }
+        if filter.exclude_rejected {
+            where_clauses.push("pick_flag != -1".to_string());
+        }
+        let need_keyword_join = !filter.any_keyword.is_empty();
+        let keyword_clause = if need_keyword_join {
+            let placeholders: Vec<String> = filter
+                .any_keyword
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("?{}", params.len() + i + 1))
+                .collect();
+            for kw in &filter.any_keyword {
+                params.push(Box::new(kw.to_lowercase()));
+            }
+            format!(
+                "photo_id IN (SELECT pk.photo_id FROM photo_keywords pk \
+                 JOIN keywords k ON pk.keyword_id = k.keyword_id \
+                 WHERE k.normalized_name IN ({}))",
+                placeholders.join(", ")
+            )
+        } else {
+            String::new()
+        };
+        if need_keyword_join {
+            where_clauses.push(keyword_clause);
+        }
+
+        let where_sql = if where_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_clauses.join(" AND "))
+        };
+
+        let sql = format!(
+            "SELECT photo_id, content_hash, file_path, file_name, file_size, file_mtime_unix,
+                    import_mode, imported_at_unix, online, last_checked_unix,
+                    make, model, normalized_make, normalized_model, software, lens,
+                    iso_speed, shutter_seconds, aperture, focal_length_mm, captured_at_unix,
+                    width, height, raw_width, raw_height, colors, raw_bits, black_level,
+                    white_level, data_maximum, flip, dng_version, decoder, filters,
+                    colour_order, raw_count, is_foveon, cam_xyz, engine_version,
+                    rating, color_label, pick_flag
+               FROM photos {} {}",
+            where_sql,
+            sort.sql()
+        );
+
+        let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite)?;
+        let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt.query_map(param_refs.as_slice(), row_to_photo).map_err(map_sqlite)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(map_sqlite)?);
@@ -1817,6 +1937,106 @@ mod tests {
             vec!["b.dng", "c.dng", "a.dng"],
             "A-camera first (capture time before unknown), then B-camera"
         );
+    }
+
+    #[test]
+    fn filtering_by_rating_label_and_pick_flag() {
+        let mut t = TempCatalog::memory("filter");
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let hash = ContentHash::from_hex(format!("{:0>64}", i));
+            let ImportDecision::Inserted(id) = t
+                .catalog
+                .insert_photo(&input(Path::new(&format!("/{}.dng", i)), &hash, &meta("A")))
+                .unwrap()
+            else {
+                panic!("expected insert");
+            };
+            ids.push(id);
+        }
+        // Set up varied metadata
+        t.catalog.set_rating(&ids[0], 5).unwrap();
+        t.catalog.set_rating(&ids[1], 3).unwrap();
+        t.catalog.set_rating(&ids[2], 1).unwrap();
+        t.catalog.set_color_label(&ids[0], 2).unwrap(); // orange
+        t.catalog.set_color_label(&ids[3], 4).unwrap(); // green
+        t.catalog.set_pick_flag(&ids[4], -1).unwrap(); // reject
+        t.catalog.set_pick_flag(&ids[1], 1).unwrap(); // pick
+
+        // Filter by min rating
+        let f = PhotoFilter { min_rating: Some(3), ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::RatingDesc, &f).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].rating, 5);
+        assert_eq!(result[1].rating, 3);
+
+        // Filter by color label
+        let f = PhotoFilter { color_label: Some(2), ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].file_name, "0.dng");
+
+        // Filter by pick flag
+        let f = PhotoFilter { pick_flag: Some(1), ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].file_name, "1.dng");
+
+        // Exclude rejected
+        let f = PhotoFilter { exclude_rejected: true, ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 4);
+        assert!(result.iter().all(|p| p.pick_flag != -1));
+
+        // Combined filters
+        let f = PhotoFilter { min_rating: Some(1), exclude_rejected: true, ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::RatingDesc, &f).unwrap();
+        assert_eq!(result.len(), 3); // ids[0], ids[1], ids[2] — not ids[3] (unrated) or ids[4] (rejected)
+
+        // Empty filter returns all
+        let f = PhotoFilter::default();
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 5);
+    }
+
+    #[test]
+    fn filtering_by_keywords() {
+        let mut t = TempCatalog::memory("filter-kw");
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let hash = ContentHash::from_hex(format!("{:0>64}", i));
+            let ImportDecision::Inserted(id) = t
+                .catalog
+                .insert_photo(&input(Path::new(&format!("/{}.dng", i)), &hash, &meta("A")))
+                .unwrap()
+            else {
+                panic!("expected insert");
+            };
+            ids.push(id);
+        }
+        t.catalog.add_keyword(&ids[0], "landscape").unwrap();
+        t.catalog.add_keyword(&ids[0], "sunset").unwrap();
+        t.catalog.add_keyword(&ids[1], "portrait").unwrap();
+        t.catalog.add_keyword(&ids[2], "landscape").unwrap();
+
+        // Filter by single keyword
+        let f = PhotoFilter { any_keyword: vec!["landscape".to_string()], ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].file_name, "0.dng");
+        assert_eq!(result[1].file_name, "2.dng");
+
+        // Filter by multiple keywords (OR)
+        let f = PhotoFilter { any_keyword: vec!["sunset".to_string(), "portrait".to_string()], ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].file_name, "0.dng");
+        assert_eq!(result[1].file_name, "1.dng");
+
+        // Case-insensitive
+        let f = PhotoFilter { any_keyword: vec!["LANDSCAPE".to_string()], ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 2);
     }
 
     #[test]

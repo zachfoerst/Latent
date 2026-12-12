@@ -11,6 +11,8 @@
 
 #include "LatentCore.h"
 
+class QCheckBox;
+class QComboBox;
 class QDockWidget;
 class QLabel;
 class QListView;
@@ -88,6 +90,11 @@ private:
     QLabel *m_statusLabel = nullptr;
     QLabel *m_zoomLabel = nullptr;
     QTimer *m_previewDebounce = nullptr;
+
+    QComboBox *m_sortCombo = nullptr;
+    QComboBox *m_ratingFilter = nullptr;
+    QComboBox *m_labelFilter = nullptr;
+    QCheckBox *m_hideRejectedCheck = nullptr;
 
     QFutureWatcher<RenderedImage> *m_watcher = nullptr;
     QString m_activePhotoId;

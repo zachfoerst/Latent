@@ -119,8 +119,31 @@ QString Core::displayProfileLabel() const {
 }
 
 QVector<PhotoEntry> Core::photos(int sort) const {
+    LatentPhotoFilter filter{};
+    return photosFiltered(sort, filter);
+}
+
+static void readSummary(const LatentPhotoSummary &s, PhotoEntry &e) {
+    e.id = fromFixed(s.photo_id, sizeof(s.photo_id));
+    e.fileName = fromFixed(s.file_name, sizeof(s.file_name));
+    e.path = fromFixed(s.path, sizeof(s.path));
+    e.camera = fromFixed(s.camera, sizeof(s.camera));
+    e.capturedAtUnix = s.captured_at_unix;
+    e.hasCapturedAt = s.has_captured_at != 0;
+    e.width = s.width;
+    e.height = s.height;
+    e.megapixels = s.megapixels;
+    e.online = s.online != 0;
+    e.hasPreview = s.has_preview != 0;
+    e.rawBits = s.raw_bits;
+    e.rating = s.rating;
+    e.colorLabel = s.color_label;
+    e.pickFlag = s.pick_flag;
+}
+
+QVector<PhotoEntry> Core::photosFiltered(int sort, const LatentPhotoFilter &filter) const {
     QVector<PhotoEntry> out;
-    ListHandle list(latent_library_photos(m_handle.get(), sort));
+    ListHandle list(latent_library_photos_filtered(m_handle.get(), sort, &filter));
     if (!list) {
         return out;
     }
@@ -132,21 +155,7 @@ QVector<PhotoEntry> Core::photos(int sort) const {
             continue;
         }
         PhotoEntry e;
-        e.id = fromFixed(s.photo_id, sizeof(s.photo_id));
-        e.fileName = fromFixed(s.file_name, sizeof(s.file_name));
-        e.path = fromFixed(s.path, sizeof(s.path));
-        e.camera = fromFixed(s.camera, sizeof(s.camera));
-        e.capturedAtUnix = s.captured_at_unix;
-        e.hasCapturedAt = s.has_captured_at != 0;
-        e.width = s.width;
-        e.height = s.height;
-        e.megapixels = s.megapixels;
-        e.online = s.online != 0;
-        e.hasPreview = s.has_preview != 0;
-        e.rawBits = s.raw_bits;
-        e.rating = s.rating;
-        e.colorLabel = s.color_label;
-        e.pickFlag = s.pick_flag;
+        readSummary(s, e);
         out.append(e);
     }
     return out;

@@ -38,7 +38,7 @@ public:
     explicit PhotoListModel(QObject *parent = nullptr);
 
     /// Re-read the photo list from the core and (re)load thumbnails.
-    void reload(Core *core, int sort);
+    void reload(Core *core, int sort, const LatentPhotoFilter &filter = {});
 
     int rowCount(const QModelIndex &parent = QModelIndex()) const override;
     QVariant data(const QModelIndex &index, int role) const override;
