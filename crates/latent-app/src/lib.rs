@@ -339,6 +339,8 @@ pub struct RenderRequest {
     /// stored", which is what the detail view wants; the editing panel passes an explicit
     /// state so a slider drag does not write to the catalog on every tick.
     pub edits_override: Option<EditParams>,
+    /// Rendering backend: CPU or GPU.
+    pub mode: latent_render::RenderMode,
 }
 
 impl Default for RenderRequest {
@@ -350,6 +352,7 @@ impl Default for RenderRequest {
             intent: RenderIntent::default(),
             precision: DisplayPrecision::default(),
             edits_override: None,
+            mode: latent_render::RenderMode::default(),
         }
     }
 }
@@ -376,7 +379,8 @@ impl RenderRequest {
             exposure_stops: self.exposure_stops,
             intent: self.intent,
             precision: self.precision,
-            edits: EditParams::default(),
+            edits: self.edits_override.clone().unwrap_or_default(),
+            mode: self.mode,
         }
     }
 }

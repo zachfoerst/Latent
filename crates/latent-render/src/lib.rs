@@ -48,6 +48,16 @@ use latent_edit::{EditKernel, EditParams};
 use latent_core::meta::{PreviewKind, SourceMetadata};
 use latent_raw::{DecodeReport, DecodedRaw, RawFile};
 
+/// Rendering backend selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RenderMode {
+    /// CPU-only rendering (baseline, always available).
+    #[default]
+    Cpu,
+    /// GPU-accelerated rendering with CPU fallback.
+    Gpu,
+}
+
 // Re-exported so callers can configure a decode and query the decoder without depending on
 // latent-raw directly. `pub use` also brings the names into this module's scope.
 pub use latent_raw::{
@@ -241,6 +251,8 @@ pub struct RenderOptions {
     /// The `latent-edit/v1` parameters to apply. Neutral by default, so a render with no
     /// edits and a render with identity edits are literally the same code path.
     pub edits: EditParams,
+    /// Rendering backend: CPU or GPU.
+    pub mode: RenderMode,
 }
 
 impl Default for RenderOptions {
@@ -252,6 +264,7 @@ impl Default for RenderOptions {
             intent: RenderIntent::default(),
             precision: DisplayPrecision::default(),
             edits: EditParams::default(),
+            mode: RenderMode::default(),
         }
     }
 }
@@ -527,14 +540,37 @@ pub fn render_working(
 
     let mut timings = working.timings;
     let t = Instant::now();
-    let output = render_scene_with_edits(
-        &working.image,
-        display,
-        &params,
-        options.exposure_mode,
-        options.intent,
-        options.precision,
-    )?;
+    
+    let output = match options.mode {
+        RenderMode::Gpu => {
+            // Try GPU rendering, fall back to CPU on failure
+            match try_gpu_render(&working.image, display, &params, options.exposure_mode, options.intent, options.precision) {
+                Ok(out) => out,
+                Err(_) => {
+                    // Fall back to CPU
+                    render_scene_with_edits(
+                        &working.image,
+                        display,
+                        &params,
+                        options.exposure_mode,
+                        options.intent,
+                        options.precision,
+                    )?
+                }
+            }
+        }
+        RenderMode::Cpu => {
+            render_scene_with_edits(
+                &working.image,
+                display,
+                &params,
+                options.exposure_mode,
+                options.intent,
+                options.precision,
+            )?
+        }
+    };
+    
     // The edit kernel, the ACES display transform and the Little CMS transform are fused
     // per band (that fusion is what avoids a full-size intermediate buffer), so report
     // the combined span rather than inventing a split that was never measured.
@@ -637,6 +673,29 @@ pub fn render_scene_with_edits(
         intent_note: display.intent_note(),
         precision,
         working_space_version: WORKING_SPACE_VERSION,
+    })
+}
+
+/// Try to render using GPU acceleration. Returns an error if GPU is unavailable or fails.
+fn try_gpu_render(
+    image: &ImageRgbF32,
+    display: &DisplayProfile,
+    params: &EditParams,
+    exposure_mode: ExposureMode,
+    intent: RenderIntent,
+    precision: DisplayPrecision,
+) -> Result<DisplayOutput> {
+    use crate::gpu::GpuRenderContext;
+    
+    // Create a tokio runtime for async GPU initialization
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::Gpu(format!("failed to create tokio runtime: {}", e)))?;
+    
+    rt.block_on(async {
+        let mut gpu_ctx = GpuRenderContext::new();
+        gpu_ctx.render_scene_with_edits(image, display, params, exposure_mode, intent, precision).await
     })
 }
 

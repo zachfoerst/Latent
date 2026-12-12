@@ -979,6 +979,7 @@ dependencies = [
  "latent-edit",
  "latent-gpu",
  "latent-raw",
+ "tokio",
 ]
 
 [[package]]

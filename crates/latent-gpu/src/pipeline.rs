@@ -6,6 +6,13 @@ use wgpu::util::DeviceExt;
 use crate::context::{GpuContext, GpuError};
 use crate::shaders;
 
+/// Maximum buffer binding size for GPU operations (128 MB, wgpu limit).
+const MAX_BUFFER_BINDING_SIZE: u64 = 128 * 1024 * 1024;
+
+/// Maximum pixels per tile (conservative limit to stay within dispatch workgroup count).
+/// 65535 workgroups * 64 threads = ~4M pixels max, but we use 2M for safety.
+const MAX_PIXELS_PER_TILE: usize = 2_000_000;
+
 /// GPU-accelerated renderer for the ACES display transform.
 pub struct GpuRenderer {
     context: Arc<GpuContext>,
@@ -152,12 +159,63 @@ impl GpuRenderer {
     ///
     /// # Arguments
     /// * `input` - Scene-linear AP1 f32 RGB data (3 floats per pixel)
+    /// * `width` - Image width in pixels
+    /// * `height` - Image height in pixels
     /// * `gain` - Exposure gain (2^exposure_stops / reference_white)
     /// * `reference_white` - Reference white for exposure normalization
     ///
     /// # Returns
     /// Display-linear AP1 f32 RGB data, clamped to [0, 1]
-    pub fn process_aces(
+    pub fn process_aces_tiled(
+        &self,
+        input: &[f32],
+        width: u32,
+        height: u32,
+        gain: f32,
+        reference_white: f32,
+    ) -> Result<Vec<f32>, GpuError> {
+        let pixel_count = (width as usize) * (height as usize);
+        if pixel_count == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Calculate tile dimensions
+        let tile_pixels = MAX_PIXELS_PER_TILE.min(pixel_count);
+        let tile_height = (tile_pixels / width as usize).max(1);
+        let tile_width = width as usize;
+
+        let mut output = vec![0.0f32; pixel_count * 3];
+
+        // Process in tiles
+        for y in (0..height as usize).step_by(tile_height) {
+            let tile_h = tile_height.min(height as usize - y);
+            let tile_pixel_count = tile_width * tile_h;
+
+            // Extract tile from input
+            let mut tile_input = Vec::with_capacity(tile_pixel_count * 3);
+            for row in y..y + tile_h {
+                let start = row * width as usize * 3;
+                let end = start + width as usize * 3;
+                tile_input.extend_from_slice(&input[start..end]);
+            }
+
+            // Process tile on GPU
+            let tile_output = self.process_aces_tile(&tile_input, gain, reference_white)?;
+
+            // Copy tile to output
+            for row in y..y + tile_h {
+                let src_start = (row - y) * tile_width * 3;
+                let dst_start = row * width as usize * 3;
+                output[dst_start..dst_start + tile_width * 3]
+                    .copy_from_slice(&tile_output[src_start..src_start + tile_width * 3]);
+            }
+        }
+
+        Ok(output)
+    }
+
+    /// Process a single tile through the ACES transform.
+    fn process_aces_tile(
         &self,
         input: &[f32],
         gain: f32,
@@ -268,8 +326,65 @@ impl GpuRenderer {
         Ok(result)
     }
 
-    /// Encode display-linear AP1 to sRGB 8-bit.
-    pub fn encode_srgb(&self, input: &[f32]) -> Result<Vec<u8>, GpuError> {
+    /// Process an image through the ACES display transform on the GPU (non-tiled version).
+    ///
+    /// # Arguments
+    /// * `input` - Scene-linear AP1 f32 RGB data (3 floats per pixel)
+    /// * `gain` - Exposure gain (2^exposure_stops / reference_white)
+    /// * `reference_white` - Reference white for exposure normalization
+    ///
+    /// # Returns
+    /// Display-linear AP1 f32 RGB data, clamped to [0, 1]
+    pub fn process_aces(
+        &self,
+        input: &[f32],
+        gain: f32,
+        reference_white: f32,
+    ) -> Result<Vec<f32>, GpuError> {
+        // For backwards compatibility, assume square image
+        let pixel_count = input.len() / 3;
+        let width = (pixel_count as f64).sqrt() as u32;
+        let height = pixel_count as u32 / width;
+        self.process_aces_tiled(input, width, height, gain, reference_white)
+    }
+
+    /// Encode display-linear AP1 to sRGB 8-bit (tiled version).
+    pub fn encode_srgb_tiled(&self, input: &[f32], width: u32, height: u32) -> Result<Vec<u8>, GpuError> {
+        let pixel_count = (width as usize) * (height as usize);
+        if pixel_count == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Calculate tile dimensions
+        let tile_pixels = MAX_PIXELS_PER_TILE.min(pixel_count);
+        let tile_height = (tile_pixels / width as usize).max(1);
+        let tile_width = width as usize;
+
+        let mut output = Vec::with_capacity(pixel_count * 3);
+
+        // Process in tiles
+        for y in (0..height as usize).step_by(tile_height) {
+            let tile_h = tile_height.min(height as usize - y);
+            let tile_pixel_count = tile_width * tile_h;
+
+            // Extract tile from input
+            let mut tile_input = Vec::with_capacity(tile_pixel_count * 3);
+            for row in y..y + tile_h {
+                let start = row * width as usize * 3;
+                let end = start + width as usize * 3;
+                tile_input.extend_from_slice(&input[start..end]);
+            }
+
+            // Process tile on GPU
+            let tile_output = self.encode_srgb_tile(&tile_input)?;
+            output.extend_from_slice(&tile_output);
+        }
+
+        Ok(output)
+    }
+
+    /// Encode a single tile to sRGB.
+    fn encode_srgb_tile(&self, input: &[f32]) -> Result<Vec<u8>, GpuError> {
         let pixel_count = input.len() / 3;
         if pixel_count == 0 {
             return Ok(Vec::new());
@@ -364,5 +479,14 @@ impl GpuRenderer {
         }
 
         Ok(result)
+    }
+
+    /// Encode display-linear AP1 to sRGB 8-bit (non-tiled version for backwards compatibility).
+    pub fn encode_srgb(&self, input: &[f32]) -> Result<Vec<u8>, GpuError> {
+        // For backwards compatibility, assume square image
+        let pixel_count = input.len() / 3;
+        let width = (pixel_count as f64).sqrt() as u32;
+        let height = pixel_count as u32 / width;
+        self.encode_srgb_tiled(input, width, height)
     }
 }

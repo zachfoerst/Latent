@@ -1119,6 +1119,11 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
     } else {
         latent_app::DisplayPrecision::Display8
     };
+    let mode = if args.boolean(&["gpu"]) {
+        latent_render::RenderMode::Gpu
+    } else {
+        latent_render::RenderMode::Cpu
+    };
     Ok(RenderRequest {
         precision,
         // `--half` and an explicit `--demosaic` compose: the flag halves the resolution and
@@ -1135,6 +1140,7 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
         exposure_mode,
         intent,
         edits_override: edit_overrides(args)?,
+        mode,
     })
 }
 

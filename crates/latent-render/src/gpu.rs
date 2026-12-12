@@ -135,11 +135,11 @@ impl GpuRenderContext {
         let gain = 2f32.powf(params.exposure) / reference_white.max(1e-4);
         let renderer = self.renderer.as_ref().unwrap();
         let display_linear = renderer
-            .process_aces(&edited, gain, reference_white)
+            .process_aces_tiled(&edited, out_w, out_h, gain, reference_white)
             .map_err(|e| Error::gpu(e))?;
 
         // Encode to sRGB on GPU
-        let srgb_bytes = renderer.encode_srgb(&display_linear).map_err(|e| Error::gpu(e))?;
+        let srgb_bytes = renderer.encode_srgb_tiled(&display_linear, out_w, out_h).map_err(|e| Error::gpu(e))?;
 
         // Convert to ImageRgb8
         let mut out = ImageRgb8::new(out_w, out_h);
