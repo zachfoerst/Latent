@@ -17,6 +17,8 @@ members = [
     "crates/latent-sync",
     "crates/latent-syncd",
     "crates/latent-mobile",
+    # Phase 2 performance: GPU-accelerated rendering.
+    "crates/latent-gpu",
 ]
 
 [workspace.package]
@@ -65,6 +67,10 @@ getrandom = "=0.4.4"
 cc = "=1.13.0"
 pkg-config = "=0.3.34"
 
+# Phase 2 performance: GPU rendering.
+wgpu = "=26.0.1"
+bytemuck = { version = "=1.23.0", features = ["derive"] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -78,3 +84,4 @@ inherits = "release"
 
 [profile.test]
 opt-level = 1
+bytemuck = { version = "1.23", features = ["derive"] }

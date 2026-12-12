@@ -1,0 +1,18 @@
+[package]
+name = "latent-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "GPU-accelerated rendering for Latent: wgpu compute shaders for ACES transform and edit pipeline."
+
+[dependencies]
+latent-core.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+latent-dng-fixture.workspace = true
+tokio = { version = "1", features = ["rt", "macros"] }
