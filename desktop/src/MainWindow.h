@@ -15,6 +15,7 @@ class QCheckBox;
 class QComboBox;
 class QDockWidget;
 class QLabel;
+class QLineEdit;
 class QListView;
 class QPlainTextEdit;
 class QTimer;
@@ -91,10 +92,12 @@ private:
     QLabel *m_zoomLabel = nullptr;
     QTimer *m_previewDebounce = nullptr;
 
+    QLineEdit *m_searchField = nullptr;
     QComboBox *m_sortCombo = nullptr;
     QComboBox *m_ratingFilter = nullptr;
     QComboBox *m_labelFilter = nullptr;
     QCheckBox *m_hideRejectedCheck = nullptr;
+    QByteArray m_searchTextUtf8;  // kept alive for the duration of reloadGrid
 
     QFutureWatcher<RenderedImage> *m_watcher = nullptr;
     QString m_activePhotoId;

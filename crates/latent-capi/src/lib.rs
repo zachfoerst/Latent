@@ -631,6 +631,7 @@ pub struct LatentPhotoFilter {
     pub pick_flag: i32,
     pub exclude_rejected: i32,
     pub any_keyword_csv: *const c_char,
+    pub search_text: *const c_char,
 }
 
 /// Snapshot the photo list with filter criteria. Returns an opaque handle, or NULL.
@@ -665,6 +666,12 @@ pub unsafe extern "C" fn latent_library_photos_filtered(
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+            }
+            if !f.search_text.is_null() {
+                let text = cstr_to_str(f.search_text)?;
+                if !text.trim().is_empty() {
+                    pf.search_text = Some(text);
+                }
             }
             pf
         };

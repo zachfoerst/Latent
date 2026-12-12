@@ -17,6 +17,7 @@
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListView>
 #include <QMenu>
 #include <QMenuBar>
@@ -167,6 +168,13 @@ void MainWindow::buildUi() {
     filterLayout->setContentsMargins(8, 4, 8, 4);
     filterLayout->setSpacing(8);
 
+    m_searchField = new QLineEdit(filterBar);
+    m_searchField->setPlaceholderText(QStringLiteral("Search filename, camera, keywords…"));
+    m_searchField->setClearButtonEnabled(true);
+    m_searchField->setMaximumWidth(250);
+    filterLayout->addWidget(m_searchField);
+
+    filterLayout->addSpacing(12);
     filterLayout->addWidget(new QLabel(QStringLiteral("Sort:"), filterBar));
     m_sortCombo = new QComboBox(filterBar);
     m_sortCombo->addItem(QStringLiteral("Capture date ↓"), LATENT_SORT_CAPTURE_DESC);
@@ -292,6 +300,7 @@ void MainWindow::buildUi() {
     connect(m_ratingFilter, &QComboBox::currentIndexChanged, this, &MainWindow::reloadGrid);
     connect(m_labelFilter, &QComboBox::currentIndexChanged, this, &MainWindow::reloadGrid);
     connect(m_hideRejectedCheck, &QCheckBox::toggled, this, &MainWindow::reloadGrid);
+    connect(m_searchField, &QLineEdit::textChanged, this, &MainWindow::reloadGrid);
 }
 
 void MainWindow::buildActions() {
@@ -381,6 +390,16 @@ void MainWindow::reloadGrid() {
     }
     if (m_hideRejectedCheck && m_hideRejectedCheck->isChecked()) {
         filter.exclude_rejected = 1;
+    }
+    if (m_searchField) {
+        QString searchText = m_searchField->text().trimmed();
+        if (!searchText.isEmpty()) {
+            m_searchTextUtf8 = searchText.toUtf8();
+            filter.search_text = m_searchTextUtf8.constData();
+        } else {
+            m_searchTextUtf8.clear();
+            filter.search_text = nullptr;
+        }
     }
     m_model->reload(&m_core, sort, filter);
     const int count = m_model->rowCount();

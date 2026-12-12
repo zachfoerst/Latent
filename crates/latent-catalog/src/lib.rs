@@ -318,6 +318,8 @@ pub struct PhotoFilter {
     pub any_keyword: Vec<String>,
     /// If true, photos with pick_flag = -1 (reject) are excluded.
     pub exclude_rejected: bool,
+    /// Text search across filename, keywords, and camera model (case-insensitive).
+    pub search_text: Option<String>,
 }
 
 impl PhotoFilter {
@@ -328,6 +330,7 @@ impl PhotoFilter {
             && self.pick_flag.is_none()
             && self.any_keyword.is_empty()
             && !self.exclude_rejected
+            && self.search_text.is_none()
     }
 }
 
@@ -757,7 +760,8 @@ impl Catalog {
     ///
     /// When the filter is empty this is equivalent to [`Catalog::photos`]. Keyword
     /// filtering joins against the `photo_keywords` table; multiple keywords are ORed
-    /// (a photo matches if it has *any* of them).
+    /// (a photo matches if it has *any* of them). Text search matches against filename,
+    /// camera model, and keywords (all case-insensitive).
     pub fn photos_filtered(&self, sort: SortOrder, filter: &PhotoFilter) -> Result<Vec<PhotoRecord>> {
         let mut where_clauses: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -799,6 +803,25 @@ impl Catalog {
         };
         if need_keyword_join {
             where_clauses.push(keyword_clause);
+        }
+        
+        // Text search: match against filename, camera model, or keywords
+        if let Some(ref search) = filter.search_text {
+            if !search.trim().is_empty() {
+                let pattern = format!("%{}%", search.to_lowercase());
+                let param_idx = params.len() + 1;
+                params.push(Box::new(pattern.clone()));
+                params.push(Box::new(pattern.clone()));
+                params.push(Box::new(pattern));
+                where_clauses.push(format!(
+                    "(LOWER(file_name) LIKE ?{0} \
+                     OR LOWER(model) LIKE ?{1} \
+                     OR photo_id IN (SELECT pk.photo_id FROM photo_keywords pk \
+                                     JOIN keywords k ON pk.keyword_id = k.keyword_id \
+                                     WHERE LOWER(k.name) LIKE ?{2}))",
+                    param_idx, param_idx + 1, param_idx + 2
+                ));
+            }
         }
 
         let where_sql = if where_clauses.is_empty() {
@@ -2037,6 +2060,67 @@ mod tests {
         let f = PhotoFilter { any_keyword: vec!["LANDSCAPE".to_string()], ..Default::default() };
         let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
         assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn filtering_by_search_text() {
+        let mut t = TempCatalog::memory("filter-search");
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let hash = ContentHash::from_hex(format!("{:0>64}", i));
+            let mut m = meta(if i < 2 { "Canon" } else { "Nikon" });
+            m.model = if i < 2 { "Canon EOS R5".to_string() } else { "Nikon Z9".to_string() };
+            let ImportDecision::Inserted(id) = t
+                .catalog
+                .insert_photo(&input(Path::new(&format!("/photo_{}.dng", i)), &hash, &m))
+                .unwrap()
+            else {
+                panic!("expected insert");
+            };
+            ids.push(id);
+        }
+        t.catalog.add_keyword(&ids[0], "vacation").unwrap();
+        t.catalog.add_keyword(&ids[2], "studio").unwrap();
+
+        // Search by filename
+        let f = PhotoFilter { search_text: Some("photo_1".to_string()), ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].file_name, "photo_1.dng");
+
+        // Search by camera model
+        let f = PhotoFilter { search_text: Some("Canon".to_string()), ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].file_name, "photo_0.dng");
+        assert_eq!(result[1].file_name, "photo_1.dng");
+
+        // Search by keyword
+        let f = PhotoFilter { search_text: Some("vacation".to_string()), ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].file_name, "photo_0.dng");
+
+        // Case-insensitive search
+        let f = PhotoFilter { search_text: Some("NIKON".to_string()), ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 2);
+
+        // Partial match
+        let f = PhotoFilter { search_text: Some("oto_2".to_string()), ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].file_name, "photo_2.dng");
+
+        // Empty search returns all
+        let f = PhotoFilter { search_text: Some("".to_string()), ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 4);
+
+        // No match
+        let f = PhotoFilter { search_text: Some("nonexistent".to_string()), ..Default::default() };
+        let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
+        assert_eq!(result.len(), 0);
     }
 
     #[test]

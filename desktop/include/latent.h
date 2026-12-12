@@ -120,6 +120,9 @@ typedef struct LatentPhotoFilter {
     /* Keywords: comma-separated UTF-8 string, or NULL for no keyword filter.
      * A photo matches if it has *any* of the listed keywords (OR). */
     const char *any_keyword_csv;
+    /* Text search: matches against filename, camera model, and keywords.
+     * Case-insensitive substring match. NULL or empty string means no search. */
+    const char *search_text;
 } LatentPhotoFilter;
 
 /* latent-edit/v1 units (ABI 2): exposure in stops -5..+5; temperature, tint, contrast and
