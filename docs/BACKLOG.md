@@ -78,10 +78,8 @@ Spec §7. Copy to a chosen folder/drive/NAS, move (with explicit consent and a v
 before deleting the source), app-managed organisation, rename templates with live preview,
 duplicate and collision detection, batch renaming after import.
 
-### P2-9 Culling and library management
-Spec §7. Ratings, colour labels, pick/reject, keyboard navigation, compare/survey, stacks,
-flags, filters, sorting, keywords, smart collections, search, duplicate detection, missing-file
-relinking and external-drive reconnect handling.
+### P2-9 Culling and library management — Phase 1-3 done
+Shipped: schema migration v4 adds `rating` (0-5 stars), `color_label` (0-5 colors), `pick_flag` (-1/0/1) to the photos table, plus `keywords` and `photo_keywords` tables for many-to-many tag relationships. The Rust API exposes `set_rating`, `set_color_label`, `set_pick_flag`, `add_keyword`, `remove_keyword`, and `keywords` methods on both `Catalog` and `Library`. The C API adds corresponding functions (`latent_library_set_rating`, etc.) and extends `LatentPhotoSummary` with the new fields. The desktop UI displays stars (★), color labels, and pick/reject indicators in the grid, with keyboard shortcuts: 0-5 for stars, 6-9 for colors, P/X/U for pick/reject/unflag. Remaining: Phase 4 (filtering and sorting UI), Phase 5 (search), Phase 6 (smart collections), Phase 7 (compare/survey views, stacks, duplicate detection, missing-file relinking).
 
 ### P2-10 Metadata depth
 Spec §7. Full EXIF/IPTC/GPS/copyright, XMP sidecar read/write, and preservation of source
