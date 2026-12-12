@@ -99,6 +99,9 @@ typedef struct LatentPhotoSummary {
     int32_t online;
     int32_t has_preview;
     int32_t raw_bits;
+    int32_t rating;        /* 0-5 stars, 0 = unrated */
+    int32_t color_label;   /* 0 = none, 1-5 = red/orange/yellow/green/blue */
+    int32_t pick_flag;     /* -1 = reject, 0 = unflagged, 1 = pick */
 } LatentPhotoSummary;
 
 /* latent-edit/v1 units (ABI 2): exposure in stops -5..+5; temperature, tint, contrast and
@@ -199,6 +202,14 @@ void *latent_library_photos(void *handle, int32_t sort);
 int32_t latent_photo_list_count(void *list);
 int32_t latent_photo_list_at(void *list, int32_t index, LatentPhotoSummary *out);
 void latent_photo_list_free(void *list);
+
+/* ---- photo metadata ---- */
+int32_t latent_library_set_rating(void *handle, const char *photo_id, int32_t rating);
+int32_t latent_library_set_color_label(void *handle, const char *photo_id, int32_t label);
+int32_t latent_library_set_pick_flag(void *handle, const char *photo_id, int32_t flag);
+int32_t latent_library_add_keyword(void *handle, const char *photo_id, const char *keyword);
+int32_t latent_library_remove_keyword(void *handle, const char *photo_id, const char *keyword);
+char *latent_library_get_keywords(void *handle, const char *photo_id);
 
 /* ---- thumbnails (embedded camera previews) ---- */
 void *latent_library_thumbnail(void *handle, const char *photo_id);

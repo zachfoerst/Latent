@@ -16,7 +16,7 @@
 use latent_core::error::{Error, Result};
 
 /// Schema version this build of Latent writes.
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// One schema migration.
 pub struct Migration {
@@ -154,6 +154,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         description: "edits become latent-edit/v1 JSON documents (shared with mobile and sync)",
         sql: MIGRATION_3_SQL,
     },
+    Migration {
+        version: 4,
+        description: "culling metadata: ratings, color labels, pick/reject flags, keywords",
+        sql: MIGRATION_4_SQL,
+    },
 ];
 
 /// Phase 2 reconciliation (decision 0005): the phase-2 edit rows become `latent-edit/v1`
@@ -218,6 +223,44 @@ ALTER TABLE edit_history DROP COLUMN crop_y;
 ALTER TABLE edit_history DROP COLUMN crop_width;
 ALTER TABLE edit_history DROP COLUMN crop_height;
 ALTER TABLE edit_history DROP COLUMN crop_enabled;
+"#;
+
+/// Phase 2 (P2-9): culling metadata — ratings, color labels, pick/reject flags, keywords.
+///
+/// Ratings are 0-5 stars (0 = unrated). Color labels are 0-5 (0 = none, 1-5 = red/orange/
+/// yellow/green/blue). Pick flag is 0 (unflagged), 1 (pick), or -1 (reject). Keywords are
+/// stored in a separate table with a many-to-many join, so a photo can have any number of
+/// tags and a tag can apply to any number of photos.
+pub static MIGRATION_4_SQL: &str = r#"
+-- Culling metadata columns on the photos table.
+ALTER TABLE photos ADD COLUMN rating INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE photos ADD COLUMN color_label INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE photos ADD COLUMN pick_flag INTEGER NOT NULL DEFAULT 0;
+
+-- Indexes for filtering/sorting by metadata.
+CREATE INDEX IF NOT EXISTS photos_rating ON photos(rating);
+CREATE INDEX IF NOT EXISTS photos_color_label ON photos(color_label);
+CREATE INDEX IF NOT EXISTS photos_pick_flag ON photos(pick_flag);
+
+-- Keywords: free-form text tags. A keyword is unique by name (case-insensitive via the
+-- normalized column); the join table links photos to keywords.
+CREATE TABLE IF NOT EXISTS keywords (
+    keyword_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    name             TEXT    NOT NULL,
+    normalized_name  TEXT    NOT NULL,
+    created_at_unix  INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS keywords_normalized ON keywords(normalized_name);
+
+CREATE TABLE IF NOT EXISTS photo_keywords (
+    photo_id         TEXT    NOT NULL REFERENCES photos(photo_id) ON DELETE CASCADE,
+    keyword_id       INTEGER NOT NULL REFERENCES keywords(keyword_id) ON DELETE CASCADE,
+    added_at_unix    INTEGER NOT NULL,
+    PRIMARY KEY (photo_id, keyword_id)
+);
+
+CREATE INDEX IF NOT EXISTS photo_keywords_keyword ON photo_keywords(keyword_id);
 "#;
 
 /// Phase 2: non-destructive edit state, its history, and performance preferences.

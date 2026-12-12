@@ -117,6 +117,12 @@ pub struct PhotoRecord {
     pub cam_xyz: String,
     /// Engine version that read the file.
     pub engine_version: String,
+    /// Star rating: 0 (unrated) to 5.
+    pub rating: u8,
+    /// Color label: 0 (none), 1-5 (red/orange/yellow/green/blue).
+    pub color_label: u8,
+    /// Pick flag: -1 (reject), 0 (unflagged), 1 (pick).
+    pub pick_flag: i8,
 }
 
 impl PhotoRecord {
@@ -691,7 +697,8 @@ impl Catalog {
                     iso_speed, shutter_seconds, aperture, focal_length_mm, captured_at_unix,
                     width, height, raw_width, raw_height, colors, raw_bits, black_level,
                     white_level, data_maximum, flip, dng_version, decoder, filters,
-                    colour_order, raw_count, is_foveon, cam_xyz, engine_version
+                    colour_order, raw_count, is_foveon, cam_xyz, engine_version,
+                    rating, color_label, pick_flag
                FROM photos {}",
             sort.sql()
         );
@@ -715,7 +722,8 @@ impl Catalog {
                         iso_speed, shutter_seconds, aperture, focal_length_mm, captured_at_unix,
                         width, height, raw_width, raw_height, colors, raw_bits, black_level,
                         white_level, data_maximum, flip, dng_version, decoder, filters,
-                        colour_order, raw_count, is_foveon, cam_xyz, engine_version
+                        colour_order, raw_count, is_foveon, cam_xyz, engine_version,
+                        rating, color_label, pick_flag
                    FROM photos WHERE photo_id = ?1",
             )
             .map_err(map_sqlite)?;
@@ -764,6 +772,125 @@ impl Catalog {
             )
             .map_err(map_sqlite)?;
         Ok(())
+    }
+
+    /// Set the star rating (0-5, where 0 means unrated).
+    pub fn set_rating(&mut self, id: &PhotoId, rating: u8) -> Result<()> {
+        if rating > 5 {
+            return Err(Error::InvalidArgument(format!(
+                "rating must be 0-5, got {rating}"
+            )));
+        }
+        self.conn
+            .execute(
+                "UPDATE photos SET rating = ?1 WHERE photo_id = ?2",
+                params![rating as i64, id.to_hex()],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Set the color label (0 = none, 1-5 = red/orange/yellow/green/blue).
+    pub fn set_color_label(&mut self, id: &PhotoId, label: u8) -> Result<()> {
+        if label > 5 {
+            return Err(Error::InvalidArgument(format!(
+                "color_label must be 0-5, got {label}"
+            )));
+        }
+        self.conn
+            .execute(
+                "UPDATE photos SET color_label = ?1 WHERE photo_id = ?2",
+                params![label as i64, id.to_hex()],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Set the pick flag (-1 = reject, 0 = unflagged, 1 = pick).
+    pub fn set_pick_flag(&mut self, id: &PhotoId, flag: i8) -> Result<()> {
+        if flag < -1 || flag > 1 {
+            return Err(Error::InvalidArgument(format!(
+                "pick_flag must be -1, 0, or 1, got {flag}"
+            )));
+        }
+        self.conn
+            .execute(
+                "UPDATE photos SET pick_flag = ?1 WHERE photo_id = ?2",
+                params![flag as i64, id.to_hex()],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Add a keyword to a photo. Creates the keyword if it doesn't exist.
+    pub fn add_keyword(&mut self, id: &PhotoId, keyword: &str) -> Result<()> {
+        let normalized = keyword.to_lowercase();
+        let now = now_unix();
+
+        // Insert keyword if it doesn't exist
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO keywords (name, normalized_name, created_at_unix)
+                 VALUES (?1, ?2, ?3)",
+                params![keyword, normalized, now],
+            )
+            .map_err(map_sqlite)?;
+
+        // Get keyword_id
+        let keyword_id: i64 = self
+            .conn
+            .query_row(
+                "SELECT keyword_id FROM keywords WHERE normalized_name = ?1",
+                params![normalized],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite)?;
+
+        // Link photo to keyword
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO photo_keywords (photo_id, keyword_id, added_at_unix)
+                 VALUES (?1, ?2, ?3)",
+                params![id.to_hex(), keyword_id, now],
+            )
+            .map_err(map_sqlite)?;
+
+        Ok(())
+    }
+
+    /// Remove a keyword from a photo.
+    pub fn remove_keyword(&mut self, id: &PhotoId, keyword: &str) -> Result<()> {
+        let normalized = keyword.to_lowercase();
+        self.conn
+            .execute(
+                "DELETE FROM photo_keywords
+                 WHERE photo_id = ?1
+                   AND keyword_id IN (SELECT keyword_id FROM keywords WHERE normalized_name = ?2)",
+                params![id.to_hex(), normalized],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Get all keywords for a photo.
+    pub fn keywords(&self, id: &PhotoId) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT k.name FROM keywords k
+                 JOIN photo_keywords pk ON k.keyword_id = pk.keyword_id
+                 WHERE pk.photo_id = ?1
+                 ORDER BY k.name",
+            )
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![id.to_hex()], |r| r.get(0))
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sqlite)?);
+        }
+        Ok(out)
     }
 
     /// Remove a photo and, because of the `ON DELETE CASCADE`, its preview row. The
@@ -1284,6 +1411,9 @@ fn row_to_photo(row: &Row<'_>) -> rusqlite::Result<PhotoRecord> {
         is_foveon: i(36)? != 0,
         cam_xyz: row.get(37)?,
         engine_version: row.get(38)?,
+        rating: u(39)? as u8,
+        color_label: u(40)? as u8,
+        pick_flag: i(41)? as i8,
     })
 }
 
@@ -1765,7 +1895,10 @@ mod tests {
             };
             c.conn
                 .execute_batch(&format!(
-                    "DROP TABLE edit_history; DROP TABLE edits; DELETE FROM schema_migrations WHERE version = 3;
+                    "DROP TABLE edit_history; DROP TABLE edits; DELETE FROM schema_migrations WHERE version >= 3;
+                     DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; DROP INDEX IF EXISTS photos_pick_flag;
+                     ALTER TABLE photos DROP COLUMN rating; ALTER TABLE photos DROP COLUMN color_label; ALTER TABLE photos DROP COLUMN pick_flag;
+                     DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords;
                      {}
                      INSERT INTO edit_history (photo_id, revision, schema_version, exposure_stops, temperature, tint,
                          contrast, saturation, crop_x, crop_y, crop_width, crop_height, crop_enabled, created_at_unix)
@@ -1864,7 +1997,7 @@ mod tests {
             let hash = ContentHash::from_hex("12".repeat(32));
             c.insert_photo(&input(Path::new("/a.dng"), &hash, &meta("A"))).unwrap();
             c.conn
-                .execute_batch("DROP TABLE edits; DROP TABLE edit_history; DROP TABLE preferences; DELETE FROM schema_migrations WHERE version IN (2, 3);")
+                .execute_batch("DROP TABLE edits; DROP TABLE edit_history; DROP TABLE preferences; DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; DROP INDEX IF EXISTS photos_pick_flag; ALTER TABLE photos DROP COLUMN rating; ALTER TABLE photos DROP COLUMN color_label; ALTER TABLE photos DROP COLUMN pick_flag; DELETE FROM schema_migrations WHERE version >= 2;")
                 .unwrap();
         }
         let mut c = Catalog::open(&db, &assets).unwrap();

@@ -61,6 +61,9 @@ struct PhotoEntry {
     bool online = true;
     bool hasPreview = false;
     int rawBits = 0;
+    int rating = 0;        ///< 0-5 stars, 0 = unrated
+    int colorLabel = 0;    ///< 0 = none, 1-5 = red/orange/yellow/green/blue
+    int pickFlag = 0;      ///< -1 = reject, 0 = unflagged, 1 = pick
 };
 
 /// A decoded image ready to paint, plus the provenance the UI is required to display.
@@ -140,6 +143,19 @@ public:
     qint64 editChangeSeq() const;
     /// As-shot colour temperature in Kelvin, or 0 when the file records none usable.
     double asShotKelvin(const QString &photoId) const;
+
+    /// Set the star rating (0-5, where 0 means unrated).
+    bool setRating(const QString &photoId, int rating, QString *error);
+    /// Set the color label (0 = none, 1-5 = red/orange/yellow/green/blue).
+    bool setColorLabel(const QString &photoId, int label, QString *error);
+    /// Set the pick flag (-1 = reject, 0 = unflagged, 1 = pick).
+    bool setPickFlag(const QString &photoId, int flag, QString *error);
+    /// Add a keyword to a photo.
+    bool addKeyword(const QString &photoId, const QString &keyword, QString *error);
+    /// Remove a keyword from a photo.
+    bool removeKeyword(const QString &photoId, const QString &keyword, QString *error);
+    /// Get all keywords for a photo.
+    QStringList keywords(const QString &photoId, QString *error) const;
 
     /// Full-resolution export of the photo with its current edits applied.
     bool exportImage(const QString &photoId, const QString &dest, int format, int jpegQuality,

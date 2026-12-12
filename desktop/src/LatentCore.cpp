@@ -144,6 +144,9 @@ QVector<PhotoEntry> Core::photos(int sort) const {
         e.online = s.online != 0;
         e.hasPreview = s.has_preview != 0;
         e.rawBits = s.raw_bits;
+        e.rating = s.rating;
+        e.colorLabel = s.color_label;
+        e.pickFlag = s.pick_flag;
         out.append(e);
     }
     return out;
@@ -424,6 +427,68 @@ double Core::asShotKelvin(const QString &photoId) const {
         return 0.0;
     }
     return k;
+}
+
+bool Core::setRating(const QString &photoId, int rating, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    if (latent_library_set_rating(m_handle.get(), id.constData(), rating) != LATENT_OK) {
+        if (error) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+bool Core::setColorLabel(const QString &photoId, int label, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    if (latent_library_set_color_label(m_handle.get(), id.constData(), label) != LATENT_OK) {
+        if (error) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+bool Core::setPickFlag(const QString &photoId, int flag, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    if (latent_library_set_pick_flag(m_handle.get(), id.constData(), flag) != LATENT_OK) {
+        if (error) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+bool Core::addKeyword(const QString &photoId, const QString &keyword, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray kw = keyword.toUtf8();
+    if (latent_library_add_keyword(m_handle.get(), id.constData(), kw.constData()) != LATENT_OK) {
+        if (error) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+bool Core::removeKeyword(const QString &photoId, const QString &keyword, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray kw = keyword.toUtf8();
+    if (latent_library_remove_keyword(m_handle.get(), id.constData(), kw.constData()) != LATENT_OK) {
+        if (error) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+QStringList Core::keywords(const QString &photoId, QString *error) const {
+    const QByteArray id = photoId.toUtf8();
+    char *result = latent_library_get_keywords(m_handle.get(), id.constData());
+    if (!result) {
+        if (error) *error = lastError();
+        return QStringList();
+    }
+    QString keywordsStr = QString::fromUtf8(result);
+    free(result);
+    if (keywordsStr.isEmpty()) {
+        return QStringList();
+    }
+    return keywordsStr.split(',', Qt::SkipEmptyParts);
 }
 
 bool Core::exportImage(const QString &photoId, const QString &dest, int format, int jpegQuality,

@@ -27,6 +27,9 @@ enum PhotoRole {
     DimensionsRole,
     OnlineRole,
     ProvenanceRole,  ///< what the cell's image actually is
+    RatingRole,      ///< 0-5 stars
+    ColorLabelRole,  ///< 0 = none, 1-5 = red/orange/yellow/green/blue
+    PickFlagRole,    ///< -1 = reject, 0 = unflagged, 1 = pick
 };
 
 class PhotoListModel : public QAbstractListModel {

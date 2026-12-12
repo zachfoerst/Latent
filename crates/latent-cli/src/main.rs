@@ -619,6 +619,9 @@ fn resolve_photo(
         online: record.online,
         has_preview: false,
         raw_bits: record.metadata.raw_bits,
+        rating: record.rating,
+        color_label: record.color_label,
+        pick_flag: record.pick_flag,
     })
 }
 

@@ -63,11 +63,32 @@ QVariant PhotoListModel::data(const QModelIndex &index, int role) const {
                                      ? QDateTime::fromSecsSinceEpoch(e.capturedAtUnix)
                                            .toString(QStringLiteral("yyyy-MM-dd HH:mm"))
                                      : QStringLiteral("no timestamp");
-        return QStringLiteral("%1\n%2 · %3×%4%5")
+        QString ratingStr;
+        if (e.rating > 0) {
+            ratingStr = QString(e.rating, QChar(0x2605));  // ★ stars
+        }
+        QString labelStr;
+        static const QStringList labelNames = {"", "Red", "Orange", "Yellow", "Green", "Blue"};
+        if (e.colorLabel > 0 && e.colorLabel <= 5) {
+            labelStr = labelNames[e.colorLabel];
+        }
+        QString pickStr;
+        if (e.pickFlag == 1) {
+            pickStr = QStringLiteral(" ✓");
+        } else if (e.pickFlag == -1) {
+            pickStr = QStringLiteral(" ✗");
+        }
+        QString meta;
+        if (!ratingStr.isEmpty()) meta += ratingStr;
+        if (!labelStr.isEmpty()) meta += (meta.isEmpty() ? "" : " ") + labelStr;
+        if (!pickStr.isEmpty()) meta += pickStr;
+        
+        return QStringLiteral("%1\n%2 · %3×%4%5%6")
             .arg(e.fileName, captured)
             .arg(e.width)
             .arg(e.height)
-            .arg(e.online ? QString() : QStringLiteral("  [offline]"));
+            .arg(e.online ? QString() : QStringLiteral("  [offline]"))
+            .arg(meta.isEmpty() ? QString() : QStringLiteral("\n") + meta);
     }
     case Qt::ToolTipRole:
         return QStringLiteral("%1\n%2\n%3×%4 (%5 MP, %6-bit RAW)\n%7")
@@ -91,6 +112,12 @@ QVariant PhotoListModel::data(const QModelIndex &index, int role) const {
         return e.online;
     case ProvenanceRole:
         return cell.provenance;
+    case RatingRole:
+        return e.rating;
+    case ColorLabelRole:
+        return e.colorLabel;
+    case PickFlagRole:
+        return e.pickFlag;
     default:
         return QVariant();
     }

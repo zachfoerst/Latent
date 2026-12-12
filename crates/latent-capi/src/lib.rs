@@ -586,6 +586,12 @@ pub struct LatentPhotoSummary {
     pub has_preview: i32,
     /// RAW bit depth.
     pub raw_bits: i32,
+    /// Star rating: 0 (unrated) to 5.
+    pub rating: i32,
+    /// Color label: 0 (none), 1-5 (red/orange/yellow/green/blue).
+    pub color_label: i32,
+    /// Pick flag: -1 (reject), 0 (unflagged), 1 (pick).
+    pub pick_flag: i32,
 }
 
 /// Snapshot the photo list. Returns an opaque handle, or NULL on failure.
@@ -652,6 +658,9 @@ pub unsafe extern "C" fn latent_photo_list_at(
         s.online = i32::from(p.online);
         s.has_preview = i32::from(p.has_preview);
         s.raw_bits = p.raw_bits as i32;
+        s.rating = p.rating as i32;
+        s.color_label = p.color_label as i32;
+        s.pick_flag = p.pick_flag as i32;
         unsafe { *out = s };
         Ok(())
     }) {
@@ -665,6 +674,255 @@ pub unsafe extern "C" fn latent_photo_list_at(
 pub unsafe extern "C" fn latent_photo_list_free(handle: *mut c_void) {
     if !handle.is_null() {
         drop(Box::from_raw(handle.cast::<PhotoListHandle>()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Photo metadata (ratings, labels, keywords)
+// ---------------------------------------------------------------------------
+
+/// Set the star rating for a photo (0-5, where 0 means unrated).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_rating(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    rating: i32,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.set_rating(&id, rating as u8) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Set the color label for a photo (0 = none, 1-5 = red/orange/yellow/green/blue).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_color_label(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    label: i32,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.set_color_label(&id, label as u8) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Set the pick flag for a photo (-1 = reject, 0 = unflagged, 1 = pick).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_pick_flag(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    flag: i32,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.set_pick_flag(&id, flag as i8) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Add a keyword to a photo. Creates the keyword if it doesn't exist.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_add_keyword(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    keyword: *const c_char,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let keyword_str = match cstr_to_str(keyword) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.add_keyword(&id, &keyword_str) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Remove a keyword from a photo.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_remove_keyword(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    keyword: *const c_char,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let keyword_str = match cstr_to_str(keyword) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.remove_keyword(&id, &keyword_str) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Get all keywords for a photo. Returns a comma-separated string.
+/// The caller must free the returned string with latent_string_free.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_get_keywords(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+) -> *mut c_char {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    match lib.library.keywords(&id) {
+        Ok(keywords) => {
+            let joined = keywords.join(", ");
+            match CString::new(joined) {
+                Ok(s) => s.into_raw(),
+                Err(e) => {
+                    set_error(e.to_string());
+                    ptr::null_mut()
+                }
+            }
+        }
+        Err(e) => {
+            set_error(e.to_string());
+            ptr::null_mut()
+        }
     }
 }
 

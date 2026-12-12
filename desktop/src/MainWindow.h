@@ -31,6 +31,9 @@ public:
                         QWidget *parent = nullptr);
     ~MainWindow() override;
 
+protected:
+    void keyPressEvent(QKeyEvent *event) override;
+
 private slots:
     void onImportFolder();
     void onRefreshAvailability();

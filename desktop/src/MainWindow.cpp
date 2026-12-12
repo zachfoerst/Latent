@@ -13,6 +13,7 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QItemSelectionModel>
+#include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
 #include <QListView>
@@ -79,6 +80,78 @@ MainWindow::MainWindow(const QString &catalogPath, const QString &assetDir,
 }
 
 MainWindow::~MainWindow() = default;
+
+void MainWindow::keyPressEvent(QKeyEvent *event) {
+    // Get the currently selected photo
+    const QModelIndexList selected = m_grid->selectionModel()->selectedIndexes();
+    if (selected.isEmpty()) {
+        QMainWindow::keyPressEvent(event);
+        return;
+    }
+    
+    const PhotoEntry *entry = m_model->entryAt(selected.first().row());
+    if (!entry) {
+        QMainWindow::keyPressEvent(event);
+        return;
+    }
+    
+    const QString &photoId = entry->id;
+    QString error;
+    bool handled = true;
+    
+    // Rating shortcuts: 0-5 for stars
+    if (event->key() >= Qt::Key_0 && event->key() <= Qt::Key_5) {
+        int rating = event->key() - Qt::Key_0;
+        if (!m_core.setRating(photoId, rating, &error)) {
+            setStatus(QStringLiteral("Failed to set rating: %1").arg(error));
+        } else {
+            reloadGrid();
+        }
+    }
+    // Color label shortcuts: 6-9 for first 4 colors, 0 for none (already handled above)
+    else if (event->key() >= Qt::Key_6 && event->key() <= Qt::Key_9) {
+        int label = event->key() - Qt::Key_6 + 1;  // 6->1, 7->2, 8->3, 9->4
+        if (!m_core.setColorLabel(photoId, label, &error)) {
+            setStatus(QStringLiteral("Failed to set label: %1").arg(error));
+        } else {
+            reloadGrid();
+        }
+    }
+    // Pick/reject shortcuts
+    else if (event->key() == Qt::Key_P) {
+        // Toggle pick flag
+        int newFlag = (entry->pickFlag == 1) ? 0 : 1;
+        if (!m_core.setPickFlag(photoId, newFlag, &error)) {
+            setStatus(QStringLiteral("Failed to set pick flag: %1").arg(error));
+        } else {
+            reloadGrid();
+        }
+    }
+    else if (event->key() == Qt::Key_X) {
+        // Toggle reject flag
+        int newFlag = (entry->pickFlag == -1) ? 0 : -1;
+        if (!m_core.setPickFlag(photoId, newFlag, &error)) {
+            setStatus(QStringLiteral("Failed to set reject flag: %1").arg(error));
+        } else {
+            reloadGrid();
+        }
+    }
+    else if (event->key() == Qt::Key_U) {
+        // Unflag (clear pick/reject)
+        if (!m_core.setPickFlag(photoId, 0, &error)) {
+            setStatus(QStringLiteral("Failed to clear flag: %1").arg(error));
+        } else {
+            reloadGrid();
+        }
+    }
+    else {
+        handled = false;
+    }
+    
+    if (!handled) {
+        QMainWindow::keyPressEvent(event);
+    }
+}
 
 void MainWindow::buildUi() {
     auto *central = new QWidget(this);

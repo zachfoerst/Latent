@@ -262,6 +262,12 @@ pub struct PhotoSummary {
     pub has_preview: bool,
     /// RAW bit depth, for display.
     pub raw_bits: u32,
+    /// Star rating: 0 (unrated) to 5.
+    pub rating: u8,
+    /// Color label: 0 (none), 1-5 (red/orange/yellow/green/blue).
+    pub color_label: u8,
+    /// Pick flag: -1 (reject), 0 (unflagged), 1 (pick).
+    pub pick_flag: i8,
 }
 
 impl PhotoSummary {
@@ -277,6 +283,9 @@ impl PhotoSummary {
             online: record.online,
             has_preview,
             raw_bits: record.metadata.raw_bits,
+            rating: record.rating,
+            color_label: record.color_label,
+            pick_flag: record.pick_flag,
         }
     }
 }
@@ -812,6 +821,36 @@ impl Library {
         }
         report.checked = records.len();
         Ok(report)
+    }
+
+    /// Set the star rating for a photo (0-5, where 0 means unrated).
+    pub fn set_rating(&mut self, id: &PhotoId, rating: u8) -> Result<()> {
+        self.catalog.set_rating(id, rating)
+    }
+
+    /// Set the color label for a photo (0 = none, 1-5 = red/orange/yellow/green/blue).
+    pub fn set_color_label(&mut self, id: &PhotoId, label: u8) -> Result<()> {
+        self.catalog.set_color_label(id, label)
+    }
+
+    /// Set the pick flag for a photo (-1 = reject, 0 = unflagged, 1 = pick).
+    pub fn set_pick_flag(&mut self, id: &PhotoId, flag: i8) -> Result<()> {
+        self.catalog.set_pick_flag(id, flag)
+    }
+
+    /// Add a keyword to a photo. Creates the keyword if it doesn't exist.
+    pub fn add_keyword(&mut self, id: &PhotoId, keyword: &str) -> Result<()> {
+        self.catalog.add_keyword(id, keyword)
+    }
+
+    /// Remove a keyword from a photo.
+    pub fn remove_keyword(&mut self, id: &PhotoId, keyword: &str) -> Result<()> {
+        self.catalog.remove_keyword(id, keyword)
+    }
+
+    /// Get all keywords for a photo.
+    pub fn keywords(&self, id: &PhotoId) -> Result<Vec<String>> {
+        self.catalog.keywords(id)
     }
 
     /// Everything a diagnostics panel or a bug report needs, without any file paths or
@@ -1397,7 +1436,7 @@ mod tests {
         assert!(text.contains("Little CMS"), "{text}");
         assert!(text.contains("ACEScg"), "{text}");
         assert!(text.contains("integrity_check=ok"), "{text}");
-        assert!(text.contains("schema version: 3"), "{text}");
+        assert!(text.contains("schema version: 4"), "{text}");
     }
 
     #[test]
