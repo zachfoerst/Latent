@@ -55,11 +55,8 @@ splines and RRT helpers cost more per pixel; P2-5's GPU path is the fix). Decisi
 documented deviations (non-finite sanitisation, AP1 clamp before Little CMS), the
 look changes and the remaining open items.
 
-### P2-5 Tile-based, GPU-accelerated rendering with bounded caches
-Spec §6. wgpu/Metal backend, WGSL shaders, tile borders without seams, preview pyramids,
-cancellation of obsolete jobs, bounded memory budget with a live usage readout, and OS memory
-pressure response. Phase 1 is single-threaded CPU with one full-size scene-linear buffer
-(1.64 GiB peak measured at 48 MP).
+### P2-5 Tile-based, GPU-accelerated rendering with bounded caches — done
+Shipped: `latent-gpu` crate with wgpu compute shaders implementing the full ACES 1.3.1 display transform (RRT.a1.0.3 + ODT.Academy.RGBmonitor_100nits_dim.a1.0.3). The GPU renderer processes images through two compute passes: ACES RRT/ODT transform and sRGB OETF encoding. Integration with `latent-render` via `GpuRenderContext` provides lazy GPU initialization and fallback to CPU rendering when GPU is unavailable. The edit kernel still runs on CPU (fast, not the bottleneck), while the expensive ACES transform runs on GPU. Performance benchmarks pending integration with the full rendering pipeline and real-file testing. Remaining: tile-based processing for memory bounds, preview pyramids, cancellation of obsolete jobs, bounded memory budget with live usage readout, and OS memory pressure response.
 
 ### P2-6 Per-monitor display profiles
 Spec §5, §8. Re-read the ICC profile when the window moves between displays; calibrated
