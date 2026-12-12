@@ -1000,6 +1000,251 @@ pub unsafe extern "C" fn latent_library_get_keywords(
 }
 
 // ---------------------------------------------------------------------------
+// Collections
+// ---------------------------------------------------------------------------
+
+/// A smart collection handle.
+struct CollectionListHandle {
+    collections: Vec<latent_catalog::Collection>,
+}
+
+/// List all smart collections. Returns an opaque handle, or NULL on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_collections(handle: *mut c_void) -> *mut c_void {
+    let result = guard("latent_library_collections", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let collections = lib.collections().map_err(|e| e.to_string())?;
+        Ok(Box::new(CollectionListHandle { collections }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Number of collections in a list handle. Negative on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_collection_list_count(handle: *mut c_void) -> i32 {
+    match guard("latent_collection_list_count", || {
+        Ok(as_collection_list(handle)?.collections.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+fn as_collection_list<'a>(h: *mut c_void) -> Result<&'a CollectionListHandle, String> {
+    if h.is_null() {
+        return Err("null collection list handle".into());
+    }
+    Ok(unsafe { &*h.cast::<CollectionListHandle>() })
+}
+
+/// Collection summary for the C API.
+#[repr(C)]
+pub struct LatentCollectionSummary {
+    pub collection_id: i64,
+    pub name: [c_char; LATENT_TEXT_MAX],
+    pub sort_order: i32,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+/// Read one collection out of a list handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_collection_list_at(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentCollectionSummary,
+) -> i32 {
+    match guard("latent_collection_list_at", || {
+        let list = as_collection_list(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        if index < 0 || (index as usize) >= list.collections.len() {
+            return Err(format!(
+                "index {index} is out of range (0..{})",
+                list.collections.len()
+            ));
+        }
+        let c = &list.collections[index as usize];
+        let mut s: LatentCollectionSummary = unsafe { std::mem::zeroed() };
+        s.collection_id = c.id;
+        write_fixed(s.name.as_mut_ptr(), LATENT_TEXT_MAX, &c.name);
+        s.sort_order = match c.sort {
+            latent_catalog::SortOrder::CaptureDateDesc => 0,
+            latent_catalog::SortOrder::CaptureDateAsc => 1,
+            latent_catalog::SortOrder::FileNameAsc => 2,
+            latent_catalog::SortOrder::ImportOrderAsc => 3,
+            latent_catalog::SortOrder::CameraAsc => 4,
+            latent_catalog::SortOrder::RatingDesc => 5,
+            latent_catalog::SortOrder::RatingAsc => 6,
+            latent_catalog::SortOrder::ColorLabelAsc => 7,
+        };
+        s.created_at_unix = c.created_at_unix;
+        s.updated_at_unix = c.updated_at_unix;
+        unsafe { *out = s };
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Free a collection list handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_collection_list_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<CollectionListHandle>()));
+    }
+}
+
+/// Get the filter JSON for a collection. The caller must free the returned string with latent_string_free.
+#[no_mangle]
+pub unsafe extern "C" fn latent_collection_filter_json(
+    handle: *mut c_void,
+    collection_id: i64,
+) -> *mut c_char {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    match lib.library.collections() {
+        Ok(collections) => {
+            if let Some(c) = collections.iter().find(|c| c.id == collection_id) {
+                match serde_json::to_string(&c.filter) {
+                    Ok(json) => match CString::new(json) {
+                        Ok(s) => s.into_raw(),
+                        Err(e) => {
+                            set_error(e.to_string());
+                            ptr::null_mut()
+                        }
+                    },
+                    Err(e) => {
+                        set_error(e.to_string());
+                        ptr::null_mut()
+                    }
+                }
+            } else {
+                set_error(format!("collection {collection_id} not found"));
+                ptr::null_mut()
+            }
+        }
+        Err(e) => {
+            set_error(e.to_string());
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Create a new smart collection. Returns the new collection's ID, or -1 on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_create_collection(
+    handle: *mut c_void,
+    name: *const c_char,
+    filter_json: *const c_char,
+    sort_order: i32,
+) -> i64 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return -1;
+        }
+    };
+    let name_str = match cstr_to_str(name) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return -1;
+        }
+    };
+    let filter_str = match cstr_to_str(filter_json) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return -1;
+        }
+    };
+    let filter: latent_catalog::PhotoFilter = match serde_json::from_str(&filter_str) {
+        Ok(f) => f,
+        Err(e) => {
+            set_error(format!("invalid filter JSON: {e}"));
+            return -1;
+        }
+    };
+    let sort = match sort_order {
+        0 => latent_catalog::SortOrder::CaptureDateDesc,
+        1 => latent_catalog::SortOrder::CaptureDateAsc,
+        2 => latent_catalog::SortOrder::FileNameAsc,
+        3 => latent_catalog::SortOrder::ImportOrderAsc,
+        4 => latent_catalog::SortOrder::CameraAsc,
+        5 => latent_catalog::SortOrder::RatingDesc,
+        6 => latent_catalog::SortOrder::RatingAsc,
+        7 => latent_catalog::SortOrder::ColorLabelAsc,
+        _ => {
+            set_error(format!("unknown sort order {sort_order}"));
+            return -1;
+        }
+    };
+    match lib.library.create_collection(&name_str, &filter, sort) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+/// Delete a smart collection.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_delete_collection(
+    handle: *mut c_void,
+    collection_id: i64,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.delete_collection(collection_id) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Get photos from a smart collection. Returns an opaque handle, or NULL on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_collection_photos(
+    handle: *mut c_void,
+    collection_id: i64,
+) -> *mut c_void {
+    let result = guard("latent_library_collection_photos", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let collections = lib.collections().map_err(|e| e.to_string())?;
+        let collection = collections
+            .iter()
+            .find(|c| c.id == collection_id)
+            .ok_or_else(|| format!("collection {collection_id} not found"))?;
+        let photos = lib.collection_photos(collection).map_err(|e| e.to_string())?;
+        Ok(Box::new(PhotoListHandle { photos }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Thumbnails
 // ---------------------------------------------------------------------------
 

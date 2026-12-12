@@ -306,7 +306,7 @@ impl SortOrder {
 
 /// Criteria for filtering the photo list. All fields are optional; `None` means "no
 /// constraint on this axis". Multiple constraints are ANDed together.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PhotoFilter {
     /// Only photos with at least this many stars.
     pub min_rating: Option<u8>,
@@ -389,6 +389,23 @@ impl std::fmt::Debug for Catalog {
             .field("schema_version", &self.schema_version)
             .finish_non_exhaustive()
     }
+}
+
+/// A saved smart collection with filter criteria.
+#[derive(Clone, Debug)]
+pub struct Collection {
+    /// Unique collection ID.
+    pub id: i64,
+    /// User-visible name.
+    pub name: String,
+    /// Filter criteria.
+    pub filter: PhotoFilter,
+    /// Sort order.
+    pub sort: SortOrder,
+    /// When the collection was created (Unix seconds).
+    pub created_at_unix: i64,
+    /// When the collection was last updated (Unix seconds).
+    pub updated_at_unix: i64,
 }
 
 impl Catalog {
@@ -1034,6 +1051,109 @@ impl Catalog {
             out.push(r.map_err(map_sqlite)?);
         }
         Ok(out)
+    }
+
+    /// List all smart collections, ordered by name.
+    pub fn collections(&self) -> Result<Vec<Collection>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT collection_id, name, filter_json, sort_order, created_at_unix, updated_at_unix
+                 FROM collections ORDER BY name",
+            )
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id: i64 = r.get(0)?;
+                let name: String = r.get(1)?;
+                let filter_json: String = r.get(2)?;
+                let sort_order: i64 = r.get(3)?;
+                let created: i64 = r.get(4)?;
+                let updated: i64 = r.get(5)?;
+                Ok((id, name, filter_json, sort_order, created, updated))
+            })
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, name, filter_json, sort_order, created, updated) = r.map_err(map_sqlite)?;
+            let filter: PhotoFilter = serde_json::from_str(&filter_json).unwrap_or_default();
+            let sort = match sort_order {
+                0 => SortOrder::CaptureDateDesc,
+                1 => SortOrder::CaptureDateAsc,
+                2 => SortOrder::FileNameAsc,
+                3 => SortOrder::ImportOrderAsc,
+                4 => SortOrder::CameraAsc,
+                5 => SortOrder::RatingDesc,
+                6 => SortOrder::RatingAsc,
+                7 => SortOrder::ColorLabelAsc,
+                _ => SortOrder::CaptureDateDesc,
+            };
+            out.push(Collection {
+                id,
+                name,
+                filter,
+                sort,
+                created_at_unix: created,
+                updated_at_unix: updated,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Create a new smart collection. Returns the new collection's ID.
+    pub fn create_collection(&mut self, name: &str, filter: &PhotoFilter, sort: SortOrder) -> Result<i64> {
+        let filter_json = serde_json::to_string(filter).map_err(|e| Error::Catalog(e.to_string()))?;
+        let sort_order = match sort {
+            SortOrder::CaptureDateDesc => 0,
+            SortOrder::CaptureDateAsc => 1,
+            SortOrder::FileNameAsc => 2,
+            SortOrder::ImportOrderAsc => 3,
+            SortOrder::CameraAsc => 4,
+            SortOrder::RatingDesc => 5,
+            SortOrder::RatingAsc => 6,
+            SortOrder::ColorLabelAsc => 7,
+        };
+        let now = now_unix();
+        self.conn
+            .execute(
+                "INSERT INTO collections (name, filter_json, sort_order, created_at_unix, updated_at_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, filter_json, sort_order, now, now],
+            )
+            .map_err(map_sqlite)?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Update an existing smart collection.
+    pub fn update_collection(&mut self, id: i64, name: &str, filter: &PhotoFilter, sort: SortOrder) -> Result<()> {
+        let filter_json = serde_json::to_string(filter).map_err(|e| Error::Catalog(e.to_string()))?;
+        let sort_order = match sort {
+            SortOrder::CaptureDateDesc => 0,
+            SortOrder::CaptureDateAsc => 1,
+            SortOrder::FileNameAsc => 2,
+            SortOrder::ImportOrderAsc => 3,
+            SortOrder::CameraAsc => 4,
+            SortOrder::RatingDesc => 5,
+            SortOrder::RatingAsc => 6,
+            SortOrder::ColorLabelAsc => 7,
+        };
+        let now = now_unix();
+        self.conn
+            .execute(
+                "UPDATE collections SET name = ?1, filter_json = ?2, sort_order = ?3, updated_at_unix = ?4
+                 WHERE collection_id = ?5",
+                params![name, filter_json, sort_order, now, id],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Delete a smart collection.
+    pub fn delete_collection(&mut self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM collections WHERE collection_id = ?1", params![id])
+            .map_err(map_sqlite)?;
+        Ok(())
     }
 
     /// Remove a photo and, because of the `ON DELETE CASCADE`, its preview row. The
@@ -2124,6 +2244,46 @@ mod tests {
     }
 
     #[test]
+    fn smart_collections_round_trip() {
+        let mut t = TempCatalog::memory("collections");
+        
+        // Create a collection
+        let filter = PhotoFilter {
+            min_rating: Some(3),
+            exclude_rejected: true,
+            ..Default::default()
+        };
+        let id = t.catalog.create_collection("Favorites", &filter, SortOrder::RatingDesc).unwrap();
+        assert!(id > 0);
+        
+        // List collections
+        let collections = t.catalog.collections().unwrap();
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].name, "Favorites");
+        assert_eq!(collections[0].filter.min_rating, Some(3));
+        assert_eq!(collections[0].filter.exclude_rejected, true);
+        assert_eq!(collections[0].sort, SortOrder::RatingDesc);
+        
+        // Update the collection
+        let new_filter = PhotoFilter {
+            min_rating: Some(4),
+            ..Default::default()
+        };
+        t.catalog.update_collection(id, "Best Shots", &new_filter, SortOrder::CaptureDateDesc).unwrap();
+        
+        let collections = t.catalog.collections().unwrap();
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].name, "Best Shots");
+        assert_eq!(collections[0].filter.min_rating, Some(4));
+        assert_eq!(collections[0].sort, SortOrder::CaptureDateDesc);
+        
+        // Delete the collection
+        t.catalog.delete_collection(id).unwrap();
+        let collections = t.catalog.collections().unwrap();
+        assert_eq!(collections.len(), 0);
+    }
+
+    #[test]
     fn availability_can_be_marked_without_touching_the_original() {
         let mut t = TempCatalog::memory("online");
         let hash = ContentHash::from_hex("66".repeat(32));
@@ -2202,7 +2362,7 @@ mod tests {
                     "DROP TABLE edit_history; DROP TABLE edits; DELETE FROM schema_migrations WHERE version >= 3;
                      DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; DROP INDEX IF EXISTS photos_pick_flag;
                      ALTER TABLE photos DROP COLUMN rating; ALTER TABLE photos DROP COLUMN color_label; ALTER TABLE photos DROP COLUMN pick_flag;
-                     DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords;
+                     DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; DROP TABLE IF EXISTS collections;
                      {}
                      INSERT INTO edit_history (photo_id, revision, schema_version, exposure_stops, temperature, tint,
                          contrast, saturation, crop_x, crop_y, crop_width, crop_height, crop_enabled, created_at_unix)
@@ -2301,7 +2461,7 @@ mod tests {
             let hash = ContentHash::from_hex("12".repeat(32));
             c.insert_photo(&input(Path::new("/a.dng"), &hash, &meta("A"))).unwrap();
             c.conn
-                .execute_batch("DROP TABLE edits; DROP TABLE edit_history; DROP TABLE preferences; DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; DROP INDEX IF EXISTS photos_pick_flag; ALTER TABLE photos DROP COLUMN rating; ALTER TABLE photos DROP COLUMN color_label; ALTER TABLE photos DROP COLUMN pick_flag; DELETE FROM schema_migrations WHERE version >= 2;")
+                .execute_batch("DROP TABLE edits; DROP TABLE edit_history; DROP TABLE preferences; DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; DROP TABLE IF EXISTS collections; DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; DROP INDEX IF EXISTS photos_pick_flag; ALTER TABLE photos DROP COLUMN rating; ALTER TABLE photos DROP COLUMN color_label; ALTER TABLE photos DROP COLUMN pick_flag; DELETE FROM schema_migrations WHERE version >= 2;")
                 .unwrap();
         }
         let mut c = Catalog::open(&db, &assets).unwrap();

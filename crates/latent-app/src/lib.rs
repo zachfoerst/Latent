@@ -868,6 +868,48 @@ impl Library {
         self.catalog.keywords(id)
     }
 
+    /// List all smart collections.
+    pub fn collections(&self) -> Result<Vec<latent_catalog::Collection>> {
+        self.catalog.collections()
+    }
+
+    /// Create a new smart collection.
+    pub fn create_collection(
+        &mut self,
+        name: &str,
+        filter: &latent_catalog::PhotoFilter,
+        sort: latent_catalog::SortOrder,
+    ) -> Result<i64> {
+        self.catalog.create_collection(name, filter, sort)
+    }
+
+    /// Update an existing smart collection.
+    pub fn update_collection(
+        &mut self,
+        id: i64,
+        name: &str,
+        filter: &latent_catalog::PhotoFilter,
+        sort: latent_catalog::SortOrder,
+    ) -> Result<()> {
+        self.catalog.update_collection(id, name, filter, sort)
+    }
+
+    /// Delete a smart collection.
+    pub fn delete_collection(&mut self, id: i64) -> Result<()> {
+        self.catalog.delete_collection(id)
+    }
+
+    /// Get photos from a smart collection.
+    pub fn collection_photos(&self, collection: &latent_catalog::Collection) -> Result<Vec<PhotoSummary>> {
+        let records = self.catalog.photos_filtered(collection.sort, &collection.filter)?;
+        let mut out = Vec::with_capacity(records.len());
+        for r in &records {
+            let has_preview = self.catalog.preview(&r.photo_id)?.is_some();
+            out.push(PhotoSummary::from_record(r, has_preview));
+        }
+        Ok(out)
+    }
+
     /// Everything a diagnostics panel or a bug report needs, without any file paths or
     /// personal metadata beyond what the caller already has.
     pub fn diagnostics(&self) -> Result<String> {
@@ -1451,7 +1493,7 @@ mod tests {
         assert!(text.contains("Little CMS"), "{text}");
         assert!(text.contains("ACEScg"), "{text}");
         assert!(text.contains("integrity_check=ok"), "{text}");
-        assert!(text.contains("schema version: 4"), "{text}");
+        assert!(text.contains("schema version: 5"), "{text}");
     }
 
     #[test]

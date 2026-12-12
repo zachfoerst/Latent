@@ -19,6 +19,7 @@ latent-edit.workspace = true
 latent-color.workspace = true
 latent-catalog.workspace = true
 latent-core.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 latent-dng-fixture.workspace = true

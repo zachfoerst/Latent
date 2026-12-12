@@ -502,6 +502,7 @@ dependencies = [
  "latent-core",
  "latent-dng-fixture",
  "latent-edit",
+ "serde_json",
 ]
 
 [[package]]
@@ -513,6 +514,8 @@ dependencies = [
  "latent-dng-fixture",
  "latent-edit",
  "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

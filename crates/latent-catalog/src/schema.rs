@@ -16,7 +16,7 @@
 use latent_core::error::{Error, Result};
 
 /// Schema version this build of Latent writes.
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 /// One schema migration.
 pub struct Migration {
@@ -159,6 +159,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         description: "culling metadata: ratings, color labels, pick/reject flags, keywords",
         sql: MIGRATION_4_SQL,
     },
+    Migration {
+        version: 5,
+        description: "smart collections: saved filter criteria as named collections",
+        sql: MIGRATION_5_SQL,
+    },
 ];
 
 /// Phase 2 reconciliation (decision 0005): the phase-2 edit rows become `latent-edit/v1`
@@ -261,6 +266,24 @@ CREATE TABLE IF NOT EXISTS photo_keywords (
 );
 
 CREATE INDEX IF NOT EXISTS photo_keywords_keyword ON photo_keywords(keyword_id);
+"#;
+
+/// Phase 2 (P2-9 Phase 6): smart collections — saved filter criteria as named collections.
+///
+/// A collection stores a name, the filter criteria as JSON (matching PhotoFilter's fields),
+/// and the sort order. Collections are user-defined and can be created, edited, and deleted.
+pub static MIGRATION_5_SQL: &str = r#"
+-- Smart collections: saved filter criteria.
+CREATE TABLE IF NOT EXISTS collections (
+    collection_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    name             TEXT    NOT NULL UNIQUE,
+    filter_json      TEXT    NOT NULL,
+    sort_order       INTEGER NOT NULL DEFAULT 0,
+    created_at_unix  INTEGER NOT NULL,
+    updated_at_unix  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS collections_name ON collections(name);
 "#;
 
 /// Phase 2: non-destructive edit state, its history, and performance preferences.
