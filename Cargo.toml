@@ -47,6 +47,7 @@ latent-dng-fixture = { path = "crates/latent-dng-fixture", version = "0.1.0" }
 latent-edit = { path = "crates/latent-edit", version = "0.1.0" }
 latent-smartpreview = { path = "crates/latent-smartpreview", version = "0.1.0" }
 latent-sync = { path = "crates/latent-sync", version = "0.1.0" }
+latent-gpu = { path = "crates/latent-gpu", version = "0.1.0" }
 
 blake3 = "=1.8.9"
 thiserror = "=2.0.21"

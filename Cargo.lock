@@ -977,6 +977,7 @@ dependencies = [
  "latent-color",
  "latent-core",
  "latent-edit",
+ "latent-gpu",
  "latent-raw",
 ]
 

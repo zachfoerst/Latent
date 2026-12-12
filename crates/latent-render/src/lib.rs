@@ -32,6 +32,7 @@
 #![warn(clippy::all)]
 
 pub mod export;
+pub mod gpu;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

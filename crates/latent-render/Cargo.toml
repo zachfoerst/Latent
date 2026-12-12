@@ -12,4 +12,5 @@ latent-core.workspace = true
 latent-color.workspace = true
 latent-edit.workspace = true
 latent-raw.workspace = true
+latent-gpu.workspace = true
 jpeg-encoder.workspace = true

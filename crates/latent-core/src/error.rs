@@ -78,6 +78,10 @@ pub enum Error {
     /// The requested entity is not in the catalog.
     #[error("not found: {0}")]
     NotFound(String),
+
+    /// A GPU operation failed.
+    #[error("GPU error: {0}")]
+    Gpu(String),
 }
 
 impl Error {
@@ -95,6 +99,11 @@ impl Error {
             path: path.into(),
             detail: detail.to_string(),
         }
+    }
+
+    /// Build an [`Error::Gpu`] from any displayable reason.
+    pub fn gpu(detail: impl std::fmt::Display) -> Self {
+        Error::Gpu(detail.to_string())
     }
 
     /// True when the failure is about this particular input file, as opposed to a
