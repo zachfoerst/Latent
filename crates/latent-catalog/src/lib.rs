@@ -913,6 +913,66 @@ impl Catalog {
         }
     }
 
+    /// Find photos with duplicate content (same content_hash). Returns groups of photo IDs.
+    pub fn find_duplicates(&self) -> Result<Vec<Vec<PhotoId>>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT content_hash, GROUP_CONCAT(photo_id, ',') as ids
+                 FROM photos
+                 GROUP BY content_hash
+                 HAVING COUNT(*) > 1
+                 ORDER BY COUNT(*) DESC",
+            )
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let _hash: String = r.get(0)?;
+                let ids_str: String = r.get(1)?;
+                Ok(ids_str)
+            })
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let ids_str = r.map_err(map_sqlite)?;
+            let ids: Vec<PhotoId> = ids_str
+                .split(',')
+                .filter_map(|s| PhotoId::parse(s.trim()))
+                .collect();
+            if ids.len() > 1 {
+                out.push(ids);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Relink a photo to a new file path. Used when the original file has moved.
+    pub fn relink_photo(&mut self, id: &PhotoId, new_path: &Path) -> Result<()> {
+        // Check if the new path is already used by another photo
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT photo_id FROM photos WHERE file_path = ?1 AND photo_id != ?2",
+                params![new_path.display().to_string(), id.to_hex()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite)?;
+        if existing.is_some() {
+            return Err(Error::Catalog(format!(
+                "path {} is already catalogued under a different photo",
+                new_path.display()
+            )));
+        }
+        self.conn
+            .execute(
+                "UPDATE photos SET file_path = ?1, online = 1, last_checked_unix = ?2 WHERE photo_id = ?3",
+                params![new_path.display().to_string(), now_unix(), id.to_hex()],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
     /// Number of photos in the catalog.
     pub fn photo_count(&self) -> Result<usize> {
         let n: i64 = self
@@ -2281,6 +2341,68 @@ mod tests {
         t.catalog.delete_collection(id).unwrap();
         let collections = t.catalog.collections().unwrap();
         assert_eq!(collections.len(), 0);
+    }
+
+    #[test]
+    fn duplicate_detection_finds_photos_with_same_content() {
+        let mut t = TempCatalog::memory("duplicates");
+        
+        // Insert three photos with different content hashes
+        let hash1 = ContentHash::from_hex("aa".repeat(32));
+        let hash2 = ContentHash::from_hex("bb".repeat(32));
+        let hash3 = ContentHash::from_hex("cc".repeat(32));
+        
+        let ImportDecision::Inserted(id1) = t.catalog.insert_photo(&input(Path::new("/a.dng"), &hash1, &meta("A"))).unwrap() else {
+            panic!("expected insert");
+        };
+        let ImportDecision::Inserted(id2) = t.catalog.insert_photo(&input(Path::new("/b.dng"), &hash2, &meta("A"))).unwrap() else {
+            panic!("expected insert");
+        };
+        let ImportDecision::Inserted(id3) = t.catalog.insert_photo(&input(Path::new("/c.dng"), &hash3, &meta("A"))).unwrap() else {
+            panic!("expected insert");
+        };
+        
+        // Manually update two photos to have the same content hash to simulate duplicates
+        // (the catalog normally prevents this, but we're testing the detection logic)
+        t.catalog.conn.execute(
+            "UPDATE photos SET content_hash = ?1 WHERE photo_id IN (?2, ?3)",
+            params![hash1.as_hex(), id1.to_hex(), id2.to_hex()],
+        ).unwrap();
+        
+        // Find duplicates
+        let duplicates = t.catalog.find_duplicates().unwrap();
+        assert_eq!(duplicates.len(), 1, "should find one group of duplicates");
+        assert_eq!(duplicates[0].len(), 2, "duplicate group should have 2 photos");
+        assert!(duplicates[0].contains(&id1));
+        assert!(duplicates[0].contains(&id2));
+        assert!(!duplicates[0].contains(&id3));
+    }
+
+    #[test]
+    fn relink_photo_updates_the_file_path() {
+        let mut t = TempCatalog::memory("relink");
+        
+        let hash = ContentHash::from_hex("cc".repeat(32));
+        let ImportDecision::Inserted(id) = t.catalog.insert_photo(&input(Path::new("/old/path.dng"), &hash, &meta("A"))).unwrap() else {
+            panic!("expected insert");
+        };
+        
+        // Relink to new path
+        t.catalog.relink_photo(&id, Path::new("/new/path.dng")).unwrap();
+        
+        // Verify the path was updated
+        let photo = t.catalog.photo(&id).unwrap().unwrap();
+        assert_eq!(photo.file_path, PathBuf::from("/new/path.dng"));
+        assert!(photo.online, "relinked photo should be marked online");
+        
+        // Try to relink to a path already in use
+        let hash2 = ContentHash::from_hex("dd".repeat(32));
+        let ImportDecision::Inserted(id2) = t.catalog.insert_photo(&input(Path::new("/other.dng"), &hash2, &meta("A"))).unwrap() else {
+            panic!("expected insert");
+        };
+        
+        let err = t.catalog.relink_photo(&id, Path::new("/other.dng")).unwrap_err();
+        assert!(err.to_string().contains("already catalogued"));
     }
 
     #[test]

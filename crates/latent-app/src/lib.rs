@@ -910,6 +910,16 @@ impl Library {
         Ok(out)
     }
 
+    /// Find photos with duplicate content (same content_hash). Returns groups of photo IDs.
+    pub fn find_duplicates(&self) -> Result<Vec<Vec<PhotoId>>> {
+        self.catalog.find_duplicates()
+    }
+
+    /// Relink a photo to a new file path. Used when the original file has moved.
+    pub fn relink_photo(&mut self, id: &PhotoId, new_path: &Path) -> Result<()> {
+        self.catalog.relink_photo(id, new_path)
+    }
+
     /// Everything a diagnostics panel or a bug report needs, without any file paths or
     /// personal metadata beyond what the caller already has.
     pub fn diagnostics(&self) -> Result<String> {

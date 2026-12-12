@@ -1244,6 +1244,100 @@ pub unsafe extern "C" fn latent_library_collection_photos(
     }
 }
 
+/// Find photos with duplicate content. Returns an opaque handle to a list of duplicate groups.
+/// Each group is a list of photo IDs with the same content hash.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_find_duplicates(handle: *mut c_void) -> *mut c_void {
+    let result = guard("latent_library_find_duplicates", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let duplicates = lib.find_duplicates().map_err(|e| e.to_string())?;
+        // Flatten to a list of photo IDs with group markers
+        // For simplicity, return as a comma-separated string of groups
+        let groups: Vec<String> = duplicates
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|id| id.to_hex())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect();
+        let result = groups.join(";");
+        Ok(Box::new(result))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Get the duplicate groups as a string. Each group is separated by ';', photo IDs within a group by ','.
+#[no_mangle]
+pub unsafe extern "C" fn latent_duplicate_groups_string(handle: *mut c_void) -> *const c_char {
+    if handle.is_null() {
+        return ptr::null();
+    }
+    let s = &*handle.cast::<String>();
+    match CString::new(s.as_str()) {
+        Ok(c) => c.into_raw() as *const c_char,
+        Err(_) => ptr::null(),
+    }
+}
+
+/// Free a duplicate groups handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_duplicate_groups_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<String>()));
+    }
+}
+
+/// Relink a photo to a new file path.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_relink_photo(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    new_path: *const c_char,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let path_str = match cstr_to_str(new_path) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let path = std::path::PathBuf::from(path_str);
+    match lib.library.relink_photo(&id, &path) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Thumbnails
 // ---------------------------------------------------------------------------

@@ -233,6 +233,30 @@ int32_t latent_library_add_keyword(void *handle, const char *photo_id, const cha
 int32_t latent_library_remove_keyword(void *handle, const char *photo_id, const char *keyword);
 char *latent_library_get_keywords(void *handle, const char *photo_id);
 
+/* ---- collections ---- */
+typedef struct LatentCollectionSummary {
+    int64_t collection_id;
+    char name[LATENT_TEXT_MAX];
+    int32_t sort_order;
+    int64_t created_at_unix;
+    int64_t updated_at_unix;
+} LatentCollectionSummary;
+
+void *latent_library_collections(void *handle);
+int32_t latent_collection_list_count(void *list);
+int32_t latent_collection_list_at(void *list, int32_t index, LatentCollectionSummary *out);
+void latent_collection_list_free(void *list);
+char *latent_collection_filter_json(void *handle, int64_t collection_id);
+int64_t latent_library_create_collection(void *handle, const char *name, const char *filter_json, int32_t sort_order);
+int32_t latent_library_delete_collection(void *handle, int64_t collection_id);
+void *latent_library_collection_photos(void *handle, int64_t collection_id);
+
+/* ---- advanced features ---- */
+void *latent_library_find_duplicates(void *handle);
+const char *latent_duplicate_groups_string(void *handle);
+void latent_duplicate_groups_free(void *handle);
+int32_t latent_library_relink_photo(void *handle, const char *photo_id, const char *new_path);
+
 /* ---- thumbnails (embedded camera previews) ---- */
 void *latent_library_thumbnail(void *handle, const char *photo_id);
 int32_t latent_thumbnail_info(void *thumb, int32_t *width, int32_t *height, char *format_buf,
