@@ -66,6 +66,9 @@ impl Mac {
                 preview_height: 1707,
                 source_width: 6000,
                 source_height: 4000,
+                session_id: String::new(),
+                session_name: String::new(),
+                folder: String::new(),
             })
             .unwrap();
         data

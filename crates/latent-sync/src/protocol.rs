@@ -1,4 +1,4 @@
-//! Wire protocol, version 1.
+//! Wire protocol, version 2 (session membership on assets; v1 peers still accepted).
 //!
 //! Every message travels inside the Noise channel ([`crate::channel`]) as one JSON
 //! document; preview bytes follow a [`Response::PreviewChunk`] header as one raw message.
@@ -10,12 +10,18 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Protocol version spoken by this build.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Oldest protocol version this build accepts.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
 /// Capabilities advertised by this build. A peer must not use a capability the other side
 /// did not advertise.
-pub const CAPABILITIES: &[&str] = &["edit/latent-edit/v1", "preview/lsp1", "conflicts/v1", "preview-resume/v1"];
+pub const CAPABILITIES: &[&str] = &[
+    "edit/latent-edit/v1",
+    "preview/lsp1",
+    "conflicts/v1",
+    "preview-resume/v1",
+    "sessions/v1",
+];
 /// Bonjour service type.
 pub const BONJOUR_SERVICE: &str = "_latent-sync._tcp";
 /// Default TCP port (any free port works; Bonjour advertises the real one).
@@ -117,6 +123,15 @@ pub struct AssetRecord {
     pub params: String,
     /// Server change sequence of this record (pull cursor).
     pub change_seq: i64,
+    /// Session catalog key when shared from a Session; empty for free-catalog shares.
+    #[serde(default)]
+    pub session_id: String,
+    /// Session display name; empty when not in a Session.
+    #[serde(default)]
+    pub session_name: String,
+    /// Session folder wire name: `capture` / `selects` / `output` / `trash`, or empty.
+    #[serde(default)]
+    pub folder: String,
 }
 
 /// Client → server.

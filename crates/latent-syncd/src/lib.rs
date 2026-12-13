@@ -155,6 +155,13 @@ pub fn share_photo(paths: &Paths, lib: &Library, needle: &str, long_edge: u32) -
             preview_height: report.preview.1,
             source_width: report.source.0,
             source_height: report.source.1,
+            session_id: lib.session_id().unwrap_or("").to_string(),
+            session_name: lib.session_name().unwrap_or("").to_string(),
+            folder: lib
+                .session()
+                .and_then(|s| latent_app::folder_of(&s.paths.root, &photo.path))
+                .map(|f| f.wire_name().to_string())
+                .unwrap_or_default(),
         })
         .map_err(|e| e.to_string())?;
     Ok(report)

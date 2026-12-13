@@ -78,9 +78,19 @@ duplicate and collision detection, batch renaming after import.
 ### P2-9 Culling and library management — done
 Shipped: schema migration v4 adds `rating` (0-5 stars), `color_label` (0-5 colors), `pick_flag` (-1/0/1) to the photos table, plus `keywords` and `photo_keywords` tables for many-to-many tag relationships. The Rust API exposes `set_rating`, `set_color_label`, `set_pick_flag`, `add_keyword`, `remove_keyword`, and `keywords` methods on both `Catalog` and `Library`. The C API adds corresponding functions (`latent_library_set_rating`, etc.) and extends `LatentPhotoSummary` with the new fields. The desktop UI displays stars (★), color labels, and pick/reject indicators in the grid, with keyboard shortcuts: 0-5 for stars, 6-9 for colors, P/X/U for pick/reject/unflag. Phase 4 adds a filter bar with sort dropdown (capture date, file name, import order, camera, rating, label), rating filter (≥N stars), color label filter, and "hide rejected" checkbox. `PhotoFilter` struct and `photos_filtered()` method support combined AND filters with keyword OR matching. Phase 5 adds text search across filename, camera model, and keywords (case-insensitive substring matching). Phase 6 adds smart collections: schema migration v5 adds `collections` table with filter criteria stored as JSON; Rust/C API for CRUD operations on collections; collections can be created, edited, deleted, and their photos retrieved. Phase 7 adds advanced features: duplicate detection (`find_duplicates()` groups photos by content_hash), missing-file relinking (`relink_photo()` updates file_path with conflict detection), and external-drive reconnect handling (already supported via `online`/`offline` status and `refresh_availability()`).
 
-### P2-10 Metadata depth
-Spec §7. Full EXIF/IPTC/GPS/copyright, XMP sidecar read/write, and preservation of source
-metadata unless the user opts out. Phase 1 stores a small EXIF subset in the catalog.
+### P2-10 Metadata depth — done
+Shipped: new `latent-meta` crate reads EXIF/GPS/IPTC-IIM/XMP from TIFF-family RAW, RW2,
+ORF, CR3, RAF and JPEG, writes companion `.xmp` sidecars without touching originals, and
+builds export EXIF/IPTC/XMP payloads. Catalog schema migration v6 adds `photo_metadata`
+(full EXIF JSON snapshot, searchable IPTC/copyright/location columns, GPS, sidecar path/hash).
+Import stores metadata (sidecar overrides embedded IPTC/culling when present). Library API
+covers show/set/refresh, optional auto-write XMP on metadata/culling edits (off by default),
+and export policies (`all`, `no-location`, `copyright-only`, `strip-all`; default preserves
+source metadata). CLI `latent meta …`, C ABI, Qt Metadata panel (read-only EXIF/GPS, editable
+IPTC/keywords, Write/Read XMP), Export → Metadata Policy menu, and Preferences auto-XMP
+toggle. Covered by `latent-meta` unit tests and `latent-app`/`latent-capi` integration tests.
+Remaining deliberately deferred: Lightroom catalog migration; writing metadata back into
+originals; mobile editing of IPTC over sync.
 
 ### P2-11 Catalog backups and restore
 Spec §7. Automatic consistent backups, integrity checks (the `integrity_check` plumbing exists),

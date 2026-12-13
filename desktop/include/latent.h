@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 /* ABI version. Must match LATENT_ABI_VERSION checked by the shell at startup. */
-#define LATENT_ABI_VERSION 2
+#define LATENT_ABI_VERSION 3
 
 /* Status codes. */
 #define LATENT_OK 0
@@ -201,10 +201,27 @@ const char *latent_version(void);
 int32_t latent_last_error(char *buf, size_t buf_len);
 int32_t latent_default_catalog_path(char *buf, size_t buf_len);
 int32_t latent_default_asset_dir(char *buf, size_t buf_len);
+int32_t latent_default_sessions_root(char *buf, size_t buf_len);
+
+/* Session folder codes. */
+#define LATENT_SESSION_CAPTURE 0
+#define LATENT_SESSION_SELECTS 1
+#define LATENT_SESSION_OUTPUT 2
+#define LATENT_SESSION_TRASH 3
 
 /* ---- library lifecycle ---- */
 void *latent_library_open(const char *catalog_path, const char *asset_dir,
                           const uint8_t *display_icc, size_t display_icc_len);
+void *latent_library_open_session(const char *session_dir,
+                                  const uint8_t *display_icc, size_t display_icc_len);
+int32_t latent_session_create(const char *sessions_root, const char *name,
+                              char *out_path, size_t out_len);
+int32_t latent_library_is_session(void *handle);
+int32_t latent_library_session_name(void *handle, char *buf, size_t buf_len);
+void *latent_library_photos_in_folder(void *handle, int32_t folder, int32_t sort);
+int32_t latent_library_move_to_folder(void *handle, const char *photo_id, int32_t folder);
+void *latent_library_import_into_capture(void *handle, const char *directory,
+                                         const LatentImportOptions *options);
 void latent_library_free(void *handle);
 const char *latent_library_diagnostics(void *handle);
 const char *latent_library_display_profile(void *handle);
@@ -290,12 +307,29 @@ int32_t latent_library_edit_change_seq(void *handle, int64_t *out);
 int32_t latent_library_as_shot_kelvin(void *handle, const char *photo_id, double *out_kelvin);
 double latent_kelvin_label(double as_shot_kelvin, double temperature);
 
+/* ---- metadata & XMP sidecars ---- */
+void latent_string_free(char *s);
+char *latent_library_metadata_json(void *handle, const char *photo_id);
+int32_t latent_library_set_descriptive_metadata_json(void *handle, const char *photo_id,
+                                                     const char *iptc_json);
+char *latent_library_write_xmp_sidecar(void *handle, const char *photo_id);
+int32_t latent_library_read_xmp_sidecar(void *handle, const char *photo_id, int32_t *out_found);
+int32_t latent_library_auto_write_xmp(void *handle, int32_t *out_enabled);
+int32_t latent_library_set_auto_write_xmp(void *handle, int32_t enabled);
+
 /* ---- export ---- */
 #define LATENT_EXPORT_JPEG 0
 #define LATENT_EXPORT_TIFF8 1
 #define LATENT_EXPORT_TIFF16 2
+#define LATENT_META_ALL 0
+#define LATENT_META_NO_LOCATION 1
+#define LATENT_META_COPYRIGHT_ONLY 2
+#define LATENT_META_STRIP_ALL 3
 int32_t latent_library_export(void *handle, const char *photo_id, const char *dest,
                               int32_t format, int32_t jpeg_quality, LatentExportReport *out);
+int32_t latent_library_export_with_metadata(void *handle, const char *photo_id, const char *dest,
+                                            int32_t format, int32_t jpeg_quality,
+                                            int32_t metadata_policy, LatentExportReport *out);
 
 /* ---- preferences and cache ---- */
 int32_t latent_library_preferences(void *handle, LatentPreferences *out);

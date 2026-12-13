@@ -111,15 +111,25 @@ public:
     /// Open a catalog. On failure returns false and sets `error`.
     static bool open(const QString &catalogPath, const QString &assetDir,
                      const QByteArray &displayIcc, Core *out, QString *error);
+    /// Open a Capture One–style Session directory.
+    static bool openSession(const QString &sessionDir, const QByteArray &displayIcc, Core *out,
+                            QString *error);
+    /// Create a new Session under the default Sessions root; writes absolute path to `outPath`.
+    static bool createSession(const QString &name, QString *outPath, QString *error);
 
     bool isValid() const { return static_cast<bool>(m_handle); }
+    bool isSession() const;
+    QString sessionName() const;
 
     QString diagnostics() const;
     QString displayProfileLabel() const;
 
     QVector<PhotoEntry> photos(int sort) const;
     QVector<PhotoEntry> photosFiltered(int sort, const LatentPhotoFilter &filter) const;
+    QVector<PhotoEntry> photosInFolder(int folder, int sort) const;
     bool importFolder(const QString &dir, bool verifyDecode, ImportResult *out, QString *error);
+    bool importIntoCapture(const QString &dir, bool verifyDecode, ImportResult *out, QString *error);
+    bool moveToFolder(const QString &photoId, int folder, QString *error);
     bool thumbnail(const QString &photoId, Thumbnail *out);
     bool render(const QString &photoId, const LatentRenderRequest &request, RenderedImage *out,
                 QString *error);
@@ -158,9 +168,26 @@ public:
     /// Get all keywords for a photo.
     QStringList keywords(const QString &photoId, QString *error) const;
 
+    /// Full EXIF/GPS/IPTC/culling metadata as JSON.
+    QString metadataJson(const QString &photoId, QString *error) const;
+    /// Update editable IPTC/copyright/location fields from JSON.
+    bool setDescriptiveMetadataJson(const QString &photoId, const QString &iptcJson,
+                                    QString *error);
+    /// Write companion .xmp sidecar; sets `outPath` to the written sidecar path.
+    bool writeXmpSidecar(const QString &photoId, QString *outPath, QString *error);
+    /// Read companion .xmp sidecar into the catalog; sets `outFound` to whether one existed.
+    bool readXmpSidecar(const QString &photoId, bool *outFound, QString *error);
+    /// Query/set automatic XMP sidecar writing on metadata/culling edits.
+    bool autoWriteXmp(bool *outEnabled, QString *error) const;
+    bool setAutoWriteXmp(bool enabled, QString *error);
+
     /// Full-resolution export of the photo with its current edits applied.
     bool exportImage(const QString &photoId, const QString &dest, int format, int jpegQuality,
                      LatentExportReport *out, QString *error);
+    /// Full-resolution export with explicit metadata preservation policy (`LATENT_META_*`).
+    bool exportImageWithMetadata(const QString &photoId, const QString &dest, int format,
+                                 int jpegQuality, int metadataPolicy, LatentExportReport *out,
+                                 QString *error);
 
     bool preferences(LatentPreferences *out, QString *error) const;
     bool setPreferences(const LatentPreferences &prefs, QString *error);
@@ -179,6 +206,7 @@ private:
 /// Paths the shell uses when the user has not chosen a catalog.
 double kelvinLabel(double asShot, double miredOffset);
 QString defaultCatalogPath();
+QString defaultSessionsRoot();
 QString defaultAssetDir();
 
 /// Latent version string from the core.

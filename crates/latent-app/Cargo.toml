@@ -14,6 +14,7 @@ latent-raw.workspace = true
 latent-render.workspace = true
 latent-catalog.workspace = true
 latent-edit.workspace = true
+latent-meta.workspace = true
 latent-sync.workspace = true
 
 [dev-dependencies]

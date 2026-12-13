@@ -18,6 +18,8 @@ latent-catalog.workspace = true
 latent-color.workspace = true
 latent-render.workspace = true
 latent-raw.workspace = true
+latent-meta.workspace = true
+serde_json.workspace = true
 # A regular dependency, not a dev-dependency: `latent fixtures` generates synthetic DNG
 # test files as a shipped command, so the generator is part of the binary.
 latent-dng-fixture.workspace = true

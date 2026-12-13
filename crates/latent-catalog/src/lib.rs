@@ -36,6 +36,7 @@ use latent_edit::EditParams;
 use latent_core::error::{Error, Result};
 use latent_core::meta::SourceMetadata;
 use latent_core::{ContentHash, PhotoId};
+use latent_meta::{DescriptiveMetadata, Exif, PhotoMetadata, XmpCulling};
 
 pub use schema::{AppliedMigration, CURRENT_SCHEMA_VERSION};
 
@@ -62,6 +63,10 @@ pub enum ImportMode {
     /// Reference the file where it already is. The original is never modified, moved or
     /// renamed.
     AddInPlace,
+    /// File was copied into a managed location (e.g. a Session `Capture/` folder) before
+    /// cataloguing. The catalogued path is the copy; the source outside the session is
+    /// left untouched.
+    Copy,
 }
 
 impl ImportMode {
@@ -70,6 +75,7 @@ impl ImportMode {
     pub fn as_str(self) -> &'static str {
         match self {
             ImportMode::AddInPlace => "add-in-place",
+            ImportMode::Copy => "copy",
         }
     }
 
@@ -77,6 +83,7 @@ impl ImportMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "add-in-place" => Some(ImportMode::AddInPlace),
+            "copy" => Some(ImportMode::Copy),
             _ => None,
         }
     }
@@ -822,11 +829,12 @@ impl Catalog {
             where_clauses.push(keyword_clause);
         }
         
-        // Text search: match against filename, camera model, or keywords
+        // Text search: match against filename, camera model, keywords, or IPTC metadata
         if let Some(ref search) = filter.search_text {
             if !search.trim().is_empty() {
                 let pattern = format!("%{}%", search.to_lowercase());
                 let param_idx = params.len() + 1;
+                params.push(Box::new(pattern.clone()));
                 params.push(Box::new(pattern.clone()));
                 params.push(Box::new(pattern.clone()));
                 params.push(Box::new(pattern));
@@ -835,8 +843,16 @@ impl Catalog {
                      OR LOWER(model) LIKE ?{1} \
                      OR photo_id IN (SELECT pk.photo_id FROM photo_keywords pk \
                                      JOIN keywords k ON pk.keyword_id = k.keyword_id \
-                                     WHERE LOWER(k.name) LIKE ?{2}))",
-                    param_idx, param_idx + 1, param_idx + 2
+                                     WHERE LOWER(k.name) LIKE ?{2}) \
+                     OR photo_id IN (SELECT pm.photo_id FROM photo_metadata pm \
+                                     WHERE LOWER(pm.title) LIKE ?{3} \
+                                        OR LOWER(pm.caption) LIKE ?{3} \
+                                        OR LOWER(pm.headline) LIKE ?{3} \
+                                        OR LOWER(pm.creator) LIKE ?{3} \
+                                        OR LOWER(pm.copyright) LIKE ?{3} \
+                                        OR LOWER(pm.city) LIKE ?{3} \
+                                        OR LOWER(pm.country) LIKE ?{3}))",
+                    param_idx, param_idx + 1, param_idx + 2, param_idx + 3
                 ));
             }
         }
@@ -946,7 +962,8 @@ impl Catalog {
         Ok(out)
     }
 
-    /// Relink a photo to a new file path. Used when the original file has moved.
+    /// Relink a photo to a new file path. Used when the original file has moved
+    /// (including Session folder moves Capture ↔ Selects ↔ Trash).
     pub fn relink_photo(&mut self, id: &PhotoId, new_path: &Path) -> Result<()> {
         // Check if the new path is already used by another photo
         let existing: Option<String> = self
@@ -964,10 +981,19 @@ impl Catalog {
                 new_path.display()
             )));
         }
+        let file_name = new_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| new_path.display().to_string());
         self.conn
             .execute(
-                "UPDATE photos SET file_path = ?1, online = 1, last_checked_unix = ?2 WHERE photo_id = ?3",
-                params![new_path.display().to_string(), now_unix(), id.to_hex()],
+                "UPDATE photos SET file_path = ?1, file_name = ?2, online = 1, last_checked_unix = ?3 WHERE photo_id = ?4",
+                params![
+                    new_path.display().to_string(),
+                    file_name,
+                    now_unix(),
+                    id.to_hex()
+                ],
             )
             .map_err(map_sqlite)?;
         Ok(())
@@ -1111,6 +1137,324 @@ impl Catalog {
             out.push(r.map_err(map_sqlite)?);
         }
         Ok(out)
+    }
+
+    /// Store or replace the full metadata row (EXIF/GPS + editable IPTC/rights + optional
+    /// sidecar tracking) for a photo.
+    pub fn set_photo_metadata(
+        &mut self,
+        id: &PhotoId,
+        meta: &PhotoMetadata,
+        sidecar_path: Option<&str>,
+        sidecar_hash: Option<&str>,
+    ) -> Result<()> {
+        let mut iptc = meta.iptc.clone();
+        iptc.sanitize();
+        let exif_json = serde_json::to_string(&meta.exif)
+            .map_err(|e| Error::Catalog(format!("cannot serialize EXIF metadata: {e}")))?;
+        let gps_pos = meta.exif.gps.as_ref().and_then(|g| g.position);
+        let lat = gps_pos.map(|p| p.latitude);
+        let lon = gps_pos.map(|p| p.longitude);
+        let alt = gps_pos.and_then(|p| p.altitude_m);
+        let marked: Option<i64> = iptc.copyright_marked.map(|b| if b { 1 } else { 0 });
+
+        fn s(o: &Option<String>) -> &str {
+            o.as_deref().unwrap_or("")
+        }
+        self.conn
+            .execute(
+                "INSERT INTO photo_metadata (
+                    photo_id, exif_json,
+                    title, caption, headline, creator, creator_title,
+                    copyright, copyright_marked, copyright_url, usage_terms,
+                    credit, source, instructions, job_id, caption_writer,
+                    sublocation, city, state, country, country_code,
+                    gps_latitude, gps_longitude, gps_altitude_m,
+                    sidecar_path, sidecar_hash, updated_at_unix
+                ) VALUES (
+                    ?1, ?2,
+                    ?3, ?4, ?5, ?6, ?7,
+                    ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15, ?16,
+                    ?17, ?18, ?19, ?20, ?21,
+                    ?22, ?23, ?24,
+                    ?25, ?26, ?27
+                )
+                ON CONFLICT(photo_id) DO UPDATE SET
+                    exif_json = excluded.exif_json,
+                    title = excluded.title,
+                    caption = excluded.caption,
+                    headline = excluded.headline,
+                    creator = excluded.creator,
+                    creator_title = excluded.creator_title,
+                    copyright = excluded.copyright,
+                    copyright_marked = excluded.copyright_marked,
+                    copyright_url = excluded.copyright_url,
+                    usage_terms = excluded.usage_terms,
+                    credit = excluded.credit,
+                    source = excluded.source,
+                    instructions = excluded.instructions,
+                    job_id = excluded.job_id,
+                    caption_writer = excluded.caption_writer,
+                    sublocation = excluded.sublocation,
+                    city = excluded.city,
+                    state = excluded.state,
+                    country = excluded.country,
+                    country_code = excluded.country_code,
+                    gps_latitude = excluded.gps_latitude,
+                    gps_longitude = excluded.gps_longitude,
+                    gps_altitude_m = excluded.gps_altitude_m,
+                    sidecar_path = CASE WHEN excluded.sidecar_path != '' THEN excluded.sidecar_path ELSE photo_metadata.sidecar_path END,
+                    sidecar_hash = CASE WHEN excluded.sidecar_hash != '' THEN excluded.sidecar_hash ELSE photo_metadata.sidecar_hash END,
+                    updated_at_unix = excluded.updated_at_unix",
+                params![
+                    id.to_hex(),
+                    exif_json,
+                    s(&iptc.title),
+                    s(&iptc.caption),
+                    s(&iptc.headline),
+                    s(&iptc.creator),
+                    s(&iptc.creator_title),
+                    s(&iptc.copyright),
+                    marked,
+                    s(&iptc.copyright_url),
+                    s(&iptc.usage_terms),
+                    s(&iptc.credit),
+                    s(&iptc.source),
+                    s(&iptc.instructions),
+                    s(&iptc.job_id),
+                    s(&iptc.caption_writer),
+                    s(&iptc.sublocation),
+                    s(&iptc.city),
+                    s(&iptc.state),
+                    s(&iptc.country),
+                    s(&iptc.country_code),
+                    lat,
+                    lon,
+                    alt,
+                    sidecar_path.unwrap_or(""),
+                    sidecar_hash.unwrap_or(""),
+                    now_unix(),
+                ],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Update only the user-editable IPTC/rights/location metadata for a photo, leaving its
+    /// source EXIF/GPS facts and sidecar tracking untouched.
+    pub fn set_descriptive_metadata(
+        &mut self,
+        id: &PhotoId,
+        iptc: &DescriptiveMetadata,
+    ) -> Result<()> {
+        if self.photo(id)?.is_none() {
+            return Err(Error::NotFound(format!("no photo with id {id} in this catalog")));
+        }
+        let mut iptc = iptc.clone();
+        iptc.sanitize();
+        let marked: Option<i64> = iptc.copyright_marked.map(|b| if b { 1 } else { 0 });
+        fn s(o: &Option<String>) -> &str {
+            o.as_deref().unwrap_or("")
+        }
+        self.conn
+            .execute(
+                "INSERT INTO photo_metadata (
+                    photo_id,
+                    title, caption, headline, creator, creator_title,
+                    copyright, copyright_marked, copyright_url, usage_terms,
+                    credit, source, instructions, job_id, caption_writer,
+                    sublocation, city, state, country, country_code,
+                    updated_at_unix
+                ) VALUES (
+                    ?1,
+                    ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20,
+                    ?21
+                )
+                ON CONFLICT(photo_id) DO UPDATE SET
+                    title = excluded.title,
+                    caption = excluded.caption,
+                    headline = excluded.headline,
+                    creator = excluded.creator,
+                    creator_title = excluded.creator_title,
+                    copyright = excluded.copyright,
+                    copyright_marked = excluded.copyright_marked,
+                    copyright_url = excluded.copyright_url,
+                    usage_terms = excluded.usage_terms,
+                    credit = excluded.credit,
+                    source = excluded.source,
+                    instructions = excluded.instructions,
+                    job_id = excluded.job_id,
+                    caption_writer = excluded.caption_writer,
+                    sublocation = excluded.sublocation,
+                    city = excluded.city,
+                    state = excluded.state,
+                    country = excluded.country,
+                    country_code = excluded.country_code,
+                    updated_at_unix = excluded.updated_at_unix",
+                params![
+                    id.to_hex(),
+                    s(&iptc.title),
+                    s(&iptc.caption),
+                    s(&iptc.headline),
+                    s(&iptc.creator),
+                    s(&iptc.creator_title),
+                    s(&iptc.copyright),
+                    marked,
+                    s(&iptc.copyright_url),
+                    s(&iptc.usage_terms),
+                    s(&iptc.credit),
+                    s(&iptc.source),
+                    s(&iptc.instructions),
+                    s(&iptc.job_id),
+                    s(&iptc.caption_writer),
+                    s(&iptc.sublocation),
+                    s(&iptc.city),
+                    s(&iptc.state),
+                    s(&iptc.country),
+                    s(&iptc.country_code),
+                    now_unix(),
+                ],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Read full metadata (EXIF/GPS, IPTC/rights/location, and authoritative culling state)
+    /// for a photo. Falls back to the basic `photos` row EXIF fields when no `photo_metadata`
+    /// row exists yet (e.g. a catalog upgraded from schema v5).
+    pub fn photo_metadata(&self, id: &PhotoId) -> Result<PhotoMetadata> {
+        let record = self
+            .photo(id)?
+            .ok_or_else(|| Error::NotFound(format!("no photo with id {id} in this catalog")))?;
+
+        let keywords = self.keywords(id)?;
+        let culling = XmpCulling {
+            rating: Some(record.rating),
+            color_label: Some(record.color_label),
+            pick_flag: Some(record.pick_flag),
+            keywords,
+        };
+
+        let row_opt: Option<(String, DescriptiveMetadata)> = self
+            .conn
+            .query_row(
+                "SELECT exif_json,
+                        title, caption, headline, creator, creator_title,
+                        copyright, copyright_marked, copyright_url, usage_terms,
+                        credit, source, instructions, job_id, caption_writer,
+                        sublocation, city, state, country, country_code
+                   FROM photo_metadata WHERE photo_id = ?1",
+                params![id.to_hex()],
+                |r| {
+                    let opt = |idx: usize| -> rusqlite::Result<Option<String>> {
+                        let s: String = r.get(idx)?;
+                        Ok(if s.is_empty() { None } else { Some(s) })
+                    };
+                    let marked: Option<i64> = r.get(7)?;
+                    let iptc = DescriptiveMetadata {
+                        title: opt(1)?,
+                        caption: opt(2)?,
+                        headline: opt(3)?,
+                        creator: opt(4)?,
+                        creator_title: opt(5)?,
+                        copyright: opt(6)?,
+                        copyright_marked: marked.map(|v| v != 0),
+                        copyright_url: opt(8)?,
+                        usage_terms: opt(9)?,
+                        credit: opt(10)?,
+                        source: opt(11)?,
+                        instructions: opt(12)?,
+                        job_id: opt(13)?,
+                        caption_writer: opt(14)?,
+                        sublocation: opt(15)?,
+                        city: opt(16)?,
+                        state: opt(17)?,
+                        country: opt(18)?,
+                        country_code: opt(19)?,
+                    };
+                    Ok((r.get::<_, String>(0)?, iptc))
+                },
+            )
+            .optional()
+            .map_err(map_sqlite)?;
+
+        let (mut exif, iptc) = match row_opt {
+            Some((exif_json, iptc)) => {
+                let exif: Exif = serde_json::from_str(&exif_json).unwrap_or_default();
+                (exif, iptc)
+            }
+            None => (Exif::default(), DescriptiveMetadata::default()),
+        };
+
+        // Fill any missing basic camera fields from the `photos` row (important for
+        // pre-v6 catalogs or synthetic fixtures that only set basic TIFF tags).
+        let m = &record.metadata;
+        if exif.make.is_none() && !m.make.is_empty() {
+            exif.make = Some(m.make.clone());
+        }
+        if exif.model.is_none() && !m.model.is_empty() {
+            exif.model = Some(m.model.clone());
+        }
+        if exif.software.is_none() && !m.software.is_empty() {
+            exif.software = Some(m.software.clone());
+        }
+        if exif.lens_model.is_none() && !m.lens.is_empty() {
+            exif.lens_model = Some(m.lens.clone());
+        }
+        if exif.iso.is_none() && m.iso_speed > 0.0 {
+            exif.iso = Some(m.iso_speed.round() as u32);
+        }
+        if exif.f_number.is_none() && m.aperture > 0.0 {
+            exif.f_number = Some(f64::from(m.aperture));
+        }
+        if exif.focal_length.is_none() && m.focal_length_mm > 0.0 {
+            exif.focal_length = Some(f64::from(m.focal_length_mm));
+        }
+
+        Ok(PhotoMetadata {
+            exif,
+            iptc,
+            culling,
+        })
+    }
+
+    /// Recorded companion XMP sidecar path and BLAKE3 hash, if any.
+    pub fn sidecar_info(&self, id: &PhotoId) -> Result<Option<(String, String)>> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT sidecar_path, sidecar_hash FROM photo_metadata WHERE photo_id = ?1",
+                params![id.to_hex()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite)?;
+        Ok(row.filter(|(p, _)| !p.is_empty()))
+    }
+
+    /// Update the recorded companion XMP sidecar path and BLAKE3 hash.
+    pub fn set_sidecar_info(
+        &mut self,
+        id: &PhotoId,
+        sidecar_path: &str,
+        sidecar_hash: &str,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO photo_metadata (photo_id, sidecar_path, sidecar_hash, updated_at_unix)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(photo_id) DO UPDATE SET
+                    sidecar_path = excluded.sidecar_path,
+                    sidecar_hash = excluded.sidecar_hash,
+                    updated_at_unix = excluded.updated_at_unix",
+                params![id.to_hex(), sidecar_path, sidecar_hash, now_unix()],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
     }
 
     /// List all smart collections, ordered by name.
@@ -2484,7 +2828,7 @@ mod tests {
                     "DROP TABLE edit_history; DROP TABLE edits; DELETE FROM schema_migrations WHERE version >= 3;
                      DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; DROP INDEX IF EXISTS photos_pick_flag;
                      ALTER TABLE photos DROP COLUMN rating; ALTER TABLE photos DROP COLUMN color_label; ALTER TABLE photos DROP COLUMN pick_flag;
-                     DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; DROP TABLE IF EXISTS collections;
+                     DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; DROP TABLE IF EXISTS collections; DROP TABLE IF EXISTS photo_metadata;
                      {}
                      INSERT INTO edit_history (photo_id, revision, schema_version, exposure_stops, temperature, tint,
                          contrast, saturation, crop_x, crop_y, crop_width, crop_height, crop_enabled, created_at_unix)
@@ -2583,7 +2927,7 @@ mod tests {
             let hash = ContentHash::from_hex("12".repeat(32));
             c.insert_photo(&input(Path::new("/a.dng"), &hash, &meta("A"))).unwrap();
             c.conn
-                .execute_batch("DROP TABLE edits; DROP TABLE edit_history; DROP TABLE preferences; DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; DROP TABLE IF EXISTS collections; DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; DROP INDEX IF EXISTS photos_pick_flag; ALTER TABLE photos DROP COLUMN rating; ALTER TABLE photos DROP COLUMN color_label; ALTER TABLE photos DROP COLUMN pick_flag; DELETE FROM schema_migrations WHERE version >= 2;")
+                .execute_batch("DROP TABLE edits; DROP TABLE edit_history; DROP TABLE preferences; DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; DROP TABLE IF EXISTS collections; DROP TABLE IF EXISTS photo_metadata; DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; DROP INDEX IF EXISTS photos_pick_flag; ALTER TABLE photos DROP COLUMN rating; ALTER TABLE photos DROP COLUMN color_label; ALTER TABLE photos DROP COLUMN pick_flag; DELETE FROM schema_migrations WHERE version >= 2;")
                 .unwrap();
         }
         let mut c = Catalog::open(&db, &assets).unwrap();
@@ -2597,6 +2941,95 @@ mod tests {
     #[test]
     fn import_mode_keys_round_trip() {
         assert_eq!(ImportMode::parse(ImportMode::AddInPlace.as_str()), Some(ImportMode::AddInPlace));
+        assert_eq!(ImportMode::parse(ImportMode::Copy.as_str()), Some(ImportMode::Copy));
         assert_eq!(ImportMode::parse("move"), None, "unimplemented modes must not parse");
+    }
+
+    #[test]
+    fn photo_metadata_round_trips_and_is_searchable() {
+        let mut t = TempCatalog::new("metadata");
+        let h1 = ContentHash::from_hex("a1".repeat(32));
+        let h2 = ContentHash::from_hex("b2".repeat(32));
+        let ImportDecision::Inserted(id1) = t
+            .catalog
+            .insert_photo(&input(Path::new("/shots/harbor.dng"), &h1, &meta("S1R")))
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+        let ImportDecision::Inserted(id2) = t
+            .catalog
+            .insert_photo(&input(Path::new("/shots/studio.dng"), &h2, &meta("GR4")))
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+
+        let pm = PhotoMetadata {
+            exif: Exif {
+                make: Some("Panasonic".into()),
+                model: Some("DC-S1RM2".into()),
+                iso: Some(640),
+                gps: Some(latent_meta::Gps {
+                    position: Some(latent_meta::GpsPosition {
+                        latitude: 47.6061,
+                        longitude: -122.3321,
+                        altitude_m: Some(15.0),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            iptc: DescriptiveMetadata {
+                title: Some("Puget Ferry".into()),
+                caption: Some("Fog over Elliott Bay".into()),
+                creator: Some("Jane Photographer".into()),
+                copyright: Some("© 2026 Jane Photographer".into()),
+                copyright_marked: Some(true),
+                city: Some("Seattle".into()),
+                country: Some("United States".into()),
+                ..Default::default()
+            },
+            culling: XmpCulling::default(),
+        };
+
+        t.catalog
+            .set_photo_metadata(&id1, &pm, Some("/shots/harbor.xmp"), Some("deadbeef"))
+            .unwrap();
+        t.catalog.set_rating(&id1, 4).unwrap();
+        t.catalog.add_keyword(&id1, "maritime").unwrap();
+
+        let loaded = t.catalog.photo_metadata(&id1).unwrap();
+        assert_eq!(loaded.exif.iso, Some(640));
+        assert_eq!(loaded.iptc.title.as_deref(), Some("Puget Ferry"));
+        assert_eq!(loaded.iptc.copyright_marked, Some(true));
+        assert_eq!(loaded.culling.rating, Some(4));
+        assert_eq!(loaded.culling.keywords, vec!["maritime"]);
+        assert_eq!(
+            t.catalog.sidecar_info(&id1).unwrap(),
+            Some(("/shots/harbor.xmp".into(), "deadbeef".into()))
+        );
+
+        // Updating descriptive metadata must not erase source EXIF or GPS.
+        let mut updated_iptc = loaded.iptc.clone();
+        updated_iptc.headline = Some("Morning Crossing".into());
+        t.catalog.set_descriptive_metadata(&id1, &updated_iptc).unwrap();
+        let after = t.catalog.photo_metadata(&id1).unwrap();
+        assert_eq!(after.iptc.headline.as_deref(), Some("Morning Crossing"));
+        assert_eq!(after.exif.iso, Some(640));
+        assert!(after.exif.gps.is_some());
+
+        // Text search matches IPTC city / creator / copyright.
+        let filter = PhotoFilter {
+            search_text: Some("seattle".into()),
+            ..Default::default()
+        };
+        let hits = t.catalog.photos_filtered(SortOrder::FileNameAsc, &filter).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].photo_id, id1);
+
+        // Pre-v6 fallback: photo 2 has no photo_metadata row, still returns its basic camera model.
+        let fallback = t.catalog.photo_metadata(&id2).unwrap();
+        assert_eq!(fallback.exif.model.as_deref(), Some("GR4"));
     }
 }

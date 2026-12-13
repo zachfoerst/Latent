@@ -16,7 +16,7 @@
 use latent_core::error::{Error, Result};
 
 /// Schema version this build of Latent writes.
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// One schema migration.
 pub struct Migration {
@@ -164,6 +164,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         description: "smart collections: saved filter criteria as named collections",
         sql: MIGRATION_5_SQL,
     },
+    Migration {
+        version: 6,
+        description: "metadata depth: full EXIF/GPS, editable IPTC/copyright/location and XMP sidecar tracking",
+        sql: MIGRATION_6_SQL,
+    },
 ];
 
 /// Phase 2 reconciliation (decision 0005): the phase-2 edit rows become `latent-edit/v1`
@@ -284,6 +289,53 @@ CREATE TABLE IF NOT EXISTS collections (
 );
 
 CREATE INDEX IF NOT EXISTS collections_name ON collections(name);
+"#;
+
+/// Phase 2 (P2-10): full EXIF/GPS, editable IPTC/copyright/location, and XMP sidecar tracking.
+///
+/// Full camera EXIF/GPS (including rationals, UTC offsets, serial numbers and lens specs) is
+/// stored as JSON in `exif_json`, while GPS coordinates and all user-editable IPTC Core /
+/// rights / location fields are stored as normal SQLite columns so they can be indexed and
+/// searched directly without JSON parsing.
+pub static MIGRATION_6_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS photo_metadata (
+    photo_id          TEXT    PRIMARY KEY REFERENCES photos(photo_id) ON DELETE CASCADE,
+    exif_json         TEXT    NOT NULL DEFAULT '{}',
+
+    title             TEXT    NOT NULL DEFAULT '',
+    caption           TEXT    NOT NULL DEFAULT '',
+    headline          TEXT    NOT NULL DEFAULT '',
+    creator           TEXT    NOT NULL DEFAULT '',
+    creator_title     TEXT    NOT NULL DEFAULT '',
+    copyright         TEXT    NOT NULL DEFAULT '',
+    copyright_marked  INTEGER,
+    copyright_url     TEXT    NOT NULL DEFAULT '',
+    usage_terms       TEXT    NOT NULL DEFAULT '',
+    credit            TEXT    NOT NULL DEFAULT '',
+    source            TEXT    NOT NULL DEFAULT '',
+    instructions      TEXT    NOT NULL DEFAULT '',
+    job_id            TEXT    NOT NULL DEFAULT '',
+    caption_writer    TEXT    NOT NULL DEFAULT '',
+    sublocation       TEXT    NOT NULL DEFAULT '',
+    city              TEXT    NOT NULL DEFAULT '',
+    state             TEXT    NOT NULL DEFAULT '',
+    country           TEXT    NOT NULL DEFAULT '',
+    country_code      TEXT    NOT NULL DEFAULT '',
+
+    gps_latitude      REAL,
+    gps_longitude     REAL,
+    gps_altitude_m    REAL,
+
+    sidecar_path      TEXT    NOT NULL DEFAULT '',
+    sidecar_hash      TEXT    NOT NULL DEFAULT '',
+    updated_at_unix   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS photo_metadata_creator ON photo_metadata(creator);
+CREATE INDEX IF NOT EXISTS photo_metadata_copyright ON photo_metadata(copyright);
+CREATE INDEX IF NOT EXISTS photo_metadata_city ON photo_metadata(city);
+CREATE INDEX IF NOT EXISTS photo_metadata_country ON photo_metadata(country);
+CREATE INDEX IF NOT EXISTS photo_metadata_gps ON photo_metadata(gps_latitude, gps_longitude);
 "#;
 
 /// Phase 2: non-destructive edit state, its history, and performance preferences.

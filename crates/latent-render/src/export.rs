@@ -20,6 +20,9 @@
 
 use latent_core::error::{Error, Result};
 use latent_core::image::ImageRgb8;
+use latent_meta::iptc::photoshop_irb;
+use latent_meta::tiffwrite::{tiff_stream, IfdBuilder, Value};
+use latent_meta::ExportMetadataPayloads;
 
 /// Output container and its settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,12 +80,23 @@ impl ExportFormat {
 /// `icc` is the exact profile bytes used for the render's destination, so the file carries
 /// the transform it actually went through rather than a nominal one.
 pub fn export_image(image: &ImageRgb8, format: ExportFormat, icc: &[u8]) -> Result<Vec<u8>> {
+    export_image_with_metadata(image, format, icc, None)
+}
+
+/// Encode a display-referred image, embedding the output ICC profile and optional EXIF,
+/// GPS, IPTC-IIM and XMP metadata payloads.
+pub fn export_image_with_metadata(
+    image: &ImageRgb8,
+    format: ExportFormat,
+    icc: &[u8],
+    metadata: Option<&ExportMetadataPayloads>,
+) -> Result<Vec<u8>> {
     if image.width() == 0 || image.height() == 0 {
         return Err(Error::Geometry("cannot export an empty image".into()));
     }
     match format {
-        ExportFormat::Jpeg { quality } => encode_jpeg(image, quality, icc),
-        ExportFormat::Tiff { bits } => encode_tiff(image, bits, icc),
+        ExportFormat::Jpeg { quality } => encode_jpeg(image, quality, icc, metadata),
+        ExportFormat::Tiff { bits } => encode_tiff(image, bits, icc, metadata),
     }
 }
 
@@ -101,10 +115,15 @@ pub fn encode_thumbnail_jpeg(image: &ImageRgb8, max_edge: u32, quality: u8) -> R
     } else {
         image.clone()
     };
-    encode_jpeg(&scaled, quality, &[])
+    encode_jpeg(&scaled, quality, &[], None)
 }
 
-fn encode_jpeg(image: &ImageRgb8, quality: u8, icc: &[u8]) -> Result<Vec<u8>> {
+fn encode_jpeg(
+    image: &ImageRgb8,
+    quality: u8,
+    icc: &[u8],
+    metadata: Option<&ExportMetadataPayloads>,
+) -> Result<Vec<u8>> {
     if !(1..=100).contains(&quality) {
         return Err(Error::InvalidArgument(format!(
             "JPEG quality must be 1..=100, got {quality}"
@@ -125,33 +144,63 @@ fn encode_jpeg(image: &ImageRgb8, quality: u8, icc: &[u8]) -> Result<Vec<u8>> {
             context: "JPEG encode".into(),
             detail: e.to_string(),
         })?;
-    if icc.is_empty() {
+
+    let has_meta = metadata.is_some_and(|m| !m.is_empty());
+    if icc.is_empty() && !has_meta {
         return Ok(buf);
     }
-    Ok(embed_icc_app2(&buf, icc))
+    Ok(embed_jpeg_segments(&buf, icc, metadata))
 }
 
-/// Insert an ICC_PROFILE APP2 segment immediately after the JPEG SOI marker.
-///
-/// Position matters: the segment must precede SOF for readers to apply it to the image
-/// data, and immediately after SOI is where every writer puts it. Multi-chunk profiles are
-/// not needed here (sRGB is a few kilobytes) but the header carries sequence fields so a
-/// reader that expects them parses correctly.
-fn embed_icc_app2(jpeg: &[u8], icc: &[u8]) -> Vec<u8> {
-    const HEADER: &[u8] = b"ICC_PROFILE\0";
-    let payload = HEADER.len() + 2 + icc.len(); // identifier + seq/count + data
-    let segment_len = payload + 2; // plus the length field itself
-    debug_assert!(segment_len <= 0xFFFF, "ICC profile too large for a single APP2 segment");
+/// Insert metadata (APP1 EXIF, APP1 XMP, APP13 IPTC) and ICC_PROFILE (APP2) segments
+/// immediately after the JPEG SOI marker (`FF D8`), preceding SOF/SOS.
+fn embed_jpeg_segments(
+    jpeg: &[u8],
+    icc: &[u8],
+    metadata: Option<&ExportMetadataPayloads>,
+) -> Vec<u8> {
+    let mut segments: Vec<u8> = Vec::new();
 
-    let mut out = Vec::with_capacity(jpeg.len() + segment_len + 2);
+    fn push_segment(out: &mut Vec<u8>, marker: u8, header: &[u8], payload: &[u8]) {
+        let total = header.len() + payload.len() + 2;
+        if total > 0xFFFF {
+            // Single-segment JPEG APP limit is 65535 bytes; skip rather than corrupt.
+            return;
+        }
+        out.push(0xFF);
+        out.push(marker);
+        out.extend_from_slice(&(total as u16).to_be_bytes());
+        out.extend_from_slice(header);
+        out.extend_from_slice(payload);
+    }
+
+    if let Some(meta) = metadata {
+        if let Some(ifd0) = &meta.exif_ifd0 {
+            let tiff = tiff_stream(ifd0);
+            push_segment(&mut segments, 0xE1, b"Exif\0\0", &tiff);
+        }
+        if let Some(xmp) = &meta.xmp_packet {
+            push_segment(
+                &mut segments,
+                0xE1,
+                b"http://ns.adobe.com/xap/1.0/\0",
+                xmp.as_bytes(),
+            );
+        }
+        if let Some(iim) = &meta.iptc_iim {
+            let irb = photoshop_irb(iim);
+            push_segment(&mut segments, 0xED, b"Photoshop 3.0\0", &irb);
+        }
+    }
+
+    if !icc.is_empty() {
+        const ICC_HEADER: &[u8] = b"ICC_PROFILE\0\x01\x01";
+        push_segment(&mut segments, 0xE2, ICC_HEADER, icc);
+    }
+
+    let mut out = Vec::with_capacity(jpeg.len() + segments.len());
     out.extend_from_slice(&jpeg[..2]); // SOI
-    out.push(0xFF);
-    out.push(0xE2); // APP2
-    out.extend_from_slice(&(segment_len as u16).to_be_bytes());
-    out.extend_from_slice(HEADER);
-    out.push(1); // chunk sequence number
-    out.push(1); // total chunks
-    out.extend_from_slice(icc);
+    out.extend_from_slice(&segments);
     out.extend_from_slice(&jpeg[2..]);
     out
 }
@@ -209,9 +258,16 @@ const TIFF_TAG_SAMPLES_PER_PIXEL: u16 = 277;
 const TIFF_TAG_ROWS_PER_STRIP: u16 = 278;
 const TIFF_TAG_STRIP_BYTE_COUNTS: u16 = 279;
 const TIFF_TAG_PLANAR_CONFIG: u16 = 284;
+const TIFF_TAG_XMP: u16 = 700;
+const TIFF_TAG_IPTC_NAA: u16 = 33723;
 const TIFF_TAG_ICC_PROFILE: u16 = 34675;
 
-fn encode_tiff(image: &ImageRgb8, bits: TiffDepth, icc: &[u8]) -> Result<Vec<u8>> {
+fn encode_tiff(
+    image: &ImageRgb8,
+    bits: TiffDepth,
+    icc: &[u8],
+    metadata: Option<&ExportMetadataPayloads>,
+) -> Result<Vec<u8>> {
     let (w, h) = (image.width(), image.height());
     let bytes_per_sample = match bits {
         TiffDepth::Eight => 1usize,
@@ -220,8 +276,7 @@ fn encode_tiff(image: &ImageRgb8, bits: TiffDepth, icc: &[u8]) -> Result<Vec<u8>
     let pixel_bytes = bytes_per_sample * 3;
     let strip_bytes = (w as usize) * (h as usize) * pixel_bytes;
 
-    // Pixel data first, then the IFD, then out-of-line tag values. Any order is legal as
-    // long as the offsets agree; data-first keeps the header small and the IFD contiguous.
+    // Pixel data first, then the IFD, then out-of-line tag values and sub-IFDs.
     let header_size = 8usize;
     let data_offset = header_size as u32;
 
@@ -236,47 +291,45 @@ fn encode_tiff(image: &ImageRgb8, bits: TiffDepth, icc: &[u8]) -> Result<Vec<u8>
         }
     }
 
-    let entries: [(u16, u16, u32, u32, Option<Vec<u8>>); 11] = [
-        (TIFF_TAG_IMAGE_WIDTH, 4, 1, w, None),
-        (TIFF_TAG_IMAGE_LENGTH, 4, 1, h, None),
-        (
-            TIFF_TAG_BITS_PER_SAMPLE,
-            3,
-            3,
-            0,
-            Some(match bits {
-                TiffDepth::Eight => vec![8, 0, 8, 0, 8, 0],
-                TiffDepth::Sixteen => vec![16, 0, 16, 0, 16, 0],
-            }),
-        ),
-        (TIFF_TAG_COMPRESSION, 3, 1, 1, None), // uncompressed
-        (TIFF_TAG_PHOTOMETRIC, 3, 1, 2, None), // RGB
-        (TIFF_TAG_STRIP_OFFSETS, 4, 1, data_offset, None),
-        (TIFF_TAG_SAMPLES_PER_PIXEL, 3, 1, 3, None),
-        (TIFF_TAG_ROWS_PER_STRIP, 4, 1, h, None),
-        (TIFF_TAG_STRIP_BYTE_COUNTS, 4, 1, strip_bytes as u32, None),
-        (TIFF_TAG_PLANAR_CONFIG, 3, 1, 1, None),
-        (
-            TIFF_TAG_ICC_PROFILE,
-            7, // UNDEFINED
-            icc.len() as u32,
-            0,
-            if icc.is_empty() { None } else { Some(icc.to_vec()) },
-        ),
-    ];
-    let live: Vec<&(u16, u16, u32, u32, Option<Vec<u8>>)> =
-        entries.iter().filter(|e| e.4.is_none() || e.2 > 0).collect();
+    // Start from the EXIF IFD0 (carrying Make/Model/Artist/Copyright/Software plus
+    // EXIF & GPS sub-IFDs) if metadata is being preserved, then enforce image structure tags.
+    let mut ifd0 = metadata
+        .and_then(|m| m.exif_ifd0.clone())
+        .unwrap_or_else(IfdBuilder::new);
 
-    let ifd_offset = data_offset as usize + strip_bytes;
-    // Align the IFD to a word boundary.
-    let ifd_offset = (ifd_offset + 1) & !1;
-    let ifd_size = 2 + live.len() * 12 + 4;
-    let mut out_of_line_offset = ifd_offset + ifd_size;
-    while out_of_line_offset % 2 != 0 {
-        out_of_line_offset += 1;
+    ifd0.set(TIFF_TAG_IMAGE_WIDTH, Value::Long(vec![w]));
+    ifd0.set(TIFF_TAG_IMAGE_LENGTH, Value::Long(vec![h]));
+    ifd0.set(
+        TIFF_TAG_BITS_PER_SAMPLE,
+        Value::Short(match bits {
+            TiffDepth::Eight => vec![8, 8, 8],
+            TiffDepth::Sixteen => vec![16, 16, 16],
+        }),
+    );
+    ifd0.set(TIFF_TAG_COMPRESSION, Value::Short(vec![1])); // uncompressed
+    ifd0.set(TIFF_TAG_PHOTOMETRIC, Value::Short(vec![2])); // RGB
+    ifd0.set(TIFF_TAG_STRIP_OFFSETS, Value::Long(vec![data_offset]));
+    ifd0.set(TIFF_TAG_SAMPLES_PER_PIXEL, Value::Short(vec![3]));
+    ifd0.set(TIFF_TAG_ROWS_PER_STRIP, Value::Long(vec![h]));
+    ifd0.set(TIFF_TAG_STRIP_BYTE_COUNTS, Value::Long(vec![strip_bytes as u32]));
+    ifd0.set(TIFF_TAG_PLANAR_CONFIG, Value::Short(vec![1]));
+
+    if !icc.is_empty() {
+        ifd0.set(TIFF_TAG_ICC_PROFILE, Value::Undefined(icc.to_vec()));
+    }
+    if let Some(meta) = metadata {
+        if let Some(xmp) = &meta.xmp_packet {
+            ifd0.set(TIFF_TAG_XMP, Value::Byte(xmp.as_bytes().to_vec()));
+        }
+        if let Some(iim) = &meta.iptc_iim {
+            ifd0.set(TIFF_TAG_IPTC_NAA, Value::Undefined(iim.clone()));
+        }
     }
 
-    let mut out = Vec::with_capacity(out_of_line_offset + strip_bytes);
+    let ifd_offset = (data_offset as usize + strip_bytes + 1) & !1;
+    let ifd_bytes = ifd0.serialize(ifd_offset as u32, 0);
+
+    let mut out = Vec::with_capacity(ifd_offset + ifd_bytes.len());
     out.extend_from_slice(b"II");
     out.extend_from_slice(&42u16.to_le_bytes());
     out.extend_from_slice(&(ifd_offset as u32).to_le_bytes());
@@ -284,39 +337,7 @@ fn encode_tiff(image: &ImageRgb8, bits: TiffDepth, icc: &[u8]) -> Result<Vec<u8>
     while out.len() < ifd_offset {
         out.push(0);
     }
-    out.extend_from_slice(&(live.len() as u16).to_le_bytes());
-
-    let mut out_of_line: Vec<u8> = Vec::new();
-    for (tag, ty, count, value, payload) in &live {
-        out.extend_from_slice(&tag.to_le_bytes());
-        out.extend_from_slice(&ty.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        match payload {
-            None => {
-                let mut field = [0u8; 4];
-                let v = value.to_le_bytes();
-                let n = (*ty as usize).min(4);
-                field[..n.min(4)].copy_from_slice(&v[..n.min(4)]);
-                out.extend_from_slice(&field);
-            }
-            Some(bytes) => {
-                // Align first, then record: the offset written into the IFD must be the
-                // position the payload actually lands at.
-                while out_of_line_offset % 2 != 0 {
-                    out_of_line.push(0);
-                    out_of_line_offset += 1;
-                }
-                out.extend_from_slice(&(out_of_line_offset as u32).to_le_bytes());
-                out_of_line.extend_from_slice(bytes);
-                out_of_line_offset += bytes.len();
-            }
-        }
-    }
-    out.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
-    while out.len() < out_of_line_offset - out_of_line.len() {
-        out.push(0);
-    }
-    out.extend_from_slice(&out_of_line);
+    out.extend_from_slice(&ifd_bytes);
     Ok(out)
 }
 
@@ -474,6 +495,106 @@ mod tests {
         let small = gradient(50, 40);
         let thumb = encode_thumbnail_jpeg(&small, 100, 85).unwrap();
         assert_eq!(jpeg_sof_dimensions(&thumb).unwrap(), (50, 40));
+    }
+
+    #[test]
+    fn jpeg_and_tiff_exports_embed_and_strip_metadata_cleanly() {
+        let img = gradient(16, 12);
+        let icc = b"fake-srgb-icc-profile";
+        let meta = latent_meta::PhotoMetadata {
+            exif: latent_meta::Exif {
+                make: Some("Panasonic".into()),
+                model: Some("DC-S1RM2".into()),
+                iso: Some(400),
+                exposure_time: Some(latent_meta::Rational { num: 1, den: 250 }),
+                gps: Some(latent_meta::Gps {
+                    position: Some(latent_meta::GpsPosition {
+                        latitude: 47.6061,
+                        longitude: -122.3321,
+                        altitude_m: Some(20.0),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            iptc: latent_meta::DescriptiveMetadata {
+                title: Some("Rainy Ferry".into()),
+                creator: Some("Jane Doe".into()),
+                copyright: Some("© 2026 Jane Doe".into()),
+                city: Some("Seattle".into()),
+                ..Default::default()
+            },
+            culling: latent_meta::XmpCulling {
+                rating: Some(5),
+                color_label: Some(4),
+                pick_flag: Some(1),
+                keywords: vec!["ferry".into(), "rain".into()],
+            },
+        };
+
+        let all = latent_meta::build_export_payloads(
+            &meta,
+            latent_meta::ExportMetadataOptions::all(),
+            "Latent test",
+            16,
+            12,
+            Some("2026:12:12 19:00:00"),
+        );
+
+        // JPEG with full metadata preserves EXIF, GPS, IPTC, XMP and ICC.
+        let jpg = export_image_with_metadata(&img, ExportFormat::Jpeg { quality: 92 }, icc, Some(&all)).unwrap();
+        assert_eq!(read_icc_from_jpeg(&jpg).as_deref(), Some(&icc[..]));
+        assert_eq!(jpeg_sof_dimensions(&jpg), Some((16, 12)));
+        let parsed_jpg = latent_meta::container::read_bytes(&jpg);
+        assert_eq!(parsed_jpg.exif.make.as_deref(), Some("Panasonic"));
+        assert_eq!(parsed_jpg.exif.iso, Some(400));
+        assert!(parsed_jpg.exif.gps.as_ref().and_then(|g| g.position).is_some());
+        assert_eq!(parsed_jpg.iptc.as_ref().and_then(|i| i.city.as_deref()), Some("Seattle"));
+        let xmp = latent_meta::parse_xmp(parsed_jpg.xmp_packet.as_deref().unwrap()).unwrap();
+        assert_eq!(xmp.metadata.iptc.copyright.as_deref(), Some("© 2026 Jane Doe"));
+        assert_eq!(xmp.metadata.culling.keywords, vec!["ferry", "rain"]);
+
+        // TIFF with full metadata preserves EXIF, GPS, IPTC, XMP and ICC.
+        let tif = export_image_with_metadata(&img, ExportFormat::Tiff { bits: TiffDepth::Eight }, icc, Some(&all)).unwrap();
+        assert_eq!(read_icc_from_tiff(&tif).as_deref(), Some(&icc[..]));
+        let parsed_tif = latent_meta::container::read_bytes(&tif);
+        assert_eq!(parsed_tif.exif.make.as_deref(), Some("Panasonic"));
+        assert_eq!(parsed_tif.exif.iso, Some(400));
+        assert!(parsed_tif.exif.gps.as_ref().and_then(|g| g.position).is_some());
+        assert_eq!(parsed_tif.iptc.as_ref().and_then(|i| i.city.as_deref()), Some("Seattle"));
+        assert!(parsed_tif.xmp_packet.is_some());
+
+        // Strip-all opt-out removes EXIF/GPS/IPTC/XMP while keeping ICC profile.
+        let stripped = latent_meta::build_export_payloads(
+            &meta,
+            latent_meta::ExportMetadataOptions::strip_all(),
+            "Latent test",
+            16,
+            12,
+            None,
+        );
+        let jpg_clean = export_image_with_metadata(&img, ExportFormat::Jpeg { quality: 92 }, icc, Some(&stripped)).unwrap();
+        assert_eq!(read_icc_from_jpeg(&jpg_clean).as_deref(), Some(&icc[..]));
+        let parsed_clean = latent_meta::container::read_bytes(&jpg_clean);
+        assert!(parsed_clean.exif.is_empty());
+        assert!(parsed_clean.iptc.is_none());
+        assert!(parsed_clean.xmp_packet.is_none());
+
+        // No-location preset keeps camera EXIF & copyright, strips GPS & IPTC city.
+        let noloc = latent_meta::build_export_payloads(
+            &meta,
+            latent_meta::ExportMetadataOptions::no_location(),
+            "Latent test",
+            16,
+            12,
+            None,
+        );
+        let jpg_noloc = export_image_with_metadata(&img, ExportFormat::Jpeg { quality: 92 }, icc, Some(&noloc)).unwrap();
+        let parsed_noloc = latent_meta::container::read_bytes(&jpg_noloc);
+        assert_eq!(parsed_noloc.exif.make.as_deref(), Some("Panasonic"));
+        assert!(parsed_noloc.exif.gps.is_none());
+        assert!(parsed_noloc.iptc.as_ref().and_then(|i| i.city.as_deref()).is_none());
+        assert_eq!(parsed_noloc.exif.copyright.as_deref(), Some("© 2026 Jane Doe"));
     }
 
     /// Minimal SOF0/SOF2 scan for dimensions; enough to verify what an encoder wrote.

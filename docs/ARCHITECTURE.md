@@ -15,9 +15,10 @@ latent-raw           depends on core; owns the ONLY C++ boundary (LibRaw shim)
    ▲
 latent-render        depends on core, color, raw; owns the pipeline composition and timings
 latent-catalog       depends on core; owns ALL SQLite
+latent-meta          depends on core; EXIF/GPS/IPTC/XMP read, XMP sidecars, export payloads
    ▲
 latent-app           depends on the above; the ONE application API (import, list, render,
-                     availability, diagnostics). No imaging logic, no SQL.
+                     availability, diagnostics, metadata). No imaging logic, no SQL.
    ▲
 latent-capi          depends on app + core; the narrow versioned C ABI. No logic of its own.
    ▲

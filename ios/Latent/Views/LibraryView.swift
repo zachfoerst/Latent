@@ -5,8 +5,6 @@ struct LibraryView: View {
     @State private var showMac = false
     @Binding var openAsset: String?
 
-    private let columns = [GridItem(.adaptive(minimum: 108), spacing: 2)]
-
     var body: some View {
         NavigationStack {
             Group {
@@ -24,15 +22,7 @@ struct LibraryView: View {
                     ContentUnavailableView("Nothing shared yet", systemImage: "photo.on.rectangle",
                                            description: Text("On the Mac, run `latent-syncd share <photo>` to send smart previews to this iPhone."))
                 } else {
-                    ScrollView {
-                        LazyVGrid(columns: columns, spacing: 2) {
-                            ForEach(model.assets) { a in
-                                NavigationLink(value: a.asset_id) { Tile(asset: a) }
-                                    .disabled(!a.isReady)
-                            }
-                        }
-                    }
-                    .refreshable { model.syncNow() }
+                    SessionsListView(sessions: Self.groupSessions(model.assets))
                 }
             }
             .navigationTitle("Library")
@@ -56,11 +46,104 @@ struct LibraryView: View {
             .sheet(isPresented: $showMac) { MacView() }
             .task {
                 #if DEBUG
-                // Automation hook (ios/README.md): open the pairing sheet, which then pairs.
                 if !model.isPaired, UserDefaults.standard.string(forKey: "LatentPairAddress") != nil { showMac = true }
                 #endif
             }
         }
+    }
+
+    /// Group flat assets into Session → folder → photos (mirrors the Mac Session tree).
+    static func groupSessions(_ assets: [Asset]) -> [SessionGroup] {
+        var bySession: [String: (name: String, folders: [String: [Asset]])] = [:]
+        for a in assets {
+            let sid = a.session_id.isEmpty ? "_library" : a.session_id
+            let sname = a.sessionDisplayName
+            var entry = bySession[sid] ?? (name: sname, folders: [:])
+            entry.name = sname
+            let folderKey = a.folder.isEmpty ? "photos" : a.folder.lowercased()
+            entry.folders[folderKey, default: []].append(a)
+            bySession[sid] = entry
+        }
+        let folderOrder = ["capture", "selects", "output", "trash", "photos"]
+        return bySession.keys.sorted { a, b in
+            bySession[a]!.name.localizedCaseInsensitiveCompare(bySession[b]!.name) == .orderedAscending
+        }.map { sid in
+            let entry = bySession[sid]!
+            let folders = folderOrder.compactMap { key -> FolderGroup? in
+                guard let list = entry.folders[key], !list.isEmpty else { return nil }
+                let sample = list[0]
+                return FolderGroup(
+                    id: "\(sid)/\(key)",
+                    name: sample.folderDisplayName,
+                    wireName: key,
+                    assets: list
+                )
+            } + entry.folders.keys.filter { !folderOrder.contains($0) }.sorted().compactMap { key in
+                guard let list = entry.folders[key], !list.isEmpty else { return nil }
+                return FolderGroup(id: "\(sid)/\(key)", name: list[0].folderDisplayName, wireName: key, assets: list)
+            }
+            return SessionGroup(id: sid, name: entry.name, folders: folders)
+        }
+    }
+}
+
+private struct SessionsListView: View {
+    let sessions: [SessionGroup]
+
+    var body: some View {
+        List {
+            ForEach(sessions) { session in
+                NavigationLink(value: session) {
+                    Label(session.name, systemImage: "folder")
+                }
+            }
+        }
+        .navigationDestination(for: SessionGroup.self) { session in
+            SessionFoldersView(session: session)
+        }
+    }
+}
+
+private struct SessionFoldersView: View {
+    let session: SessionGroup
+
+    var body: some View {
+        List {
+            ForEach(session.folders) { folder in
+                NavigationLink(value: folder) {
+                    HStack {
+                        Label(folder.name, systemImage: "photo.on.rectangle")
+                        Spacer()
+                        Text("\(folder.assets.count)")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+            }
+        }
+        .navigationTitle(session.name)
+        .navigationDestination(for: FolderGroup.self) { folder in
+            FolderGridView(folder: folder)
+        }
+    }
+}
+
+private struct FolderGridView: View {
+    @EnvironmentObject var model: AppModel
+    let folder: FolderGroup
+    private let columns = [GridItem(.adaptive(minimum: 108), spacing: 2)]
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: columns, spacing: 2) {
+                ForEach(folder.assets) { a in
+                    NavigationLink(value: a.asset_id) { Tile(asset: a) }
+                        .disabled(!a.isReady)
+                }
+            }
+        }
+        .navigationTitle(folder.name)
+        .refreshable { model.syncNow() }
     }
 }
 

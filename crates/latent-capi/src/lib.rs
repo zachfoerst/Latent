@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::ptr;
 
 use latent_app::{
-    ImportReport, Library, PhotoSummary, RenderRequest, RenderedPhoto, Thumbnail,
+    ImportReport, Library, PhotoSummary, RenderRequest, RenderedPhoto, SessionFolder, Thumbnail,
 };
 use latent_edit::EditParams;
 use latent_catalog::SortOrder;
@@ -40,7 +40,7 @@ use latent_core::PhotoId;
 
 /// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
 /// against a core whose version does not match.
-pub const ABI_VERSION: i32 = 2;
+pub const ABI_VERSION: i32 = 3;
 
 /// Success.
 pub const LATENT_OK: i32 = 0;
@@ -222,6 +222,201 @@ pub unsafe extern "C" fn latent_library_open(
             diagnostics,
             display_label,
         }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Session folder codes for [`latent_library_photos_in_folder`] / move / import.
+pub const LATENT_SESSION_CAPTURE: i32 = 0;
+/// Selects folder.
+pub const LATENT_SESSION_SELECTS: i32 = 1;
+/// Output folder.
+pub const LATENT_SESSION_OUTPUT: i32 = 2;
+/// Trash folder.
+pub const LATENT_SESSION_TRASH: i32 = 3;
+
+fn session_folder_from_code(code: i32) -> Result<SessionFolder, String> {
+    match code {
+        LATENT_SESSION_CAPTURE => Ok(SessionFolder::Capture),
+        LATENT_SESSION_SELECTS => Ok(SessionFolder::Selects),
+        LATENT_SESSION_OUTPUT => Ok(SessionFolder::Output),
+        LATENT_SESSION_TRASH => Ok(SessionFolder::Trash),
+        _ => Err(format!("unknown session folder code {code}")),
+    }
+}
+
+/// Default Sessions root directory (`…/Latent/Sessions`).
+#[no_mangle]
+pub unsafe extern "C" fn latent_default_sessions_root(buf: *mut c_char, buf_len: usize) -> i32 {
+    match guard("latent_default_sessions_root", || {
+        if buf.is_null() || buf_len == 0 {
+            return Err("null buffer".into());
+        }
+        let path = latent_app::default_sessions_root();
+        write_fixed(buf, buf_len, &path.display().to_string());
+        Ok(LATENT_OK)
+    }) {
+        Ok(v) => v,
+        Err(c) => c,
+    }
+}
+
+/// Create a new Session under `sessions_root` named `name`. Writes the absolute session
+/// directory into `out_path`. Does not open it.
+#[no_mangle]
+pub unsafe extern "C" fn latent_session_create(
+    sessions_root: *const c_char,
+    name: *const c_char,
+    out_path: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    match guard("latent_session_create", || {
+        let root = cstr_to_path(sessions_root)?;
+        let name = cstr_to_str(name)?;
+        let paths = latent_app::create_session(&root, &name).map_err(|e| e.to_string())?;
+        if !out_path.is_null() && out_len > 0 {
+            write_fixed(out_path, out_len, &paths.root.display().to_string());
+        }
+        Ok(LATENT_OK)
+    }) {
+        Ok(v) => v,
+        Err(c) => c,
+    }
+}
+
+/// Open a Session directory. Same ownership rules as [`latent_library_open`].
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_open_session(
+    session_dir: *const c_char,
+    display_icc: *const u8,
+    display_icc_len: usize,
+) -> *mut c_void {
+    let result = guard("latent_library_open_session", || {
+        let dir = cstr_to_path(session_dir)?;
+        let icc = if display_icc.is_null() || display_icc_len == 0 {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(display_icc, display_icc_len).to_vec())
+        };
+        let library = Library::open_session(&dir, icc).map_err(|e| e.to_string())?;
+        let display_label = CString::new(library.display_profile_label()).map_err(|e| e.to_string())?;
+        let diagnostics = CString::new(library.diagnostics().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        Ok(Box::new(LibraryHandle {
+            library,
+            diagnostics,
+            display_label,
+        }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// 1 when the library is a Session, else 0.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_is_session(handle: *mut c_void) -> i32 {
+    match guard("latent_library_is_session", || {
+        let h = as_library(handle)?;
+        Ok(if h.library.session().is_some() { 1 } else { 0 })
+    }) {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+}
+
+/// Session display name into `buf`, or empty when not a Session.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_session_name(
+    handle: *mut c_void,
+    buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    match guard("latent_library_session_name", || {
+        let h = as_library(handle)?;
+        let name = h.library.session_name().unwrap_or("");
+        write_fixed(buf, buf_len, name);
+        Ok(LATENT_OK)
+    }) {
+        Ok(v) => v,
+        Err(c) => c,
+    }
+}
+
+/// Photos in a Session folder. Returns a photo-list handle (free with `latent_photo_list_free`).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_photos_in_folder(
+    handle: *mut c_void,
+    folder: i32,
+    sort: i32,
+) -> *mut c_void {
+    let result = guard("latent_library_photos_in_folder", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let folder = session_folder_from_code(folder)?;
+        let photos = lib
+            .photos_in_folder(folder, sort_order(sort)?)
+            .map_err(|e| e.to_string())?;
+        Ok(Box::new(PhotoListHandle { photos }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Move a photo into another Session folder.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_move_to_folder(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    folder: i32,
+) -> i32 {
+    match guard("latent_library_move_to_folder", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_photo_id(&cstr_to_str(photo_id)?)?;
+        let folder = session_folder_from_code(folder)?;
+        lib.move_to_folder(&id, folder).map_err(|e| e.to_string())?;
+        Ok(LATENT_OK)
+    }) {
+        Ok(v) => v,
+        Err(c) => c,
+    }
+}
+
+/// Copy RAWs from `directory` into Capture/ and catalogue them (Session only).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_import_into_capture(
+    handle: *mut c_void,
+    directory: *const c_char,
+    options: *const LatentImportOptions,
+) -> *mut c_void {
+    let result = guard("latent_library_import_into_capture", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let dir = cstr_to_path(directory)?;
+        let opts = if options.is_null() {
+            LatentImportOptions::default()
+        } else {
+            *options
+        };
+        let report = lib
+            .import_into_capture(
+                &dir,
+                &latent_app::ImportOptions {
+                    recursive: opts.recursive != 0,
+                    include_hidden: opts.include_hidden != 0,
+                    extract_previews: opts.extract_previews != 0,
+                    attempt_unknown_extensions: opts.attempt_unknown_extensions != 0,
+                    verify_decode: opts.verify_decode != 0,
+                    render_missing_thumbnails: opts.render_missing_thumbnails != 0,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let summary = CString::new(report.summary()).map_err(|e| e.to_string())?;
+        Ok(Box::new(ImportReportHandle { report, summary }))
     });
     match result {
         Ok(b) => Box::into_raw(b).cast::<c_void>(),
@@ -2086,7 +2281,185 @@ pub struct LatentExportReport {
     pub embedded_profile: [c_char; LATENT_TEXT_MAX],
 }
 
-/// Export a catalogued photo at full resolution with its stored edits applied.
+/// Preserve all source and catalog metadata in exports (the default).
+pub const LATENT_META_ALL: i32 = 0;
+/// Preserve all metadata except GPS and IPTC location fields.
+pub const LATENT_META_NO_LOCATION: i32 = 1;
+/// Strip camera EXIF, GPS, descriptions and keywords; keep creator and copyright only.
+pub const LATENT_META_COPYRIGHT_ONLY: i32 = 2;
+/// Strip all metadata (explicit user opt-out); only the ICC profile remains.
+pub const LATENT_META_STRIP_ALL: i32 = 3;
+
+/// Free a heap-allocated UTF-8 string returned by the Latent C API (such as
+/// `latent_library_metadata_json`, `latent_library_write_xmp_sidecar`,
+/// `latent_library_get_keywords`, or `latent_collection_filter_json`).
+#[no_mangle]
+pub unsafe extern "C" fn latent_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        let _ = CString::from_raw(s);
+    }
+}
+
+/// Read full photo metadata (EXIF, GPS, IPTC/rights/location, and culling) as a UTF-8 JSON
+/// document. Returns NULL on error; free the returned string with `latent_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_metadata_json(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+) -> *mut c_char {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let id = match parse_id_arg(photo_id) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    match lib.library.metadata(&id) {
+        Ok(meta) => match serde_json::to_string(&meta) {
+            Ok(json) => match CString::new(json) {
+                Ok(cs) => cs.into_raw(),
+                Err(e) => {
+                    set_error(e.to_string());
+                    ptr::null_mut()
+                }
+            },
+            Err(e) => {
+                set_error(e.to_string());
+                ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            set_error(e.to_string());
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Update editable IPTC/copyright/location metadata from a UTF-8 JSON object matching
+/// `DescriptiveMetadata`. Source EXIF and GPS facts are preserved untouched.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_descriptive_metadata_json(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    iptc_json: *const c_char,
+) -> i32 {
+    match guard("latent_library_set_descriptive_metadata_json", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        let json = cstr_to_str(iptc_json)?;
+        let iptc: latent_app::DescriptiveMetadata =
+            serde_json::from_str(&json).map_err(|e| format!("invalid metadata JSON: {e}"))?;
+        lib.set_descriptive_metadata(&id, &iptc)
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Write a companion `.xmp` sidecar next to the photo's original file, preserving any
+/// foreign namespaces already in an existing sidecar. Returns the written sidecar path
+/// (free with `latent_string_free`), or NULL on error.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_write_xmp_sidecar(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+) -> *mut c_char {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let id = match parse_id_arg(photo_id) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    match lib.library.write_xmp_sidecar(&id) {
+        Ok(path) => match CString::new(path.display().to_string()) {
+            Ok(cs) => cs.into_raw(),
+            Err(e) => {
+                set_error(e.to_string());
+                ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            set_error(e.to_string());
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Read metadata from an existing companion `.xmp` sidecar into the catalog.
+/// Sets `*out_found` to 1 if a sidecar existed and was loaded, or 0 if none was found.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_read_xmp_sidecar(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out_found: *mut i32,
+) -> i32 {
+    match guard("latent_library_read_xmp_sidecar", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        let found = lib.read_xmp_sidecar(&id).map_err(|e| e.to_string())?;
+        if !out_found.is_null() {
+            unsafe { *out_found = i32::from(found) };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Query whether metadata/culling edits automatically write companion `.xmp` sidecars.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_auto_write_xmp(
+    handle: *mut c_void,
+    out_enabled: *mut i32,
+) -> i32 {
+    match guard("latent_library_auto_write_xmp", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let enabled = lib.auto_write_xmp_sidecars().map_err(|e| e.to_string())?;
+        if !out_enabled.is_null() {
+            unsafe { *out_enabled = i32::from(enabled) };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Enable or disable automatic companion `.xmp` sidecar writes on metadata/culling edits.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_auto_write_xmp(
+    handle: *mut c_void,
+    enabled: i32,
+) -> i32 {
+    match guard("latent_library_set_auto_write_xmp", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        lib.set_auto_write_xmp_sidecars(enabled != 0)
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Export a catalogued photo at full resolution with its stored edits applied and all
+/// source/catalog metadata preserved (default policy).
 #[no_mangle]
 pub unsafe extern "C" fn latent_library_export(
     handle: *mut c_void,
@@ -2096,7 +2469,29 @@ pub unsafe extern "C" fn latent_library_export(
     jpeg_quality: i32,
     out: *mut LatentExportReport,
 ) -> i32 {
-    match guard("latent_library_export", || {
+    latent_library_export_with_metadata(
+        handle,
+        photo_id,
+        dest,
+        format,
+        jpeg_quality,
+        LATENT_META_ALL,
+        out,
+    )
+}
+
+/// Export a catalogued photo with an explicit metadata policy (`LATENT_META_*`).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_export_with_metadata(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    dest: *const c_char,
+    format: i32,
+    jpeg_quality: i32,
+    metadata_policy: i32,
+    out: *mut LatentExportReport,
+) -> i32 {
+    match guard("latent_library_export_with_metadata", || {
         let lib = as_library(handle)?.library_ref()?;
         let id = parse_id_arg(photo_id)?;
         let dest = cstr_to_path(dest)?;
@@ -2112,7 +2507,16 @@ pub unsafe extern "C" fn latent_library_export(
             },
             other => return Err(format!("unknown export format {other}")),
         };
-        let report = lib.export_photo(&id, &dest, fmt).map_err(|e| e.to_string())?;
+        let meta_opts = match metadata_policy {
+            LATENT_META_ALL => latent_app::ExportMetadataOptions::all(),
+            LATENT_META_NO_LOCATION => latent_app::ExportMetadataOptions::no_location(),
+            LATENT_META_COPYRIGHT_ONLY => latent_app::ExportMetadataOptions::copyright_only(),
+            LATENT_META_STRIP_ALL => latent_app::ExportMetadataOptions::strip_all(),
+            other => return Err(format!("unknown export metadata policy {other}")),
+        };
+        let report = lib
+            .export_photo_with_options(&id, &dest, fmt, meta_opts)
+            .map_err(|e| e.to_string())?;
         if !out.is_null() {
             let mut r = LatentExportReport {
                 bytes: report.bytes as i64,
@@ -2623,5 +3027,73 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(p.contains("fallback"), "{p}");
+    }
+
+    #[test]
+    fn metadata_json_xmp_sidecar_and_export_policy_work_through_c_abi() {
+        let h = Harness::new("meta-capi");
+        h.photo("shot.dng", 8000);
+        let report = h.import();
+        unsafe { latent_import_report_free(report) };
+
+        let list = unsafe { latent_library_photos(h.handle, LATENT_SORT_FILE_NAME) };
+        let mut s: LatentPhotoSummary = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { latent_photo_list_at(list, 0, &mut s) }, LATENT_OK);
+        let id = CString::new(fixed_to_string(&s.photo_id)).unwrap();
+        unsafe { latent_photo_list_free(list) };
+
+        let iptc_json = CString::new(
+            r#"{"title":"Harbor","creator":"Jane Doe","copyright":"© 2026 Jane","copyright_marked":true,"city":"Seattle"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe {
+                latent_library_set_descriptive_metadata_json(
+                    h.handle,
+                    id.as_ptr(),
+                    iptc_json.as_ptr(),
+                )
+            },
+            LATENT_OK
+        );
+
+        let meta_ptr = unsafe { latent_library_metadata_json(h.handle, id.as_ptr()) };
+        assert!(!meta_ptr.is_null());
+        let meta_str = unsafe { CStr::from_ptr(meta_ptr) }.to_string_lossy().into_owned();
+        unsafe { latent_string_free(meta_ptr) };
+        assert!(meta_str.contains("\"title\":\"Harbor\""), "{meta_str}");
+        assert!(meta_str.contains("\"city\":\"Seattle\""), "{meta_str}");
+
+        let sc_ptr = unsafe { latent_library_write_xmp_sidecar(h.handle, id.as_ptr()) };
+        assert!(!sc_ptr.is_null());
+        let sc_str = unsafe { CStr::from_ptr(sc_ptr) }.to_string_lossy().into_owned();
+        unsafe { latent_string_free(sc_ptr) };
+        assert!(sc_str.ends_with("shot.xmp"), "{sc_str}");
+
+        let mut found = 0i32;
+        assert_eq!(
+            unsafe { latent_library_read_xmp_sidecar(h.handle, id.as_ptr(), &mut found) },
+            LATENT_OK
+        );
+        assert_eq!(found, 1);
+
+        // Export with strip-all policy succeeds.
+        let dest = CString::new(h.dir.join("out.jpg").display().to_string()).unwrap();
+        let mut rep: LatentExportReport = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                latent_library_export_with_metadata(
+                    h.handle,
+                    id.as_ptr(),
+                    dest.as_ptr(),
+                    LATENT_EXPORT_JPEG,
+                    90,
+                    LATENT_META_STRIP_ALL,
+                    &mut rep,
+                )
+            },
+            LATENT_OK
+        );
+        assert!(rep.bytes > 0);
     }
 }

@@ -17,12 +17,14 @@ class QDockWidget;
 class QLabel;
 class QLineEdit;
 class QListView;
+class QListWidget;
 class QPlainTextEdit;
 class QTimer;
 
 namespace latent {
 
 class EditPanel;
+class MetadataPanel;
 class PhotoListModel;
 class PhotoView;
 
@@ -39,6 +41,12 @@ protected:
 
 private slots:
     void onImportFolder();
+    void onNewSession();
+    void onOpenSession();
+    void onSessionFolderChanged();
+    void onMoveToSelects();
+    void onMoveToCapture();
+    void onMoveToTrash();
     void onRefreshAvailability();
     void onShowDiagnostics();
     void onSelectionChanged();
@@ -61,12 +69,21 @@ private slots:
     void onClearCache();
     void onPreviewDebounce();
 
+    void onSaveMetadata(const QString &iptcJson);
+    void onWriteXmpSidecar();
+    void onReadXmpSidecar();
+    void onAddKeyword(const QString &keyword);
+    void onRemoveKeyword(const QString &keyword);
+
 private:
     void buildUi();
     void buildActions();
     void reloadGrid();
+    void updateSessionSidebar();
+    bool reopenWithCore(Core &&core, const QString &catalogPath, const QString &assetPath);
     void renderSelected(bool previewQuality, bool useOverride);
     void loadStoredEdit();
+    void loadMetadata();
     /// Push a state obtained from the catalog (load, undo, redo) into panel, view and render.
     void applyEditState(const LatentEditState &state);
     void refreshEditPosition();
@@ -82,12 +99,17 @@ private:
     QByteArray m_displayIccSnapshot;
 
     PhotoListModel *m_model = nullptr;
+    QListWidget *m_folderList = nullptr;
     QListView *m_grid = nullptr;
     PhotoView *m_view = nullptr;
+    int m_sessionFolder = LATENT_SESSION_CAPTURE;
     QPlainTextEdit *m_report = nullptr;
     QDockWidget *m_reportDock = nullptr;
     QDockWidget *m_editDock = nullptr;
     EditPanel *m_panel = nullptr;
+    QDockWidget *m_metaDock = nullptr;
+    MetadataPanel *m_metaPanel = nullptr;
+    int m_exportMetadataPolicy = LATENT_META_ALL;
     QLabel *m_statusLabel = nullptr;
     QLabel *m_zoomLabel = nullptr;
     QTimer *m_previewDebounce = nullptr;

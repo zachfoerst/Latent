@@ -39,6 +39,8 @@ public:
 
     /// Re-read the photo list from the core and (re)load thumbnails.
     void reload(Core *core, int sort, const LatentPhotoFilter &filter = {});
+    /// Re-read photos in one Session folder (Capture / Selects / Output / Trash).
+    void reloadSessionFolder(Core *core, int folder, int sort);
 
     int rowCount(const QModelIndex &parent = QModelIndex()) const override;
     QVariant data(const QModelIndex &index, int role) const override;

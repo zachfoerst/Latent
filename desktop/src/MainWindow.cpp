@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include <QAbstractItemView>
+#include <QActionGroup>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -18,7 +19,9 @@
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
+#include <QInputDialog>
 #include <QListView>
+#include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -27,9 +30,11 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTimer>
+#include <QVBoxLayout>
 #include <QtConcurrent>
 
 #include "EditPanel.h"
+#include "MetadataPanel.h"
 #include "PhotoListModel.h"
 #include "PhotoView.h"
 
@@ -169,7 +174,7 @@ void MainWindow::buildUi() {
     filterLayout->setSpacing(8);
 
     m_searchField = new QLineEdit(filterBar);
-    m_searchField->setPlaceholderText(QStringLiteral("Search filename, camera, keywords…"));
+    m_searchField->setPlaceholderText(QStringLiteral("Search filename, camera, keywords, IPTC…"));
     m_searchField->setClearButtonEnabled(true);
     m_searchField->setMaximumWidth(250);
     filterLayout->addWidget(m_searchField);
@@ -220,6 +225,21 @@ void MainWindow::buildUi() {
 
     auto *splitter = new QSplitter(Qt::Horizontal, central);
 
+    m_folderList = new QListWidget(splitter);
+    m_folderList->setMaximumWidth(160);
+    m_folderList->setMinimumWidth(120);
+    m_folderList->addItem(QStringLiteral("Capture"));
+    m_folderList->item(0)->setData(Qt::UserRole, LATENT_SESSION_CAPTURE);
+    m_folderList->addItem(QStringLiteral("Selects"));
+    m_folderList->item(1)->setData(Qt::UserRole, LATENT_SESSION_SELECTS);
+    m_folderList->addItem(QStringLiteral("Output"));
+    m_folderList->item(2)->setData(Qt::UserRole, LATENT_SESSION_OUTPUT);
+    m_folderList->addItem(QStringLiteral("Trash"));
+    m_folderList->item(3)->setData(Qt::UserRole, LATENT_SESSION_TRASH);
+    m_folderList->setCurrentRow(0);
+    m_folderList->setVisible(false);
+    splitter->addWidget(m_folderList);
+
     m_model = new PhotoListModel(this);
     m_grid = new QListView(splitter);
     m_grid->setModel(m_model);
@@ -237,8 +257,9 @@ void MainWindow::buildUi() {
     m_view = new PhotoView(splitter);
     splitter->addWidget(m_view);
     splitter->setStretchFactor(0, 0);
-    splitter->setStretchFactor(1, 1);
-    splitter->setSizes({320, 900});
+    splitter->setStretchFactor(1, 0);
+    splitter->setStretchFactor(2, 1);
+    splitter->setSizes({140, 320, 900});
 
     mainLayout->addWidget(splitter, 1);
     setCentralWidget(central);
@@ -264,6 +285,16 @@ void MainWindow::buildUi() {
     editDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
     addDockWidget(Qt::RightDockWidgetArea, editDock);
     m_editDock = editDock;
+
+    m_metaPanel = new MetadataPanel(this);
+    m_metaPanel->setMinimumWidth(280);
+    auto *metaDock = new QDockWidget(QStringLiteral("Metadata"), this);
+    metaDock->setWidget(m_metaPanel);
+    metaDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+    addDockWidget(Qt::RightDockWidgetArea, metaDock);
+    tabifyDockWidget(editDock, metaDock);
+    editDock->raise();
+    m_metaDock = metaDock;
 
     m_previewDebounce = new QTimer(this);
     m_previewDebounce->setSingleShot(true);
@@ -295,18 +326,30 @@ void MainWindow::buildUi() {
         m_panel->setCropModeChecked(false);
     });
 
+    connect(m_metaPanel, &MetadataPanel::saveRequested, this, &MainWindow::onSaveMetadata);
+    connect(m_metaPanel, &MetadataPanel::writeXmpRequested, this, &MainWindow::onWriteXmpSidecar);
+    connect(m_metaPanel, &MetadataPanel::readXmpRequested, this, &MainWindow::onReadXmpSidecar);
+    connect(m_metaPanel, &MetadataPanel::keywordAddRequested, this, &MainWindow::onAddKeyword);
+    connect(m_metaPanel, &MetadataPanel::keywordRemoveRequested, this,
+            &MainWindow::onRemoveKeyword);
+
     // Filter bar signals
     connect(m_sortCombo, &QComboBox::currentIndexChanged, this, &MainWindow::reloadGrid);
     connect(m_ratingFilter, &QComboBox::currentIndexChanged, this, &MainWindow::reloadGrid);
     connect(m_labelFilter, &QComboBox::currentIndexChanged, this, &MainWindow::reloadGrid);
     connect(m_hideRejectedCheck, &QCheckBox::toggled, this, &MainWindow::reloadGrid);
     connect(m_searchField, &QLineEdit::textChanged, this, &MainWindow::reloadGrid);
+    connect(m_folderList, &QListWidget::currentRowChanged, this, &MainWindow::onSessionFolderChanged);
+
+    updateSessionSidebar();
 }
 
 void MainWindow::buildActions() {
     QMenu *file = menuBar()->addMenu(QStringLiteral("&File"));
     file->addAction(QStringLiteral("&Import Folder…"), this, &MainWindow::onImportFolder)
         ->setShortcut(QKeySequence::Open);
+    file->addAction(QStringLiteral("&New Session…"), this, &MainWindow::onNewSession);
+    file->addAction(QStringLiteral("Open &Session…"), this, &MainWindow::onOpenSession);
     file->addAction(QStringLiteral("&Refresh Availability"), this,
                     &MainWindow::onRefreshAvailability);
     file->addSeparator();
@@ -314,6 +357,13 @@ void MainWindow::buildActions() {
         QKeySequence::Quit);
 
     QMenu *edit = menuBar()->addMenu(QStringLiteral("&Edit"));
+    edit->addAction(QStringLiteral("Move to &Selects"), this, &MainWindow::onMoveToSelects)
+        ->setShortcut(QKeySequence(Qt::Key_S));
+    edit->addAction(QStringLiteral("Move to &Capture"), this, &MainWindow::onMoveToCapture)
+        ->setShortcut(QKeySequence(Qt::Key_C));
+    edit->addAction(QStringLiteral("Move to &Trash"), this, &MainWindow::onMoveToTrash)
+        ->setShortcut(QKeySequence(Qt::Key_Delete));
+    edit->addSeparator();
     edit->addAction(QStringLiteral("&Undo"), this, &MainWindow::onUndo)
         ->setShortcut(QKeySequence::Undo);
     edit->addAction(QStringLiteral("&Redo"), this, &MainWindow::onRedo)
@@ -328,6 +378,28 @@ void MainWindow::buildActions() {
                           &MainWindow::onExportTiff8);
     exportMenu->addAction(QStringLiteral("Full-resolution TIFF 1&6-bit (sRGB)…"), this,
                           &MainWindow::onExportTiff16);
+    exportMenu->addSeparator();
+    QMenu *metaPolicyMenu = exportMenu->addMenu(QStringLiteral("&Metadata Policy"));
+    auto *metaGroup = new QActionGroup(this);
+    metaGroup->setExclusive(true);
+    const struct {
+        const char *label;
+        int code;
+    } kPolicies[] = {
+        {"Preserve All Metadata (default)", LATENT_META_ALL},
+        {"Preserve All Except Location / GPS", LATENT_META_NO_LOCATION},
+        {"Copyright & Creator Only", LATENT_META_COPYRIGHT_ONLY},
+        {"Strip All Metadata (opt-out)", LATENT_META_STRIP_ALL},
+    };
+    for (const auto &p : kPolicies) {
+        QAction *act = metaPolicyMenu->addAction(QString::fromUtf8(p.label));
+        act->setCheckable(true);
+        act->setChecked(p.code == m_exportMetadataPolicy);
+        metaGroup->addAction(act);
+        connect(act, &QAction::triggered, this, [this, code = p.code] {
+            m_exportMetadataPolicy = code;
+        });
+    }
 
     QMenu *view = menuBar()->addMenu(QStringLiteral("&View"));
     view->addAction(QStringLiteral("&Fit"), m_view, &PhotoView::zoomToFit)
@@ -345,6 +417,9 @@ void MainWindow::buildActions() {
     QAction *editAction = m_editDock->toggleViewAction();
     editAction->setText(QStringLiteral("&Adjustments Panel"));
     view->addAction(editAction);
+    QAction *metaAction = m_metaDock->toggleViewAction();
+    metaAction->setText(QStringLiteral("&Metadata Panel"));
+    view->addAction(metaAction);
 
     QMenu *settings = menuBar()->addMenu(QStringLiteral("&Settings"));
     settings->addAction(QStringLiteral("&Preferences…"), this, &MainWindow::onPreferences);
@@ -371,48 +446,71 @@ void MainWindow::buildActions() {
     });
 }
 
+void MainWindow::updateSessionSidebar() {
+    const bool session = m_core.isSession();
+    if (m_folderList) {
+        m_folderList->setVisible(session);
+    }
+}
+
 void MainWindow::reloadGrid() {
     int sort = m_sortCombo ? m_sortCombo->currentData().toInt() : LATENT_SORT_FILE_NAME;
-    LatentPhotoFilter filter{};
-    if (m_ratingFilter && m_ratingFilter->currentData().toInt() > 0) {
-        filter.has_min_rating = 1;
-        filter.min_rating = m_ratingFilter->currentData().toInt();
-    }
-    if (m_labelFilter) {
-        int labelData = m_labelFilter->currentData().toInt();
-        if (labelData == -1) {
-            filter.has_color_label = 1;
-            filter.color_label = 0;
-        } else if (labelData > 0) {
-            filter.has_color_label = 1;
-            filter.color_label = labelData;
+    if (m_core.isSession()) {
+        m_model->reloadSessionFolder(&m_core, m_sessionFolder, sort);
+    } else {
+        LatentPhotoFilter filter{};
+        if (m_ratingFilter && m_ratingFilter->currentData().toInt() > 0) {
+            filter.has_min_rating = 1;
+            filter.min_rating = m_ratingFilter->currentData().toInt();
         }
-    }
-    if (m_hideRejectedCheck && m_hideRejectedCheck->isChecked()) {
-        filter.exclude_rejected = 1;
-    }
-    if (m_searchField) {
-        QString searchText = m_searchField->text().trimmed();
-        if (!searchText.isEmpty()) {
-            m_searchTextUtf8 = searchText.toUtf8();
-            filter.search_text = m_searchTextUtf8.constData();
-        } else {
-            m_searchTextUtf8.clear();
-            filter.search_text = nullptr;
+        if (m_labelFilter) {
+            int labelData = m_labelFilter->currentData().toInt();
+            if (labelData == -1) {
+                filter.has_color_label = 1;
+                filter.color_label = 0;
+            } else if (labelData > 0) {
+                filter.has_color_label = 1;
+                filter.color_label = labelData;
+            }
         }
+        if (m_hideRejectedCheck && m_hideRejectedCheck->isChecked()) {
+            filter.exclude_rejected = 1;
+        }
+        if (m_searchField) {
+            QString searchText = m_searchField->text().trimmed();
+            if (!searchText.isEmpty()) {
+                m_searchTextUtf8 = searchText.toUtf8();
+                filter.search_text = m_searchTextUtf8.constData();
+            } else {
+                m_searchTextUtf8.clear();
+                filter.search_text = nullptr;
+            }
+        }
+        m_model->reload(&m_core, sort, filter);
     }
-    m_model->reload(&m_core, sort, filter);
     const int count = m_model->rowCount();
-    setStatus(QStringLiteral("Catalog: %1 · %2 photo(s) · display: %3")
-                  .arg(m_catalogPath)
-                  .arg(count)
-                  .arg(m_core.displayProfileLabel()));
+    if (m_core.isSession()) {
+        setStatus(QStringLiteral("Session: %1 · %2 · %3 photo(s) · display: %4")
+                      .arg(m_core.sessionName(),
+                           m_folderList && m_folderList->currentItem()
+                               ? m_folderList->currentItem()->text()
+                               : QStringLiteral("Capture"),
+                           QString::number(count), m_core.displayProfileLabel()));
+    } else {
+        setStatus(QStringLiteral("Catalog: %1 · %2 photo(s) · display: %3")
+                      .arg(m_catalogPath)
+                      .arg(count)
+                      .arg(m_core.displayProfileLabel()));
+    }
 
     if (count == 0) {
         m_view->showMessage(
-            QStringLiteral("This catalog is empty.\n\nUse File → Import Folder… to add RAW "
-                           "files in place. Originals are opened read-only and are never "
-                           "moved, renamed or rewritten."));
+            m_core.isSession()
+                ? QStringLiteral("This session folder is empty.\n\nUse File → Import Folder… "
+                                 "to copy RAWs into Capture.")
+                : QStringLiteral("This catalog is empty.\n\nUse File → Import Folder… to add RAW "
+                                 "files in place. Originals are opened read-only and are never "
+                                 "moved, renamed or rewritten."));
         m_report->setPlainText(
             QStringLiteral("Nothing selected.\n\n%1").arg(m_core.diagnostics()));
         m_panel->setPhotoLoaded(false);
@@ -434,12 +532,136 @@ void MainWindow::setStatus(const QString &text) {
     }
 }
 
+bool MainWindow::reopenWithCore(Core &&core, const QString &catalogPath, const QString &assetPath) {
+    m_core = std::move(core);
+    m_catalogPath = catalogPath;
+    m_assetPath = assetPath;
+    m_sessionFolder = LATENT_SESSION_CAPTURE;
+    if (m_folderList) {
+        m_folderList->setCurrentRow(0);
+    }
+    updateSessionSidebar();
+    reloadGrid();
+    return true;
+}
+
+void MainWindow::onNewSession() {
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        this, QStringLiteral("New Session"),
+        QStringLiteral("Session name:"), QLineEdit::Normal, QString(), &ok);
+    if (!ok || name.trimmed().isEmpty()) {
+        return;
+    }
+    QString path;
+    QString error;
+    if (!Core::createSession(name.trimmed(), &path, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Could not create session"), error);
+        return;
+    }
+    Core core;
+    if (!Core::openSession(path, m_displayIccSnapshot, &core, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Could not open session"), error);
+        return;
+    }
+    reopenWithCore(std::move(core), path + QStringLiteral("/session.latent"),
+                   path + QStringLiteral("/session.previews"));
+    setWindowTitle(QStringLiteral("Latent — Session: %1").arg(m_core.sessionName()));
+}
+
+void MainWindow::onOpenSession() {
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("Open Session"), defaultSessionsRoot());
+    if (dir.isEmpty()) {
+        return;
+    }
+    Core core;
+    QString error;
+    if (!Core::openSession(dir, m_displayIccSnapshot, &core, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Could not open session"), error);
+        return;
+    }
+    reopenWithCore(std::move(core), dir + QStringLiteral("/session.latent"),
+                   dir + QStringLiteral("/session.previews"));
+    setWindowTitle(QStringLiteral("Latent — Session: %1").arg(m_core.sessionName()));
+}
+
+void MainWindow::onSessionFolderChanged() {
+    if (!m_folderList || !m_folderList->currentItem()) {
+        return;
+    }
+    m_sessionFolder = m_folderList->currentItem()->data(Qt::UserRole).toInt();
+    reloadGrid();
+}
+
+void MainWindow::onMoveToSelects() {
+    if (!m_core.isSession()) {
+        return;
+    }
+    const QModelIndexList selected = m_grid->selectionModel()->selectedIndexes();
+    if (selected.isEmpty()) {
+        return;
+    }
+    const PhotoEntry *entry = m_model->entryAt(selected.first().row());
+    if (!entry) {
+        return;
+    }
+    QString error;
+    if (!m_core.moveToFolder(entry->id, LATENT_SESSION_SELECTS, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Move failed"), error);
+        return;
+    }
+    reloadGrid();
+}
+
+void MainWindow::onMoveToCapture() {
+    if (!m_core.isSession()) {
+        return;
+    }
+    const QModelIndexList selected = m_grid->selectionModel()->selectedIndexes();
+    if (selected.isEmpty()) {
+        return;
+    }
+    const PhotoEntry *entry = m_model->entryAt(selected.first().row());
+    if (!entry) {
+        return;
+    }
+    QString error;
+    if (!m_core.moveToFolder(entry->id, LATENT_SESSION_CAPTURE, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Move failed"), error);
+        return;
+    }
+    reloadGrid();
+}
+
+void MainWindow::onMoveToTrash() {
+    if (!m_core.isSession()) {
+        return;
+    }
+    const QModelIndexList selected = m_grid->selectionModel()->selectedIndexes();
+    if (selected.isEmpty()) {
+        return;
+    }
+    const PhotoEntry *entry = m_model->entryAt(selected.first().row());
+    if (!entry) {
+        return;
+    }
+    QString error;
+    if (!m_core.moveToFolder(entry->id, LATENT_SESSION_TRASH, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Move failed"), error);
+        return;
+    }
+    reloadGrid();
+}
+
 void MainWindow::onImportFolder() {
     if (!m_core.isValid()) {
         return;
     }
     const QString dir = QFileDialog::getExistingDirectory(
-        this, QStringLiteral("Import a folder of RAW files (added in place)"));
+        this, m_core.isSession()
+                  ? QStringLiteral("Import RAWs into Session Capture (copies files)")
+                  : QStringLiteral("Import a folder of RAW files (added in place)"));
     if (dir.isEmpty()) {
         return;
     }
@@ -447,12 +669,20 @@ void MainWindow::onImportFolder() {
     QApplication::setOverrideCursor(Qt::BusyCursor);
     ImportResult result;
     QString error;
-    const bool ok = m_core.importFolder(dir, /*verifyDecode=*/true, &result, &error);
+    const bool ok = m_core.isSession()
+                        ? m_core.importIntoCapture(dir, /*verifyDecode=*/true, &result, &error)
+                        : m_core.importFolder(dir, /*verifyDecode=*/true, &result, &error);
     QApplication::restoreOverrideCursor();
 
     if (!ok) {
         QMessageBox::warning(this, QStringLiteral("Import failed"), error);
         return;
+    }
+    if (m_core.isSession()) {
+        m_sessionFolder = LATENT_SESSION_CAPTURE;
+        if (m_folderList) {
+            m_folderList->setCurrentRow(0);
+        }
     }
     reloadGrid();
 
@@ -471,8 +701,13 @@ void MainWindow::onImportFolder() {
                                result.problems.at(i).second);
         }
     }
-    detail += QStringLiteral(
-        "\n\nOriginals were opened read-only. Nothing was moved, renamed or rewritten.");
+    detail += m_core.isSession()
+                  ? QStringLiteral(
+                        "\n\nFiles were copied into Capture/. Sources outside the session were "
+                        "left untouched.")
+                  : QStringLiteral(
+                        "\n\nOriginals were opened read-only. Nothing was moved, renamed or "
+                        "rewritten.");
 
     QMessageBox box(QMessageBox::Information, QStringLiteral("Import complete"), detail,
                     QMessageBox::Ok, this);
@@ -523,7 +758,98 @@ void MainWindow::onSelectionChanged() {
     m_view->setCropMode(false);
     m_panel->setCropModeChecked(false);
     loadStoredEdit();
+    loadMetadata();
     renderSelected(/*previewQuality=*/false, /*useOverride=*/false);
+}
+
+void MainWindow::loadMetadata() {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        m_metaPanel->setPhotoLoaded(false);
+        return;
+    }
+    QString error;
+    const QString json = m_core.metadataJson(m_activePhotoId, &error);
+    if (json.isEmpty()) {
+        m_metaPanel->setPhotoLoaded(false);
+        return;
+    }
+    m_metaPanel->loadFromJson(json);
+}
+
+void MainWindow::onSaveMetadata(const QString &iptcJson) {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    QString error;
+    if (!m_core.setDescriptiveMetadataJson(m_activePhotoId, iptcJson, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Save Metadata"), error);
+        return;
+    }
+    loadMetadata();
+    setStatus(QStringLiteral("Saved IPTC/copyright metadata to catalog."));
+}
+
+void MainWindow::onWriteXmpSidecar() {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    // Persist any unsaved edits in the form first so the sidecar reflects what's on screen.
+    QString error;
+    if (!m_core.setDescriptiveMetadataJson(m_activePhotoId, m_metaPanel->descriptiveJson(), &error)) {
+        QMessageBox::warning(this, QStringLiteral("Write XMP Sidecar"), error);
+        return;
+    }
+    QString path;
+    if (!m_core.writeXmpSidecar(m_activePhotoId, &path, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Write XMP Sidecar"), error);
+        return;
+    }
+    setStatus(QStringLiteral("Wrote XMP sidecar: %1").arg(path));
+}
+
+void MainWindow::onReadXmpSidecar() {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    bool found = false;
+    QString error;
+    if (!m_core.readXmpSidecar(m_activePhotoId, &found, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Read XMP Sidecar"), error);
+        return;
+    }
+    if (!found) {
+        setStatus(QStringLiteral("No companion .xmp sidecar found for this photo."));
+        return;
+    }
+    loadMetadata();
+    reloadGrid();
+    setStatus(QStringLiteral("Loaded metadata from companion .xmp sidecar."));
+}
+
+void MainWindow::onAddKeyword(const QString &keyword) {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    QString error;
+    if (!m_core.addKeyword(m_activePhotoId, keyword, &error)) {
+        setStatus(QStringLiteral("Failed to add keyword: %1").arg(error));
+        return;
+    }
+    loadMetadata();
+    setStatus(QStringLiteral("Added keyword: %1").arg(keyword));
+}
+
+void MainWindow::onRemoveKeyword(const QString &keyword) {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
+        return;
+    }
+    QString error;
+    if (!m_core.removeKeyword(m_activePhotoId, keyword, &error)) {
+        setStatus(QStringLiteral("Failed to remove keyword: %1").arg(error));
+        return;
+    }
+    loadMetadata();
+    setStatus(QStringLiteral("Removed keyword: %1").arg(keyword));
 }
 
 void MainWindow::loadStoredEdit() {
@@ -844,8 +1170,8 @@ void MainWindow::exportCurrent(int formatCode, const QString &filter,
     QApplication::setOverrideCursor(Qt::BusyCursor);
     LatentExportReport report{};
     QString error;
-    const bool ok =
-        m_core.exportImage(photoId, dest, formatCode, kExportJpegQuality, &report, &error);
+    const bool ok = m_core.exportImageWithMetadata(photoId, dest, formatCode, kExportJpegQuality,
+                                                   m_exportMetadataPolicy, &report, &error);
     QApplication::restoreOverrideCursor();
 
     if (!ok) {
@@ -896,10 +1222,17 @@ void MainWindow::onPreferences() {
         QStringLiteral("Render Latent thumbnails at import when the camera embeds no preview"),
         &dialog);
     renderThumbs->setChecked(prefs.render_thumbnails_on_import != 0);
+    bool autoXmp = false;
+    m_core.autoWriteXmp(&autoXmp, nullptr);
+    auto *autoXmpCheck = new QCheckBox(
+        QStringLiteral("Automatically write companion .xmp sidecars on metadata/culling edits"),
+        &dialog);
+    autoXmpCheck->setChecked(autoXmp);
     form->addRow(QStringLiteral("Decode memory budget:"), memory);
     form->addRow(QStringLiteral("Thumbnail longest edge:"), edge);
     form->addRow(QStringLiteral("Thumbnail JPEG quality:"), quality);
     form->addRow(QString(), renderThumbs);
+    form->addRow(QString(), autoXmpCheck);
     auto *buttons =
         new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     form->addRow(buttons);
@@ -917,6 +1250,11 @@ void MainWindow::onPreferences() {
     if (!m_core.setPreferences(next, &error)) {
         QMessageBox::warning(this, QStringLiteral("Preferences"),
                              QStringLiteral("Could not save preferences: %1").arg(error));
+        return;
+    }
+    if (!m_core.setAutoWriteXmp(autoXmpCheck->isChecked(), &error)) {
+        QMessageBox::warning(this, QStringLiteral("Preferences"),
+                             QStringLiteral("Could not save XMP preference: %1").arg(error));
         return;
     }
     setStatus(QStringLiteral("Preferences saved"));

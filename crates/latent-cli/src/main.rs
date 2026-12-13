@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use latent_app::{
-    default_asset_dir, default_catalog_path, sqlite_version, ImportOptions, Library, RenderRequest,
-    SortOrder, ENGINE_VERSION,
+    create_session, default_asset_dir, default_catalog_path, default_sessions_root, list_sessions,
+    sqlite_version, ImportOptions, Library, RenderRequest, SortOrder, ENGINE_VERSION,
 };
 use latent_color::{ExposureMode, RenderIntent};
 use latent_core::image::ImageRgb8;
@@ -43,7 +43,21 @@ IMAGE COMMANDS
     render <file> -o <out.png>   Decode and render through the real pipeline to PNG
     export <id|file> -o <out>    Full-resolution JPEG/TIFF export with embedded sRGB
                                  (container: --tiff or --tiff-bits 8|16, else the output
-                                 extension .tif/.tiff; --quality N sets JPEG quality)
+                                 extension .tif/.tiff; --quality N sets JPEG quality;
+                                 --metadata all|no-location|copyright-only|none,
+                                 --strip-gps, --strip-metadata)
+
+METADATA & XMP COMMANDS
+    meta <id|file> show [--json] Print full EXIF, GPS, IPTC, copyright and XMP sidecar info
+    meta <id|file> set ...       Update IPTC/copyright/location fields (--title --caption
+                                 --headline --creator --creator-title --copyright
+                                 --copyright-marked true|false|clear --copyright-url
+                                 --usage-terms --credit --source --instructions --job-id
+                                 --caption-writer --sublocation --city --state --country
+                                 --country-code)
+    meta <id|file> write-xmp     Write companion .xmp sidecar (preserves foreign XMP)
+    meta <id|file> read-xmp      Read companion .xmp sidecar into the catalog
+    meta <id|file> refresh       Re-read EXIF/GPS/IPTC/XMP from original + sidecar
 
 EDIT COMMANDS
     edit <id|file> show          Print the stored edit state
@@ -57,13 +71,18 @@ EDIT COMMANDS
     state without writing it, on `edit set` they commit it.
 
 SETTINGS COMMANDS
-    prefs [show]                 Show or set performance preferences
+    prefs [show]                 Show or set preferences
                                  (--memory-budget MB --thumb-edge PX --thumb-quality Q
-                                  --no-thumbs-on-import)
+                                  --no-thumbs-on-import --auto-xmp --no-auto-xmp)
     cache stats|clear            Report or empty the disposable preview cache
 
     thumb  <file> -o <out.jpg>   Extract the embedded camera preview (labelled as such)
     bench  <file>                Measure decode and render time and memory
+
+SESSION COMMANDS
+    session new <name>    Create a Capture One–style Session under the Sessions root
+    session list          List Sessions under the Sessions root
+    session import <dir>  Copy RAWs into the open Session's Capture/ (--session <path>)
 
 UTILITY COMMANDS
     capabilities          Print the linked LibRaw version and camera table
@@ -75,6 +94,8 @@ UTILITY COMMANDS
 COMMON OPTIONS
     --catalog <path>      Catalog file            (default: ~/Library/Application Support/Latent/default.latent)
     --assets <dir>        Preview cache directory (default: <catalog dir>/default.previews)
+    --session <path>      Open a Session directory instead of --catalog/--assets
+    --sessions-root <dir> Sessions root           (default: …/Latent/Sessions)
     --icc <path>          ICC profile to render against; without it Latent uses its
                           built-in sRGB and says so in every report
 
@@ -145,6 +166,7 @@ fn main() {
         "diagnostics" => cmd_diagnostics(&args),
         "fixtures" => cmd_fixtures(&args),
         "import" => cmd_import(&args),
+        "session" => cmd_session(&args),
         "list" => cmd_list(&args),
         "info" => cmd_info(&args),
         "failures" => cmd_failures(&args),
@@ -153,6 +175,7 @@ fn main() {
         "thumb" => cmd_thumb(&args),
         "bench" => cmd_bench(&args),
         "edit" => cmd_edit(&args),
+        "meta" => cmd_meta(&args),
         "export" => cmd_export(&args),
         "prefs" => cmd_prefs(&args),
         "cache" => cmd_cache(&args),
@@ -251,7 +274,16 @@ impl Args {
 
     fn open_library(&self) -> Result<Library, String> {
         let icc = self.display_icc()?;
+        if let Some(session) = self.flag(&["session"]) {
+            return Library::open_session(Path::new(session), icc).map_err(|e| e.to_string());
+        }
         Library::open(&self.catalog(), &self.assets(), icc).map_err(|e| e.to_string())
+    }
+
+    fn sessions_root(&self) -> PathBuf {
+        self.flag(&["sessions-root"])
+            .map(PathBuf::from)
+            .unwrap_or_else(default_sessions_root)
     }
 
     fn f32_flag(&self, names: &[&str], default: f32) -> Result<f32, String> {
@@ -511,6 +543,55 @@ fn fixture_specs(count: usize) -> Vec<(String, latent_dng_fixture::FixtureSpec)>
     all
 }
 
+fn cmd_session(args: &Args) -> Result<(), String> {
+    let sub = args.positional(1)?;
+    match sub.as_str() {
+        "new" => {
+            let name = args.positional(2)?;
+            let root = args.sessions_root();
+            let paths = create_session(&root, &name).map_err(|e| e.to_string())?;
+            // Open once so session.latent and sync.sqlite exist.
+            let _ = Library::open_session(&paths.root, None).map_err(|e| e.to_string())?;
+            println!("created session {}", paths.root.display());
+            Ok(())
+        }
+        "list" => {
+            let root = args.sessions_root();
+            let listed = list_sessions(&root).map_err(|e| e.to_string())?;
+            if listed.is_empty() {
+                println!("(no sessions under {})", root.display());
+            }
+            for s in listed {
+                println!("{}\t{}", s.name, s.path.display());
+            }
+            Ok(())
+        }
+        "import" => {
+            let dir = PathBuf::from(args.positional(2)?);
+            let mut library = args.open_library()?;
+            if library.session().is_none() {
+                return Err("session import requires --session <path>".into());
+            }
+            let options = ImportOptions {
+                recursive: !args.boolean(&["no-recursive"]),
+                include_hidden: args.boolean(&["hidden", "include-hidden"]),
+                extract_previews: !args.boolean(&["no-previews"]),
+                attempt_unknown_extensions: args.boolean(&["attempt-unknown"]),
+                verify_decode: args.boolean(&["verify", "verify-decode"]),
+                render_missing_thumbnails: !args.boolean(&["no-thumbs"]),
+            };
+            let report = library
+                .import_into_capture(&dir, &options)
+                .map_err(|e| e.to_string())?;
+            println!("{}", report.summary());
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown session subcommand {other:?}; use new|list|import"
+        )),
+    }
+}
+
 fn cmd_import(args: &Args) -> Result<(), String> {
     let dir = PathBuf::from(args.positional(1)?);
     let mut library = args.open_library()?;
@@ -522,6 +603,15 @@ fn cmd_import(args: &Args) -> Result<(), String> {
         verify_decode: args.boolean(&["verify", "verify-decode"]),
         render_missing_thumbnails: !args.boolean(&["no-thumbs"]),
     };
+
+    if library.session().is_some() {
+        println!("Importing {} into Session Capture (copy)", dir.display());
+        let report = library
+            .import_into_capture(&dir, &options)
+            .map_err(|e| e.to_string())?;
+        println!("{}", report.summary());
+        return Ok(());
+    }
 
     println!("Importing {} (add in place)", dir.display());
     println!("  catalog:  {}", args.catalog().display());
@@ -761,12 +851,204 @@ fn cmd_export(args: &Args) -> Result<(), String> {
             quality: args.usize_flag(&["quality"], 92)? as u8,
         }
     };
+    let meta_opts = if args.boolean(&["strip-metadata"]) {
+        latent_app::ExportMetadataOptions::strip_all()
+    } else if args.boolean(&["strip-gps"]) {
+        latent_app::ExportMetadataOptions::no_location()
+    } else if let Some(preset) = args.flag(&["metadata"]) {
+        latent_app::ExportMetadataOptions::from_preset(preset).ok_or_else(|| {
+            format!(
+                "unknown --metadata preset {preset:?} (try all, no-location, copyright-only, none)"
+            )
+        })?
+    } else {
+        latent_app::ExportMetadataOptions::all()
+    };
     let report = library
-        .export_photo(&photo.photo_id, &out, format)
+        .export_photo_with_options(&photo.photo_id, &out, format, meta_opts)
         .map_err(|e| e.to_string())?;
     println!("{}", report.summary());
     println!("edits applied: {}", report.edits.to_json());
     Ok(())
+}
+
+fn cmd_meta(args: &Args) -> Result<(), String> {
+    let mut library = args.open_library()?;
+    let target = args.positional(1)?;
+    let action = args.positional(2).unwrap_or_else(|_| "show".to_string());
+    let photo = resolve_photo(&library, &target)?;
+    let id = photo.photo_id;
+
+    match action.as_str() {
+        "show" => {
+            let meta = library.metadata(&id).map_err(|e| e.to_string())?;
+            if args.boolean(&["json"]) {
+                let json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+                println!("{json}");
+                return Ok(());
+            }
+            println!("photo: {} ({})", photo.file_name, id);
+            print_photo_metadata(&meta);
+            if let Some((path, hash)) = library.sidecar_info(&id).map_err(|e| e.to_string())? {
+                println!("  XMP sidecar:  {path} (blake3 {}…)", &hash[..hash.len().min(12)]);
+            }
+        }
+        "set" => {
+            let mut iptc = library.metadata(&id).map_err(|e| e.to_string())?.iptc;
+            let mut changed = false;
+            macro_rules! set_str {
+                ($flag:expr, $field:ident) => {
+                    if let Some(v) = args.flag(&[$flag]) {
+                        iptc.$field = if v.is_empty() { None } else { Some(v.to_string()) };
+                        changed = true;
+                    }
+                };
+            }
+            set_str!("title", title);
+            set_str!("caption", caption);
+            set_str!("headline", headline);
+            set_str!("creator", creator);
+            set_str!("creator-title", creator_title);
+            set_str!("copyright", copyright);
+            set_str!("copyright-url", copyright_url);
+            set_str!("usage-terms", usage_terms);
+            set_str!("credit", credit);
+            set_str!("source", source);
+            set_str!("instructions", instructions);
+            set_str!("job-id", job_id);
+            set_str!("caption-writer", caption_writer);
+            set_str!("sublocation", sublocation);
+            set_str!("city", city);
+            set_str!("state", state);
+            set_str!("country", country);
+            set_str!("country-code", country_code);
+            if let Some(v) = args.flag(&["copyright-marked"]) {
+                iptc.copyright_marked = match v.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "copyrighted" => Some(true),
+                    "false" | "0" | "no" | "public-domain" => Some(false),
+                    "clear" | "unknown" | "" => None,
+                    other => {
+                        return Err(format!(
+                            "invalid --copyright-marked {other:?} (try true, false, clear)"
+                        ));
+                    }
+                };
+                changed = true;
+            }
+            if !changed {
+                return Err("meta set requires at least one metadata flag (e.g. --copyright, --creator, --title, --city)".into());
+            }
+            library
+                .set_descriptive_metadata(&id, &iptc)
+                .map_err(|e| e.to_string())?;
+            println!("updated metadata for {} ({})", photo.file_name, id);
+        }
+        "write-xmp" => {
+            let path = library.write_xmp_sidecar(&id).map_err(|e| e.to_string())?;
+            println!("wrote XMP sidecar: {}", path.display());
+        }
+        "read-xmp" => {
+            if library.read_xmp_sidecar(&id).map_err(|e| e.to_string())? {
+                println!("loaded XMP sidecar into catalog for {} ({})", photo.file_name, id);
+            } else {
+                println!("no XMP sidecar found next to {}", photo.path.display());
+            }
+        }
+        "refresh" => {
+            let meta = library
+                .refresh_metadata_from_source(&id)
+                .map_err(|e| e.to_string())?;
+            println!("refreshed metadata from source for {} ({})", photo.file_name, id);
+            print_photo_metadata(&meta);
+        }
+        other => {
+            return Err(format!(
+                "unknown meta action {other:?} (try show, set, write-xmp, read-xmp, refresh)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn print_photo_metadata(meta: &latent_app::PhotoMetadata) {
+    let e = &meta.exif;
+    if let Some(ref make) = e.make {
+        println!("  make:         {make}");
+    }
+    if let Some(ref model) = e.model {
+        println!("  model:        {model}");
+    }
+    if let Some(ref lens) = e.lens_model {
+        println!("  lens:         {lens}");
+    }
+    if let Some(ref serial) = e.body_serial {
+        println!("  body serial:  {serial}");
+    }
+    if let Some(ref dt) = e.date_time_original {
+        let off = e.offset_time_original.as_deref().unwrap_or("");
+        println!("  captured:     {dt}{off}");
+    }
+    if e.iso.is_some() || e.exposure_time.is_some() || e.f_number.is_some() || e.focal_length.is_some() {
+        let iso = e.iso.map(|v| format!("ISO {v}")).unwrap_or_else(|| "ISO —".into());
+        let exp = e.exposure_time.map(|r| format!("{}s", r.exposure_text())).unwrap_or_else(|| "—".into());
+        let ap = e.f_number.map(|v| format!("f/{v:.1}")).unwrap_or_else(|| "—".into());
+        let fl = e.focal_length.map(|v| format!("{v:.0}mm")).unwrap_or_else(|| "—".into());
+        let fl35 = e.focal_length_35mm.map(|v| format!(" ({v}mm eq)")).unwrap_or_default();
+        let bias = e.exposure_bias.map(|v| format!(" | {v:+.2} EV")).unwrap_or_default();
+        println!("  exposure:     {iso} | {exp} | {ap} | {fl}{fl35}{bias}");
+    }
+    if let Some(ref gps) = e.gps {
+        if let Some(pos) = gps.position {
+            let alt = pos.altitude_m.map(|a| format!(" (alt {a:.1}m)")).unwrap_or_default();
+            println!("  GPS:          {}{alt}", pos.text());
+        }
+    }
+    let i = &meta.iptc;
+    macro_rules! show_opt {
+        ($label:expr, $val:expr) => {
+            if let Some(ref s) = $val {
+                println!("  {:<13} {s}", $label);
+            }
+        };
+    }
+    show_opt!("title:", i.title);
+    show_opt!("headline:", i.headline);
+    show_opt!("caption:", i.caption);
+    show_opt!("creator:", i.creator);
+    show_opt!("creator title:", i.creator_title);
+    show_opt!("copyright:", i.copyright);
+    if let Some(marked) = i.copyright_marked {
+        println!("  rights status: {}", if marked { "Copyrighted" } else { "Public Domain" });
+    }
+    show_opt!("rights URL:", i.copyright_url);
+    show_opt!("usage terms:", i.usage_terms);
+    show_opt!("credit:", i.credit);
+    show_opt!("source:", i.source);
+    show_opt!("instructions:", i.instructions);
+    show_opt!("job ID:", i.job_id);
+    show_opt!("caption writer:", i.caption_writer);
+    show_opt!("sublocation:", i.sublocation);
+    show_opt!("city:", i.city);
+    show_opt!("state:", i.state);
+    show_opt!("country:", i.country);
+    show_opt!("country code:", i.country_code);
+    let c = &meta.culling;
+    if let Some(r) = c.rating {
+        if r > 0 {
+            println!("  rating:       {r}/5");
+        }
+    }
+    if let Some(label) = c.color_label.and_then(latent_meta::color_label_to_xmp) {
+        println!("  color label:  {label}");
+    }
+    if let Some(pick) = c.pick_flag {
+        if pick != 0 {
+            println!("  pick flag:    {}", if pick > 0 { "Pick" } else { "Reject" });
+        }
+    }
+    if !c.keywords.is_empty() {
+        println!("  keywords:     {}", c.keywords.join(", "));
+    }
 }
 
 fn cmd_prefs(args: &Args) -> Result<(), String> {
@@ -793,11 +1075,23 @@ fn cmd_prefs(args: &Args) -> Result<(), String> {
         prefs.render_thumbnails_on_import = true;
         changed = true;
     }
+    if args.boolean(&["auto-xmp"]) {
+        library.set_auto_write_xmp_sidecars(true).map_err(|e| e.to_string())?;
+        changed = true;
+    }
+    if args.boolean(&["no-auto-xmp"]) {
+        library.set_auto_write_xmp_sidecars(false).map_err(|e| e.to_string())?;
+        changed = true;
+    }
     if changed {
         library.set_preferences(&prefs).map_err(|e| e.to_string())?;
         println!("stored.");
     }
     println!("{}", prefs.describe());
+    println!(
+        "auto-write XMP sidecars: {}",
+        library.auto_write_xmp_sidecars().map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
@@ -894,6 +1188,15 @@ fn cmd_info(args: &Args) -> Result<(), String> {
         metadata.timestamp_unix.map(format_unix).unwrap_or_else(|| "(none)".into())
     );
     println!("  lens:         {}", if metadata.lens.is_empty() { "(none)" } else { &metadata.lens });
+    if let Ok(loaded) = latent_meta::read_photo_metadata(&path) {
+        if !loaded.metadata.is_empty() {
+            println!("  --- deep metadata (EXIF/GPS/IPTC/XMP) ---");
+            print_photo_metadata(&loaded.metadata);
+            if let Some(sc) = loaded.sidecar_path {
+                println!("  XMP sidecar:  {}", sc.display());
+            }
+        }
+    }
     println!(
         "  embedded preview: {}",
         match info.embedded_preview {

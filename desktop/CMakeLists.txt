@@ -52,6 +52,7 @@ add_custom_target(latent_rust_core DEPENDS "${LATENT_RUST_LIB}")
 add_executable(Latent MACOSX_BUNDLE
     src/main.cpp
     src/EditPanel.cpp
+    src/MetadataPanel.cpp
     src/LatentCore.cpp
     src/MainWindow.cpp
     src/PhotoListModel.cpp

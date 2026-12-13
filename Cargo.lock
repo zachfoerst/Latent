@@ -851,6 +851,7 @@ dependencies = [
  "latent-core",
  "latent-dng-fixture",
  "latent-edit",
+ "latent-meta",
  "latent-raw",
  "latent-render",
  "latent-sync",
@@ -885,6 +886,7 @@ dependencies = [
  "latent-core",
  "latent-dng-fixture",
  "latent-edit",
+ "latent-meta",
  "rusqlite",
  "serde",
  "serde_json",
@@ -899,9 +901,11 @@ dependencies = [
  "latent-color",
  "latent-core",
  "latent-dng-fixture",
+ "latent-meta",
  "latent-raw",
  "latent-render",
  "png",
+ "serde_json",
 ]
 
 [[package]]
@@ -949,6 +953,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "latent-meta"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "latent-core",
+ "quick-xml",
+ "serde",
+]
+
+[[package]]
 name = "latent-mobile"
 version = "0.1.0"
 dependencies = [
@@ -978,6 +992,7 @@ dependencies = [
  "latent-core",
  "latent-edit",
  "latent-gpu",
+ "latent-meta",
  "latent-raw",
  "tokio",
 ]
@@ -1345,6 +1360,15 @@ name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
+
+[[package]]
+name = "quick-xml"
+version = "0.40.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2474bd2e5029e7ccb6abb2ba48cf2383a333851dedf495901544281590c7da7f"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "quote"

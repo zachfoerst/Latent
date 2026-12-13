@@ -38,7 +38,7 @@ requires this acknowledgement, which is recorded here and in the crate manifest.
 
 | Crate | Version | Licence | Used by | How |
 |---|---|---|---|---|
-| `blake3` | 1.8.9 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | latent-core, latent-catalog | static (rlib) |
+| `blake3` | 1.8.9 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | latent-core, latent-catalog, latent-meta | static (rlib) |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 | latent-core | static |
 | `rusqlite` | 0.44.0 | MIT | latent-catalog | static |
 | `libsqlite3-sys` | 0.41.0 | MIT (bundles SQLite, public domain) | latent-catalog | static; compiles SQLite from source |
@@ -79,6 +79,13 @@ requires this acknowledgement, which is recorded here and in the crate manifest.
 | `serde_json` | 1.0.157 | MIT OR Apache-2.0 | latent-edit, latent-sync, latent-smartpreview | static |
 | `itoa`, `memchr`, `zmij` | see Cargo.lock | MIT OR Apache-2.0 / MIT | via `serde_json` | static |
 | `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 | latent-smartpreview | static; smart-preview payload DEFLATE |
+
+### Added in phase 2 metadata depth (P2-10; pure Rust, linked statically)
+
+| Crate | Version | Licence | Used by | How |
+|---|---|---|---|---|
+| `quick-xml` | 0.40.1 | MIT | latent-meta | static; XMP packet/sidecar read and rewrite |
+| `memchr` | 2.8.4 | MIT OR Apache-2.0 | latent-meta (via `quick-xml`; also via `serde_json`) | static |
 
 The iOS app additionally links only Apple system frameworks (SwiftUI, Network, ImageIO,
 Security). Bonjour on the Mac uses `dns_sd.h` from libSystem. No LibRaw, Little CMS or Qt

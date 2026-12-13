@@ -41,7 +41,7 @@ struct EditParams: Codable, Equatable, Sendable {
     var before: EditParams { var p = EditParams(); p.crop = crop; return p }
 }
 
-struct Asset: Codable, Identifiable, Equatable, Sendable {
+struct Asset: Codable, Identifiable, Equatable, Hashable, Sendable {
     let asset_id: String
     let file_name: String
     let camera: String
@@ -55,11 +55,64 @@ struct Asset: Codable, Identifiable, Equatable, Sendable {
     let server_revision: Int64
     let pending_ops: Int64
     let open_conflicts: Int64
+    let session_id: String
+    let session_name: String
+    let folder: String
     var id: String { asset_id }
     var isReady: Bool { preview_state == "ready" }
     var editParams: EditParams {
         (try? JSONDecoder().decode(EditParams.self, from: Data(params.utf8))) ?? .neutral
     }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        asset_id = try c.decode(String.self, forKey: .asset_id)
+        file_name = try c.decode(String.self, forKey: .file_name)
+        camera = try c.decode(String.self, forKey: .camera)
+        capture_time_unix = try c.decodeIfPresent(Int64.self, forKey: .capture_time_unix)
+        preview_state = try c.decode(String.self, forKey: .preview_state)
+        preview_width = try c.decode(Int.self, forKey: .preview_width)
+        preview_height = try c.decode(Int.self, forKey: .preview_height)
+        source_width = try c.decode(Int.self, forKey: .source_width)
+        source_height = try c.decode(Int.self, forKey: .source_height)
+        params = try c.decode(String.self, forKey: .params)
+        server_revision = try c.decode(Int64.self, forKey: .server_revision)
+        pending_ops = try c.decode(Int64.self, forKey: .pending_ops)
+        open_conflicts = try c.decode(Int64.self, forKey: .open_conflicts)
+        session_id = try c.decodeIfPresent(String.self, forKey: .session_id) ?? ""
+        session_name = try c.decodeIfPresent(String.self, forKey: .session_name) ?? ""
+        folder = try c.decodeIfPresent(String.self, forKey: .folder) ?? ""
+    }
+
+    /// Display name for the session this asset belongs to (or "Library" when unscoped).
+    var sessionDisplayName: String {
+        session_name.isEmpty ? (session_id.isEmpty ? "Library" : session_id) : session_name
+    }
+
+    /// Capture One–style folder title.
+    var folderDisplayName: String {
+        switch folder.lowercased() {
+        case "capture": return "Capture"
+        case "selects": return "Selects"
+        case "output": return "Output"
+        case "trash": return "Trash"
+        case "": return "Photos"
+        default: return folder.capitalized
+        }
+    }
+}
+
+struct SessionGroup: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let folders: [FolderGroup]
+}
+
+struct FolderGroup: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let wireName: String
+    let assets: [Asset]
 }
 
 struct Conflict: Codable, Identifiable, Equatable, Sendable {

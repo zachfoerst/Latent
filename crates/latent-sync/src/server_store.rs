@@ -93,7 +93,10 @@ CREATE TABLE IF NOT EXISTS assets (
     source_height INTEGER NOT NULL,
     revision INTEGER NOT NULL DEFAULT 0,
     params TEXT NOT NULL,
-    change_seq INTEGER NOT NULL
+    change_seq INTEGER NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    session_name TEXT NOT NULL DEFAULT '',
+    folder TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS field_versions (
     asset_id TEXT NOT NULL,
@@ -188,10 +191,74 @@ pub struct NewAsset {
     pub source_width: u32,
     /// Source size.
     pub source_height: u32,
+    /// Session catalog key (empty if not from a Session).
+    pub session_id: String,
+    /// Session display name.
+    pub session_name: String,
+    /// Session folder wire name (`capture` / `selects` / …).
+    pub folder: String,
+}
+
+impl NewAsset {
+    /// Share inputs with no session membership (free catalog).
+    pub fn without_session(
+        asset_id: String,
+        file_name: String,
+        camera: String,
+        capture_time_unix: Option<i64>,
+        preview_path: PathBuf,
+        preview_hash: String,
+        preview_size: u64,
+        preview_width: u32,
+        preview_height: u32,
+        source_width: u32,
+        source_height: u32,
+    ) -> Self {
+        NewAsset {
+            asset_id,
+            file_name,
+            camera,
+            capture_time_unix,
+            preview_path,
+            preview_hash,
+            preview_size,
+            preview_width,
+            preview_height,
+            source_width,
+            source_height,
+            session_id: String::new(),
+            session_name: String::new(),
+            folder: String::new(),
+        }
+    }
 }
 
 /// Pairing requests older than this are expired.
 pub const PAIRING_TTL_SECS: i64 = 300;
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = st.query_map([], |r| r.get::<_, String>(1))?;
+    for n in names {
+        if n? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_session_columns(conn: &Connection) -> Result<()> {
+    if !column_exists(conn, "assets", "session_id")? {
+        conn.execute("ALTER TABLE assets ADD COLUMN session_id TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !column_exists(conn, "assets", "session_name")? {
+        conn.execute("ALTER TABLE assets ADD COLUMN session_name TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !column_exists(conn, "assets", "folder")? {
+        conn.execute("ALTER TABLE assets ADD COLUMN folder TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    Ok(())
+}
 
 /// The Mac-side store.
 pub struct ServerStore {
@@ -217,6 +284,7 @@ impl ServerStore {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(desktop::DESKTOP_SCHEMA)?;
+        migrate_session_columns(&conn)?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('schema','latent-sync-server/1')", [])?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('change_seq','0')", [])?;
         Ok(ServerStore { conn })
@@ -371,16 +439,18 @@ impl ServerStore {
         let seq = Self::next_seq(&tx)?;
         tx.execute(
             "INSERT INTO assets(asset_id, shared, file_name, camera, capture_time, preview_path, preview_hash, preview_size,
-                 preview_width, preview_height, source_width, source_height, revision, params, change_seq)
-             VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13)
+                 preview_width, preview_height, source_width, source_height, revision, params, change_seq,
+                 session_id, session_name, folder)
+             VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13,?14,?15,?16)
              ON CONFLICT(asset_id) DO UPDATE SET shared=1, file_name=excluded.file_name, camera=excluded.camera,
                  capture_time=excluded.capture_time, preview_path=excluded.preview_path, preview_hash=excluded.preview_hash,
                  preview_size=excluded.preview_size, preview_width=excluded.preview_width, preview_height=excluded.preview_height,
-                 source_width=excluded.source_width, source_height=excluded.source_height, change_seq=excluded.change_seq",
+                 source_width=excluded.source_width, source_height=excluded.source_height, change_seq=excluded.change_seq,
+                 session_id=excluded.session_id, session_name=excluded.session_name, folder=excluded.folder",
             params![
                 a.asset_id, a.file_name, a.camera, a.capture_time_unix, a.preview_path.to_string_lossy(), a.preview_hash,
                 a.preview_size as i64, a.preview_width, a.preview_height, a.source_width, a.source_height,
-                EditParams::default().to_json(), seq
+                EditParams::default().to_json(), seq, a.session_id, a.session_name, a.folder
             ],
         )?;
         tx.commit()?;
@@ -415,10 +485,13 @@ impl ServerStore {
             revision: r.get(11)?,
             params: r.get(12)?,
             change_seq: r.get(13)?,
+            session_id: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+            session_name: r.get::<_, Option<String>>(15)?.unwrap_or_default(),
+            folder: r.get::<_, Option<String>>(16)?.unwrap_or_default(),
         })
     }
 
-    const RECORD_COLS: &'static str = "asset_id, shared, file_name, camera, capture_time, preview_hash, preview_size, preview_width, preview_height, source_width, source_height, revision, params, change_seq";
+    const RECORD_COLS: &'static str = "asset_id, shared, file_name, camera, capture_time, preview_hash, preview_size, preview_width, preview_height, source_width, source_height, revision, params, change_seq, session_id, session_name, folder";
 
     /// One asset.
     pub fn asset(&self, asset_id: &str) -> Result<Option<AssetRecord>> {

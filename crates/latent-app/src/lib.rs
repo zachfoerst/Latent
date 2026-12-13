@@ -14,7 +14,9 @@
 
 pub mod editing;
 pub mod exporting;
+pub mod metadata;
 pub mod prefs;
+pub mod sessions;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,6 +38,15 @@ use latent_render::{
 pub use latent_catalog::{sqlite_version, ImportLogEntry as CatalogImportLogEntry, SortOrder, ENGINE_VERSION};
 pub use latent_color::display::DisplayPrecision;
 pub use latent_edit::{Crop, EditParams, Field, EDIT_SCHEMA};
+pub use sessions::{
+    create_session, default_sessions_root, folder_of, list_sessions, open_session_paths,
+    session_paths, unique_dest, validate_session_name, SessionFolder, SessionInfo, SessionPaths,
+    SESSION_CATALOG_NAME, SESSION_PREVIEWS_NAME, SESSION_SYNC_NAME,
+};
+pub use latent_meta::{
+    DescriptiveMetadata, Exif, ExportMetadataOptions, Gps, GpsPosition, PhotoMetadata, Rational,
+    XmpCulling,
+};
 pub use latent_render::export::{ExportFormat, TiffDepth};
 pub use exporting::ExportReport;
 pub use prefs::Preferences;
@@ -385,6 +396,13 @@ impl RenderRequest {
     }
 }
 
+/// Context when this library is a Capture One–style Session (not a free catalog).
+#[derive(Clone, Debug)]
+pub struct SessionContext {
+    /// Absolute session directory and derived paths.
+    pub paths: SessionPaths,
+}
+
 /// An open Latent library: a catalog plus the display profile renders are aimed at.
 pub struct Library {
     catalog: Catalog,
@@ -397,6 +415,8 @@ pub struct Library {
     /// history and undo timeline, shared with `latent-syncd`. See [`editing`].
     edit_store: latent_sync::ServerStore,
     edit_store_path: PathBuf,
+    /// Set when opened via [`Library::open_session`].
+    session: Option<SessionContext>,
 }
 
 impl Library {
@@ -448,9 +468,178 @@ impl Library {
             pending_preview_failures: Vec::new(),
             edit_store,
             edit_store_path: edit_store_path.to_path_buf(),
+            session: None,
         };
         lib.import_legacy_edits()?;
         Ok(lib)
+    }
+
+    /// Create a new Session under `sessions_root` and open it.
+    pub fn create_and_open_session(
+        sessions_root: &Path,
+        name: &str,
+        display_icc: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        let paths = create_session(sessions_root, name)?;
+        Self::open_session(&paths.root, display_icc)
+    }
+
+    /// Open an existing Session directory (Capture/Selects/Output/Trash + session.latent).
+    pub fn open_session(session_dir: &Path, display_icc: Option<Vec<u8>>) -> Result<Self> {
+        let paths = open_session_paths(session_dir)?;
+        // Ensure layout dirs exist even if only session.latent was present.
+        for folder in SessionFolder::all() {
+            fs::create_dir_all(paths.folder_dir(folder)).map_err(|e| Error::Io {
+                path: paths.folder_dir(folder),
+                detail: e.to_string(),
+            })?;
+        }
+        fs::create_dir_all(&paths.previews).map_err(|e| Error::Io {
+            path: paths.previews.clone(),
+            detail: e.to_string(),
+        })?;
+        fs::create_dir_all(&paths.sync_dir).map_err(|e| Error::Io {
+            path: paths.sync_dir.clone(),
+            detail: e.to_string(),
+        })?;
+        let edit_store = paths.sync_dir.join("sync.sqlite");
+        let mut lib = Self::open_with_edit_store(
+            &paths.catalog,
+            &paths.previews,
+            display_icc,
+            &edit_store,
+        )?;
+        lib.session = Some(SessionContext { paths });
+        Ok(lib)
+    }
+
+    /// Session context when this library is a Session; `None` for a free catalog.
+    pub fn session(&self) -> Option<&SessionContext> {
+        self.session.as_ref()
+    }
+
+    /// Stable session id for sync (catalog key), when this is a Session.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session.as_ref().map(|_| self.catalog.catalog_key())
+    }
+
+    /// Session display name, when this is a Session.
+    pub fn session_name(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.paths.name.as_str())
+    }
+
+    /// Photos whose originals live in the given Session folder.
+    pub fn photos_in_folder(
+        &self,
+        folder: SessionFolder,
+        sort: SortOrder,
+    ) -> Result<Vec<PhotoSummary>> {
+        let Some(session) = &self.session else {
+            return Err(Error::InvalidArgument(
+                "photos_in_folder requires an open Session".into(),
+            ));
+        };
+        let mut out = Vec::new();
+        for summary in self.photos(sort)? {
+            if folder_of(&session.paths.root, &summary.path) == Some(folder) {
+                out.push(summary);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Move a photo into another Session folder (filesystem rename + catalog relink).
+    pub fn move_to_folder(&mut self, id: &PhotoId, folder: SessionFolder) -> Result<()> {
+        let Some(session) = self.session.clone() else {
+            return Err(Error::InvalidArgument(
+                "move_to_folder requires an open Session".into(),
+            ));
+        };
+        let record = self
+            .catalog
+            .photo(id)?
+            .ok_or_else(|| Error::NotFound(format!("photo {id}")))?;
+        if folder_of(&session.paths.root, &record.file_path) == Some(folder) {
+            return Ok(());
+        }
+        let dest_dir = session.paths.folder_dir(folder);
+        fs::create_dir_all(&dest_dir).map_err(|e| Error::Io {
+            path: dest_dir.clone(),
+            detail: e.to_string(),
+        })?;
+        let dest = unique_dest(&dest_dir, &record.file_name);
+        if !record.file_path.exists() {
+            return Err(Error::io(
+                &record.file_path,
+                "original is offline; cannot move between session folders",
+            ));
+        }
+        fs::rename(&record.file_path, &dest).map_err(|e| Error::Io {
+            path: record.file_path.clone(),
+            detail: format!("move to {}: {e}", dest.display()),
+        })?;
+        self.catalog.relink_photo(id, &dest)?;
+        Ok(())
+    }
+
+    /// Copy RAW files from `src_dir` into this Session's `Capture/` folder, then catalogue
+    /// them. Source files outside the session are left untouched. Re-importing the same
+    /// names skips the copy when `Capture/<name>` already exists.
+    pub fn import_into_capture(
+        &mut self,
+        src_dir: &Path,
+        options: &ImportOptions,
+    ) -> Result<ImportReport> {
+        let Some(session) = self.session.clone() else {
+            return Err(Error::InvalidArgument(
+                "import_into_capture requires an open Session".into(),
+            ));
+        };
+        if !src_dir.is_dir() {
+            return Err(Error::io(src_dir, "not a directory"));
+        }
+        let capture = session.paths.folder_dir(SessionFolder::Capture);
+        fs::create_dir_all(&capture).map_err(|e| Error::Io {
+            path: capture.clone(),
+            detail: e.to_string(),
+        })?;
+
+        let mut capture_opts = *options;
+        capture_opts.recursive = false;
+
+        // Importing the Capture folder itself: just catalogue what is already there.
+        let same_dir = src_dir
+            .canonicalize()
+            .ok()
+            .zip(capture.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+        if same_dir {
+            return self.import_folder(&capture, &capture_opts);
+        }
+
+        let mut files = Vec::new();
+        collect_files(src_dir, options, &mut files)?;
+        files.sort();
+
+        for src in &files {
+            if !options.attempt_unknown_extensions && !looks_like_raw(src) {
+                continue;
+            }
+            let name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "import.bin".into());
+            let dest = capture.join(&name);
+            if dest.exists() {
+                continue;
+            }
+            fs::copy(src, &dest).map_err(|e| Error::Io {
+                path: src.clone(),
+                detail: format!("copy into Capture {}: {e}", dest.display()),
+            })?;
+        }
+
+        self.import_folder(&capture, &capture_opts)
     }
 
     /// The display profile renders are aimed at, described.
@@ -646,6 +835,8 @@ impl Library {
 
         match self.catalog.insert_photo(&input)? {
             ImportDecision::Inserted(id) => {
+                // Read full EXIF/GPS/IPTC/XMP and any companion .xmp sidecar (P2-10).
+                self.ingest_source_metadata(&id, path)?;
                 if options.extract_previews {
                     match self.cache_preview(&id, path) {
                         Ok(true) => {}
@@ -844,27 +1035,32 @@ impl Library {
 
     /// Set the star rating for a photo (0-5, where 0 means unrated).
     pub fn set_rating(&mut self, id: &PhotoId, rating: u8) -> Result<()> {
-        self.catalog.set_rating(id, rating)
+        self.catalog.set_rating(id, rating)?;
+        self.maybe_auto_write_xmp(id)
     }
 
     /// Set the color label for a photo (0 = none, 1-5 = red/orange/yellow/green/blue).
     pub fn set_color_label(&mut self, id: &PhotoId, label: u8) -> Result<()> {
-        self.catalog.set_color_label(id, label)
+        self.catalog.set_color_label(id, label)?;
+        self.maybe_auto_write_xmp(id)
     }
 
     /// Set the pick flag for a photo (-1 = reject, 0 = unflagged, 1 = pick).
     pub fn set_pick_flag(&mut self, id: &PhotoId, flag: i8) -> Result<()> {
-        self.catalog.set_pick_flag(id, flag)
+        self.catalog.set_pick_flag(id, flag)?;
+        self.maybe_auto_write_xmp(id)
     }
 
     /// Add a keyword to a photo. Creates the keyword if it doesn't exist.
     pub fn add_keyword(&mut self, id: &PhotoId, keyword: &str) -> Result<()> {
-        self.catalog.add_keyword(id, keyword)
+        self.catalog.add_keyword(id, keyword)?;
+        self.maybe_auto_write_xmp(id)
     }
 
     /// Remove a keyword from a photo.
     pub fn remove_keyword(&mut self, id: &PhotoId, keyword: &str) -> Result<()> {
-        self.catalog.remove_keyword(id, keyword)
+        self.catalog.remove_keyword(id, keyword)?;
+        self.maybe_auto_write_xmp(id)
     }
 
     /// Get all keywords for a photo.
@@ -1507,7 +1703,10 @@ mod tests {
         assert!(text.contains("Little CMS"), "{text}");
         assert!(text.contains("ACEScg"), "{text}");
         assert!(text.contains("integrity_check=ok"), "{text}");
-        assert!(text.contains("schema version: 5"), "{text}");
+        assert!(
+            text.contains(&format!("schema version: {}", latent_catalog::CURRENT_SCHEMA_VERSION)),
+            "{text}"
+        );
     }
 
     #[test]

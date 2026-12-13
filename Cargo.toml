@@ -19,6 +19,8 @@ members = [
     "crates/latent-mobile",
     # Phase 2 performance: GPU-accelerated rendering.
     "crates/latent-gpu",
+    # Phase 2 metadata depth: EXIF/GPS/IPTC/XMP sidecars and export preservation.
+    "crates/latent-meta",
 ]
 
 [workspace.package]
@@ -48,6 +50,7 @@ latent-edit = { path = "crates/latent-edit", version = "0.1.0" }
 latent-smartpreview = { path = "crates/latent-smartpreview", version = "0.1.0" }
 latent-sync = { path = "crates/latent-sync", version = "0.1.0" }
 latent-gpu = { path = "crates/latent-gpu", version = "0.1.0" }
+latent-meta = { path = "crates/latent-meta", version = "0.1.0" }
 
 blake3 = "=1.8.9"
 thiserror = "=2.0.21"
@@ -71,6 +74,9 @@ pkg-config = "=0.3.34"
 # Phase 2 performance: GPU rendering.
 wgpu = "=26.0.1"
 bytemuck = { version = "=1.23.0", features = ["derive"] }
+
+# Phase 2 metadata depth: pure-Rust XML reader/writer for XMP packets and sidecars (MIT).
+quick-xml = "=0.40.1"
 
 [profile.release]
 opt-level = 3

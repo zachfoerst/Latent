@@ -13,5 +13,6 @@ latent-color.workspace = true
 latent-edit.workspace = true
 latent-raw.workspace = true
 latent-gpu.workspace = true
+latent-meta.workspace = true
 jpeg-encoder.workspace = true
 tokio = { version = "1", features = ["rt"] }

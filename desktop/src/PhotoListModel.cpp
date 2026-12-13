@@ -28,8 +28,35 @@ void PhotoListModel::reload(Core *core, int sort, const LatentPhotoFilter &filte
                 cell.tile = QPixmap::fromImage(
                     thumb.image.scaled(kTile, kTile, Qt::KeepAspectRatio,
                                        Qt::SmoothTransformation));
-                // The core's label, verbatim. It says this is a camera preview and not a
-                // Latent render, and the shell must not soften that.
+                cell.provenance = thumb.provenance;
+            } else {
+                cell.tile = placeholderTile(e.fileName, e.online);
+                cell.provenance = e.online
+                                      ? QStringLiteral(
+                                            "no embedded preview in this file — select it to "
+                                            "run a real Latent decode")
+                                      : QStringLiteral("original not available");
+            }
+            m_cells.append(cell);
+        }
+    }
+    endResetModel();
+}
+
+void PhotoListModel::reloadSessionFolder(Core *core, int folder, int sort) {
+    beginResetModel();
+    m_cells.clear();
+    if (core != nullptr && core->isValid()) {
+        const QVector<PhotoEntry> entries = core->photosInFolder(folder, sort);
+        m_cells.reserve(entries.size());
+        for (const PhotoEntry &e : entries) {
+            Cell cell;
+            cell.entry = e;
+            Thumbnail thumb;
+            if (core->thumbnail(e.id, &thumb) && !thumb.image.isNull()) {
+                cell.tile = QPixmap::fromImage(
+                    thumb.image.scaled(kTile, kTile, Qt::KeepAspectRatio,
+                                       Qt::SmoothTransformation));
                 cell.provenance = thumb.provenance;
             } else {
                 cell.tile = placeholderTile(e.fileName, e.online);

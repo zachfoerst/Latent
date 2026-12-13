@@ -85,7 +85,10 @@ CREATE TABLE IF NOT EXISTS assets (
     part_have INTEGER NOT NULL DEFAULT 0,
     server_revision INTEGER NOT NULL,
     server_params TEXT NOT NULL,
-    local_params TEXT NOT NULL
+    local_params TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    session_name TEXT NOT NULL DEFAULT '',
+    folder TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS outbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -137,6 +140,12 @@ pub struct LocalAsset {
     pub pending_ops: i64,
     /// Open conflicts for this asset.
     pub open_conflicts: i64,
+    /// Session catalog key when shared from a Session.
+    pub session_id: String,
+    /// Session display name.
+    pub session_name: String,
+    /// Session folder wire name (`capture` / `selects` / …).
+    pub folder: String,
 }
 
 /// A conflict as the app shows it.
@@ -204,6 +213,30 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+fn client_column_exists(conn: &Connection, column: &str) -> Result<bool> {
+    let mut st = conn.prepare("PRAGMA table_info(assets)")?;
+    let names = st.query_map([], |r| r.get::<_, String>(1))?;
+    for n in names {
+        if n? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_client_session_columns(conn: &Connection) -> Result<()> {
+    if !client_column_exists(conn, "session_id")? {
+        conn.execute("ALTER TABLE assets ADD COLUMN session_id TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !client_column_exists(conn, "session_name")? {
+        conn.execute("ALTER TABLE assets ADD COLUMN session_name TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !client_column_exists(conn, "folder")? {
+        conn.execute("ALTER TABLE assets ADD COLUMN folder TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    Ok(())
+}
+
 /// 128-bit random hex id.
 pub fn random_id() -> String {
     let mut b = [0u8; 16];
@@ -224,6 +257,7 @@ impl ClientStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(SCHEMA)?;
+        migrate_client_session_columns(&conn)?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('schema','latent-sync-client/1')", [])?;
         Ok(ClientStore { conn, dir: dir.to_path_buf() })
     }
@@ -296,8 +330,9 @@ impl ClientStore {
             "SELECT a.asset_id, file_name, camera, capture_time, preview_state, preview_width, preview_height, source_width, source_height,
                     local_params, server_revision,
                     (SELECT COUNT(*) FROM outbox o WHERE o.asset_id=a.asset_id),
-                    (SELECT COUNT(*) FROM conflicts c WHERE c.asset_id=a.asset_id AND c.state='open')
-             FROM assets a WHERE shared=1 ORDER BY capture_time, file_name",
+                    (SELECT COUNT(*) FROM conflicts c WHERE c.asset_id=a.asset_id AND c.state='open'),
+                    session_id, session_name, folder
+             FROM assets a WHERE shared=1 ORDER BY session_name, folder, capture_time, file_name",
         )?;
         let rows = st.query_map([], |r| {
             Ok(LocalAsset {
@@ -314,6 +349,9 @@ impl ClientStore {
                 server_revision: r.get(10)?,
                 pending_ops: r.get(11)?,
                 open_conflicts: r.get(12)?,
+                session_id: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                session_name: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                folder: r.get::<_, Option<String>>(15)?.unwrap_or_default(),
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -485,18 +523,20 @@ impl ClientStore {
             None => {
                 tx.execute(
                     "INSERT INTO assets(asset_id, shared, file_name, camera, capture_time, preview_hash, preview_size, preview_width, preview_height,
-                        source_width, source_height, server_revision, server_params, local_params)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
+                        source_width, source_height, server_revision, server_params, local_params, session_id, session_name, folder)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16)",
                     params![a.asset_id, a.shared as i64, a.file_name, a.camera, a.capture_time_unix, a.preview_hash, a.preview_size as i64,
-                        a.preview_width, a.preview_height, a.source_width, a.source_height, a.revision, a.params],
+                        a.preview_width, a.preview_height, a.source_width, a.source_height, a.revision, a.params,
+                        a.session_id, a.session_name, a.folder],
                 )?;
             }
             Some((hash, rev)) => {
                 tx.execute(
                     "UPDATE assets SET shared=?2, file_name=?3, camera=?4, capture_time=?5, preview_size=?6, preview_width=?7, preview_height=?8,
-                        source_width=?9, source_height=?10 WHERE asset_id=?1",
+                        source_width=?9, source_height=?10, session_id=?11, session_name=?12, folder=?13 WHERE asset_id=?1",
                     params![a.asset_id, a.shared as i64, a.file_name, a.camera, a.capture_time_unix, a.preview_size as i64,
-                        a.preview_width, a.preview_height, a.source_width, a.source_height],
+                        a.preview_width, a.preview_height, a.source_width, a.source_height,
+                        a.session_id, a.session_name, a.folder],
                 )?;
                 if hash != a.preview_hash {
                     tx.execute(
