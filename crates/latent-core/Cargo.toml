@@ -1,0 +1,12 @@
+[package]
+name = "latent-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared value types, image buffers and identity for Latent (no I/O policy, no UI)."
+
+[dependencies]
+blake3.workspace = true
+thiserror.workspace = true

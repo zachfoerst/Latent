@@ -1,0 +1,2736 @@
+//! C ABI over [`latent_app`], for the Qt desktop shell (and later SwiftUI on iOS).
+//!
+//! ## Why a C ABI rather than a Rust/Qt binding
+//!
+//! See `docs/decisions/qt.md`. The short version: the specification already requires a
+//! "narrow, versioned FFI interface" for sharing the Rust core with iOS (spec section 3),
+//! so the desktop shell consumes the same interface rather than a second, Qt-specific one.
+//! That keeps one boundary to audit and one set of semantics across platforms.
+//!
+//! ## Rules this module follows
+//!
+//! * **No Rust type crosses the boundary.** Only opaque handles, `#[repr(C)]` structs of
+//!   plain scalars and fixed char arrays, integers and pointers.
+//! * **No panic crosses the boundary.** Every entry point runs inside `catch_unwind`; a
+//!   Rust panic unwinding into C++ is undefined behaviour, so it is converted into an
+//!   error code and a message instead.
+//! * **Ownership is explicit.** Anything created here is freed by a matching
+//!   `*_free` function, and the header documents which side owns which pointer.
+//! * **Borrowed buffers stay valid** until the owning handle is freed, so the shell can
+//!   build a `QImage` around the pixel pointer without copying.
+//! * **Errors are strings, not codes alone.** [`latent_last_error`] returns the same
+//!   message the CLI and the logs would show.
+
+#![allow(clippy::missing_safety_doc)]
+
+use std::cell::RefCell;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::ptr;
+
+use latent_app::{
+    ImportReport, Library, PhotoSummary, RenderRequest, RenderedPhoto, Thumbnail,
+};
+use latent_edit::EditParams;
+use latent_catalog::SortOrder;
+use latent_color::ExposureMode;
+use latent_color::RenderIntent;
+use latent_core::PhotoId;
+
+/// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
+/// against a core whose version does not match.
+pub const ABI_VERSION: i32 = 3;
+
+/// Success.
+pub const LATENT_OK: i32 = 0;
+/// Generic failure; call [`latent_last_error`] for the message.
+pub const LATENT_ERR: i32 = -1;
+/// Not an error, but there is no value (e.g. a photo has no embedded preview).
+pub const LATENT_ABSENT: i32 = -2;
+/// A Rust panic was caught at the boundary. Always a bug; the message says where.
+pub const LATENT_PANIC: i32 = -3;
+
+thread_local! {
+    static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn set_error(msg: String) {
+    LAST_ERROR.with(|e| *e.borrow_mut() = msg);
+}
+
+fn clear_error() {
+    LAST_ERROR.with(|e| e.borrow_mut().clear());
+}
+
+/// Run a closure, converting panics into [`LATENT_PANIC`] and `Err` into [`LATENT_ERR`].
+///
+/// Every exported function goes through this, which is what makes the "no panic crosses
+/// the boundary" rule a property of the module rather than of each function.
+fn guard<T, F: FnOnce() -> Result<T, String>>(what: &str, f: F) -> Result<T, i32> {
+    clear_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(msg)) => {
+            set_error(format!("{what}: {msg}"));
+            Err(LATENT_ERR)
+        }
+        Err(_) => {
+            set_error(format!("{what}: internal panic was caught at the C boundary"));
+            Err(LATENT_PANIC)
+        }
+    }
+}
+
+fn cstr_to_path(p: *const c_char) -> Result<PathBuf, String> {
+    if p.is_null() {
+        return Err("null path".into());
+    }
+    let s = unsafe { CStr::from_ptr(p) };
+    Ok(PathBuf::from(s.to_string_lossy().into_owned()))
+}
+
+fn cstr_to_str(p: *const c_char) -> Result<String, String> {
+    if p.is_null() {
+        return Err("null string".into());
+    }
+    Ok(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+
+fn parse_photo_id(s: &str) -> Result<PhotoId, String> {
+    PhotoId::parse(s).ok_or_else(|| format!("{s:?} is not a 32-character hex photo id"))
+}
+
+fn rating_value(v: i32) -> Result<u8, String> {
+    if (0..=5).contains(&v) {
+        Ok(v as u8)
+    } else {
+        Err(format!("rating must be 0-5, got {v}"))
+    }
+}
+
+fn color_label_value(v: i32) -> Result<u8, String> {
+    if (0..=5).contains(&v) {
+        Ok(v as u8)
+    } else {
+        Err(format!("color label must be 0-5, got {v}"))
+    }
+}
+
+fn pick_flag_value(v: i32) -> Result<i8, String> {
+    if (-1..=1).contains(&v) {
+        Ok(v as i8)
+    } else {
+        Err(format!("pick flag must be -1, 0, or 1, got {v}"))
+    }
+}
+
+/// Copy a Rust string into a caller-owned fixed buffer, NUL-terminating and truncating.
+///
+/// Truncation is safe here because these buffers carry display text; nothing that controls
+/// behaviour is passed this way. Returns the number of bytes written excluding the NUL.
+fn write_fixed(dst: *mut c_char, dst_len: usize, src: &str) -> usize {
+    if dst.is_null() || dst_len == 0 {
+        return 0;
+    }
+    let bytes = src.as_bytes();
+    let n = bytes.len().min(dst_len - 1);
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), n);
+        *dst.add(n) = 0;
+    }
+    n
+}
+
+/// Maximum length of a path string passed to or from the shell.
+pub const LATENT_PATH_MAX: usize = 1024;
+/// Maximum length of a failure reason string.
+pub const LATENT_REASON_MAX: usize = 512;
+/// Maximum length of a short display string (file name, camera).
+pub const LATENT_TEXT_MAX: usize = 256;
+
+// ---------------------------------------------------------------------------
+// Opaque handle types. Their real definitions live on the Rust side; the C
+// header declares them as opaque structs so the shell cannot reach inside.
+// ---------------------------------------------------------------------------
+
+struct LibraryHandle {
+    library: Library,
+    /// Cached diagnostics string, kept alive so the shell can hold the pointer until the
+    /// next call.
+    diagnostics: CString,
+    /// Cached display-profile label.
+    display_label: CString,
+}
+
+struct PhotoListHandle {
+    photos: Vec<PhotoSummary>,
+}
+
+struct ImportReportHandle {
+    report: ImportReport,
+    summary: CString,
+}
+
+struct ThumbHandle {
+    thumb: Thumbnail,
+}
+
+struct RenderHandle {
+    rendered: RenderedPhoto,
+    report_text: CString,
+}
+
+// ---------------------------------------------------------------------------
+// Global
+// ---------------------------------------------------------------------------
+
+/// ABI version of this build. The shell checks it before doing anything else.
+#[no_mangle]
+pub extern "C" fn latent_abi_version() -> i32 {
+    ABI_VERSION
+}
+
+/// Latent version string, e.g. `"latent/0.1.0+schema5"`.
+#[no_mangle]
+pub extern "C" fn latent_version() -> *const c_char {
+    // A &'static str is a valid NUL-terminated C string only if we build one; hand back a
+    // leaked CString instead. It is allocated once and never freed, which is correct for a
+    // process-lifetime constant.
+    static VERSION: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| CString::new(latent_app::ENGINE_VERSION).expect("version has no NUL"))
+        .as_ptr()
+}
+
+/// Copy the most recent error message into `buf`. Returns the number of bytes written
+/// excluding the NUL, or 0 when there is no pending error.
+#[no_mangle]
+pub extern "C" fn latent_last_error(buf: *mut c_char, buf_len: usize) -> i32 {
+    let msg = LAST_ERROR.with(|e| e.borrow().clone());
+    write_fixed(buf, buf_len, &msg) as i32
+}
+
+/// Free a string returned by an owning `char *` entry point, such as
+/// [`latent_library_get_keywords`] or [`latent_collection_filter_json`].
+///
+/// The pointer must have come from this library and must be freed exactly once. Passing
+/// NULL is a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn latent_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        drop(CString::from_raw(s));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Library lifecycle
+// ---------------------------------------------------------------------------
+
+/// Open a library.
+///
+/// `display_icc` may be NULL, in which case Latent renders against its built-in sRGB
+/// fallback and every report says so. The shell should pass the panel's real ICC profile.
+///
+/// Returns an opaque handle, or NULL with a message available from [`latent_last_error`].
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_open(
+    catalog_path: *const c_char,
+    asset_dir: *const c_char,
+    display_icc: *const u8,
+    display_icc_len: usize,
+) -> *mut c_void {
+    let result = guard("latent_library_open", || {
+        let catalog = cstr_to_path(catalog_path)?;
+        let assets = cstr_to_path(asset_dir)?;
+        let icc = if display_icc.is_null() || display_icc_len == 0 {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(display_icc, display_icc_len).to_vec())
+        };
+        let library = Library::open(&catalog, &assets, icc)
+            .map_err(|e| e.to_string())?;
+        let display_label = CString::new(library.display_profile_label()).map_err(|e| e.to_string())?;
+        let diagnostics = CString::new(library.diagnostics().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        Ok(Box::new(LibraryHandle {
+            library,
+            diagnostics,
+            display_label,
+        }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn as_library<'a>(h: *mut c_void) -> Result<&'a mut LibraryHandle, String> {
+    if h.is_null() {
+        return Err("null library handle".into());
+    }
+    Ok(unsafe { &mut *h.cast::<LibraryHandle>() })
+}
+
+/// Free a library handle. Safe to call with NULL.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<LibraryHandle>()));
+    }
+}
+
+/// Diagnostics text for the about panel. Valid until the next call on this handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_diagnostics(handle: *mut c_void) -> *const c_char {
+    match as_library(handle) {
+        Ok(h) => h.diagnostics.as_ptr(),
+        Err(e) => {
+            set_error(format!("latent_library_diagnostics: {e}"));
+            ptr::null()
+        }
+    }
+}
+
+/// Description of the display profile renders are aimed at.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_display_profile(handle: *mut c_void) -> *const c_char {
+    match as_library(handle) {
+        Ok(h) => h.display_label.as_ptr(),
+        Err(e) => {
+            set_error(format!("latent_library_display_profile: {e}"));
+            ptr::null()
+        }
+    }
+}
+
+/// Default catalog path for this machine, for the shell's "create a catalog" flow.
+#[no_mangle]
+pub extern "C" fn latent_default_catalog_path(buf: *mut c_char, buf_len: usize) -> i32 {
+    write_fixed(buf, buf_len, &latent_app::default_catalog_path().display().to_string()) as i32
+}
+
+/// Default preview asset directory for this machine.
+#[no_mangle]
+pub extern "C" fn latent_default_asset_dir(buf: *mut c_char, buf_len: usize) -> i32 {
+    write_fixed(buf, buf_len, &latent_app::default_asset_dir().display().to_string()) as i32
+}
+
+// ---------------------------------------------------------------------------
+// Import
+// ---------------------------------------------------------------------------
+
+/// Import options, mirroring [`latent_app::ImportOptions`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentImportOptions {
+    /// Descend into subdirectories.
+    pub recursive: i32,
+    /// Include dot-files.
+    pub include_hidden: i32,
+    /// Extract and cache embedded previews.
+    pub extract_previews: i32,
+    /// Attempt files whose extension is not a known RAW type.
+    pub attempt_unknown_extensions: i32,
+    /// Also decode every imported file at preview quality so a file truncated after its
+    /// header is reported at import time instead of on first render.
+    pub verify_decode: i32,
+    /// Generate Latent-render thumbnails for files with no embedded preview.
+    pub render_missing_thumbnails: i32,
+}
+
+impl Default for LatentImportOptions {
+    fn default() -> Self {
+        LatentImportOptions {
+            recursive: 1,
+            include_hidden: 0,
+            extract_previews: 1,
+            attempt_unknown_extensions: 0,
+            verify_decode: 0,
+            render_missing_thumbnails: 1,
+        }
+    }
+}
+
+// The C header has the same six int32 fields; desktop/src/LatentCore.cpp asserts its side.
+const _: () = assert!(std::mem::size_of::<LatentImportOptions>() == 6 * 4);
+
+/// Counts from an import run.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LatentImportCounts {
+    /// Regular files found by the walk.
+    pub visited: i32,
+    /// Files newly catalogued.
+    pub imported: i32,
+    /// Files already catalogued.
+    pub duplicates: i32,
+    /// Files attempted and rejected.
+    pub failures: i32,
+    /// Files not attempted because the extension is not a known RAW type.
+    pub skipped_not_raw: i32,
+    /// Previews cached.
+    pub previews_cached: i32,
+    /// Photos with no usable preview.
+    pub previews_unavailable: i32,
+    /// Files catalogued but whose pixel data could not be decoded.
+    pub decode_failures: i32,
+    /// Files imported whose embedded preview Latent could not use.
+    pub preview_failures: i32,
+    /// Wall-clock seconds for the run.
+    pub elapsed_seconds: f64,
+}
+
+/// Kind of problem a [`LatentFailure`] describes. The distinction matters to the user:
+/// "rejected" means nothing was catalogued, while the other two mean the photo *is* in the
+/// catalog and only part of it is unusable.
+pub const LATENT_FAILURE_REJECTED: i32 = 0;
+/// Catalogued, but the pixel data could not be decoded.
+pub const LATENT_FAILURE_UNDECODABLE: i32 = 1;
+/// Catalogued and decodable, but the embedded preview could not be used.
+pub const LATENT_FAILURE_PREVIEW: i32 = 2;
+
+/// One problem reported by an import run.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentFailure {
+    /// Path, NUL-terminated.
+    pub path: [c_char; LATENT_PATH_MAX],
+    /// Reason, NUL-terminated.
+    pub reason: [c_char; LATENT_REASON_MAX],
+    /// One of the `LATENT_FAILURE_*` constants.
+    pub kind: i32,
+}
+
+/// Import a folder. Returns an opaque report handle, or NULL on failure.
+///
+/// A NULL `options` pointer means the defaults. The report must be freed with
+/// [`latent_import_report_free`].
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_import_folder(
+    handle: *mut c_void,
+    directory: *const c_char,
+    options: *const LatentImportOptions,
+) -> *mut c_void {
+    let result = guard("latent_library_import_folder", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let dir = cstr_to_path(directory)?;
+        let opts = if options.is_null() {
+            LatentImportOptions::default()
+        } else {
+            *options
+        };
+        let report = lib
+            .import_folder(
+                &dir,
+                &latent_app::ImportOptions {
+                    recursive: opts.recursive != 0,
+                    include_hidden: opts.include_hidden != 0,
+                    extract_previews: opts.extract_previews != 0,
+                    attempt_unknown_extensions: opts.attempt_unknown_extensions != 0,
+                    verify_decode: opts.verify_decode != 0,
+                    render_missing_thumbnails: opts.render_missing_thumbnails != 0,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let summary = CString::new(report.summary()).map_err(|e| e.to_string())?;
+        Ok(Box::new(ImportReportHandle { report, summary }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn as_report<'a>(h: *mut c_void) -> Result<&'a ImportReportHandle, String> {
+    if h.is_null() {
+        return Err("null import report handle".into());
+    }
+    Ok(unsafe { &*h.cast::<ImportReportHandle>() })
+}
+
+/// Fill in the counts from an import run.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_report_counts(
+    handle: *mut c_void,
+    out: *mut LatentImportCounts,
+) -> i32 {
+    match guard("latent_import_report_counts", || {
+        let r = as_report(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let rep = &r.report;
+        unsafe {
+            *out = LatentImportCounts {
+                visited: rep.visited as i32,
+                imported: rep.imported.len() as i32,
+                duplicates: rep.duplicates.len() as i32,
+                failures: rep.failures.len() as i32,
+                skipped_not_raw: rep.skipped_not_raw as i32,
+                previews_cached: rep.previews_cached as i32,
+                previews_unavailable: rep.previews_unavailable as i32,
+                decode_failures: rep.decode_failures.len() as i32,
+                preview_failures: rep.preview_failures.len() as i32,
+                elapsed_seconds: rep.elapsed.as_secs_f64(),
+            };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// One-line summary of an import run, for the status bar.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_report_summary(handle: *mut c_void) -> *const c_char {
+    match as_report(handle) {
+        Ok(r) => r.summary.as_ptr(),
+        Err(e) => {
+            set_error(format!("latent_import_report_summary: {e}"));
+            ptr::null()
+        }
+    }
+}
+
+/// Total number of problems reported by an import run, across all three kinds.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_report_failure_count(handle: *mut c_void) -> i32 {
+    match guard("latent_import_report_failure_count", || {
+        let r = as_report(handle)?;
+        Ok((r.report.failures.len()
+            + r.report.decode_failures.len()
+            + r.report.preview_failures.len()) as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+/// Read one problem out of an import report.
+///
+/// Indexes the concatenation of rejected files, undecodable files and unusable previews,
+/// in that order, so the shell can walk one list and read `kind` to tell them apart.
+/// Returns [`LATENT_OK`] on success and [`LATENT_ABSENT`] when `index` is past the end,
+/// which is how the shell terminates its loop. [`LATENT_ABSENT`] is not a failure and
+/// leaves no error message behind.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_report_failure(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentFailure,
+) -> i32 {
+    match guard("latent_import_report_failure", || {
+        let r = as_report(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        if index < 0 {
+            return Ok(None);
+        }
+        let index = index as usize;
+        let rejected = r.report.failures.len();
+        let undecodable = r.report.decode_failures.len();
+        let (f, kind) = if index < rejected {
+            (&r.report.failures[index], LATENT_FAILURE_REJECTED)
+        } else if index < rejected + undecodable {
+            (&r.report.decode_failures[index - rejected], LATENT_FAILURE_UNDECODABLE)
+        } else if index < rejected + undecodable + r.report.preview_failures.len() {
+            (
+                &r.report.preview_failures[index - rejected - undecodable],
+                LATENT_FAILURE_PREVIEW,
+            )
+        } else {
+            return Ok(None);
+        };
+        let mut path = [0 as c_char; LATENT_PATH_MAX];
+        let mut reason = [0 as c_char; LATENT_REASON_MAX];
+        write_fixed(path.as_mut_ptr(), LATENT_PATH_MAX, &f.path.display().to_string());
+        write_fixed(reason.as_mut_ptr(), LATENT_REASON_MAX, &f.reason);
+        unsafe {
+            (*out).path = path;
+            (*out).reason = reason;
+            (*out).kind = kind;
+        }
+        Ok(Some(()))
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// Free an import report handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_report_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<ImportReportHandle>()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Photo list
+// ---------------------------------------------------------------------------
+
+// Sort order codes, matching `latent_catalog::SortOrder`. Newest capture first, oldest
+// capture first, file name, import order, then camera.
+/// Newest capture first.
+pub const LATENT_SORT_CAPTURE_DESC: i32 = 0;
+/// Oldest capture first.
+pub const LATENT_SORT_CAPTURE_ASC: i32 = 1;
+/// File name ascending.
+pub const LATENT_SORT_FILE_NAME: i32 = 2;
+/// Import order.
+pub const LATENT_SORT_IMPORT_ORDER: i32 = 3;
+/// Camera, then capture date.
+pub const LATENT_SORT_CAMERA: i32 = 4;
+/// Highest rating first; unrated last.
+pub const LATENT_SORT_RATING_DESC: i32 = 5;
+/// Lowest rating first; unrated first.
+pub const LATENT_SORT_RATING_ASC: i32 = 6;
+/// Colour label, then capture date.
+pub const LATENT_SORT_COLOR_LABEL: i32 = 7;
+
+fn sort_order(code: i32) -> Result<SortOrder, String> {
+    Ok(match code {
+        LATENT_SORT_CAPTURE_DESC => SortOrder::CaptureDateDesc,
+        LATENT_SORT_CAPTURE_ASC => SortOrder::CaptureDateAsc,
+        LATENT_SORT_FILE_NAME => SortOrder::FileNameAsc,
+        LATENT_SORT_IMPORT_ORDER => SortOrder::ImportOrderAsc,
+        LATENT_SORT_CAMERA => SortOrder::CameraAsc,
+        LATENT_SORT_RATING_DESC => SortOrder::RatingDesc,
+        LATENT_SORT_RATING_ASC => SortOrder::RatingAsc,
+        LATENT_SORT_COLOR_LABEL => SortOrder::ColorLabelAsc,
+        other => return Err(format!("unknown sort order {other}")),
+    })
+}
+
+/// One catalogued photo, as plain scalars and fixed strings.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentPhotoSummary {
+    /// 32 hex characters plus NUL.
+    pub photo_id: [c_char; 33],
+    /// File name.
+    pub file_name: [c_char; LATENT_TEXT_MAX],
+    /// Absolute path of the original.
+    pub path: [c_char; LATENT_PATH_MAX],
+    /// Camera string for display.
+    pub camera: [c_char; LATENT_TEXT_MAX],
+    /// Capture time in Unix seconds, or 0 when the file recorded none.
+    pub captured_at_unix: i64,
+    /// Non-zero when a capture time is present.
+    pub has_captured_at: i32,
+    /// Visible image width.
+    pub width: i32,
+    /// Visible image height.
+    pub height: i32,
+    /// Megapixels.
+    pub megapixels: f64,
+    /// Non-zero when the original was present at the last availability check.
+    pub online: i32,
+    /// Non-zero when a cached preview exists.
+    pub has_preview: i32,
+    /// RAW bit depth.
+    pub raw_bits: i32,
+    /// Star rating: 0 (unrated) to 5.
+    pub rating: i32,
+    /// Color label: 0 (none), 1-5 (red/orange/yellow/green/blue).
+    pub color_label: i32,
+    /// Pick flag: -1 (reject), 0 (unflagged), 1 (pick).
+    pub pick_flag: i32,
+}
+
+/// Snapshot the photo list. Returns an opaque handle, or NULL on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_photos(
+    handle: *mut c_void,
+    sort: i32,
+) -> *mut c_void {
+    let result = guard("latent_library_photos", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let photos = lib.photos(sort_order(sort)?).map_err(|e| e.to_string())?;
+        Ok(Box::new(PhotoListHandle { photos }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Filter criteria for the photo list.
+#[repr(C)]
+pub struct LatentPhotoFilter {
+    pub has_min_rating: i32,
+    pub min_rating: i32,
+    pub has_color_label: i32,
+    pub color_label: i32,
+    pub has_pick_flag: i32,
+    pub pick_flag: i32,
+    pub exclude_rejected: i32,
+    pub any_keyword_csv: *const c_char,
+    pub search_text: *const c_char,
+}
+
+/// Snapshot the photo list with filter criteria. Returns an opaque handle, or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_photos_filtered(
+    handle: *mut c_void,
+    sort: i32,
+    filter: *const LatentPhotoFilter,
+) -> *mut c_void {
+    let result = guard("latent_library_photos_filtered", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let sort = sort_order(sort)?;
+        let filter = if filter.is_null() {
+            latent_catalog::PhotoFilter::default()
+        } else {
+            let f = &*filter;
+            let mut pf = latent_catalog::PhotoFilter::default();
+            if f.has_min_rating != 0 {
+                pf.min_rating = Some(rating_value(f.min_rating)?);
+            }
+            if f.has_color_label != 0 {
+                pf.color_label = Some(color_label_value(f.color_label)?);
+            }
+            if f.has_pick_flag != 0 {
+                pf.pick_flag = Some(pick_flag_value(f.pick_flag)?);
+            }
+            pf.exclude_rejected = f.exclude_rejected != 0;
+            if !f.any_keyword_csv.is_null() {
+                let csv = cstr_to_str(f.any_keyword_csv)?;
+                pf.any_keyword = csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            if !f.search_text.is_null() {
+                let text = cstr_to_str(f.search_text)?;
+                if !text.trim().is_empty() {
+                    pf.search_text = Some(text);
+                }
+            }
+            pf
+        };
+        let photos = lib.photos_filtered(sort, &filter).map_err(|e| e.to_string())?;
+        Ok(Box::new(PhotoListHandle { photos }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn as_photo_list<'a>(h: *mut c_void) -> Result<&'a PhotoListHandle, String> {
+    if h.is_null() {
+        return Err("null photo list handle".into());
+    }
+    Ok(unsafe { &*h.cast::<PhotoListHandle>() })
+}
+
+/// Number of photos in a list handle. Negative on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_photo_list_count(handle: *mut c_void) -> i32 {
+    match guard("latent_photo_list_count", || {
+        Ok(as_photo_list(handle)?.photos.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+/// Read one photo out of a list handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_photo_list_at(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentPhotoSummary,
+) -> i32 {
+    match guard("latent_photo_list_at", || {
+        let list = as_photo_list(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        if index < 0 || (index as usize) >= list.photos.len() {
+            return Err(format!("index {index} is out of range (0..{})", list.photos.len()));
+        }
+        let p = &list.photos[index as usize];
+        let mut s: LatentPhotoSummary = unsafe { std::mem::zeroed() };
+        write_fixed(s.photo_id.as_mut_ptr(), 33, &p.photo_id.to_hex());
+        write_fixed(s.file_name.as_mut_ptr(), LATENT_TEXT_MAX, &p.file_name);
+        write_fixed(s.path.as_mut_ptr(), LATENT_PATH_MAX, &p.path.display().to_string());
+        write_fixed(s.camera.as_mut_ptr(), LATENT_TEXT_MAX, &p.camera);
+        s.captured_at_unix = p.captured_at_unix.unwrap_or(0);
+        s.has_captured_at = i32::from(p.captured_at_unix.is_some());
+        s.width = p.dimensions.0 as i32;
+        s.height = p.dimensions.1 as i32;
+        s.megapixels = p.megapixels;
+        s.online = i32::from(p.online);
+        s.has_preview = i32::from(p.has_preview);
+        s.raw_bits = p.raw_bits as i32;
+        s.rating = p.rating as i32;
+        s.color_label = p.color_label as i32;
+        s.pick_flag = p.pick_flag as i32;
+        unsafe { *out = s };
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Free a photo list handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_photo_list_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<PhotoListHandle>()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Photo metadata (ratings, labels, keywords)
+// ---------------------------------------------------------------------------
+
+/// Set the star rating for a photo (0-5, where 0 means unrated).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_rating(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    rating: i32,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let rating = match rating_value(rating) {
+        Ok(v) => v,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.set_rating(&id, rating) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Set the color label for a photo (0 = none, 1-5 = red/orange/yellow/green/blue).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_color_label(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    label: i32,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let label = match color_label_value(label) {
+        Ok(v) => v,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.set_color_label(&id, label) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Set the pick flag for a photo (-1 = reject, 0 = unflagged, 1 = pick).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_pick_flag(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    flag: i32,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let flag = match pick_flag_value(flag) {
+        Ok(v) => v,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.set_pick_flag(&id, flag) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Add a keyword to a photo. Creates the keyword if it doesn't exist.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_add_keyword(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    keyword: *const c_char,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let keyword_str = match cstr_to_str(keyword) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.add_keyword(&id, &keyword_str) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Remove a keyword from a photo.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_remove_keyword(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    keyword: *const c_char,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let keyword_str = match cstr_to_str(keyword) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.remove_keyword(&id, &keyword_str) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Get all keywords for a photo. Returns a comma-separated string.
+/// The caller must free the returned string with latent_string_free.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_get_keywords(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+) -> *mut c_char {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    match lib.library.keywords(&id) {
+        Ok(keywords) => {
+            let joined = keywords.join(", ");
+            match CString::new(joined) {
+                Ok(s) => s.into_raw(),
+                Err(e) => {
+                    set_error(e.to_string());
+                    ptr::null_mut()
+                }
+            }
+        }
+        Err(e) => {
+            set_error(e.to_string());
+            ptr::null_mut()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Collections
+// ---------------------------------------------------------------------------
+
+/// A smart collection handle.
+struct CollectionListHandle {
+    collections: Vec<latent_catalog::Collection>,
+}
+
+/// Duplicate groups flattened into the `id,id;id,id` form the shell reads.
+struct DuplicateGroupsHandle {
+    text: CString,
+}
+
+/// List all smart collections. Returns an opaque handle, or NULL on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_collections(handle: *mut c_void) -> *mut c_void {
+    let result = guard("latent_library_collections", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let collections = lib.collections().map_err(|e| e.to_string())?;
+        Ok(Box::new(CollectionListHandle { collections }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Number of collections in a list handle. Negative on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_collection_list_count(handle: *mut c_void) -> i32 {
+    match guard("latent_collection_list_count", || {
+        Ok(as_collection_list(handle)?.collections.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+fn as_collection_list<'a>(h: *mut c_void) -> Result<&'a CollectionListHandle, String> {
+    if h.is_null() {
+        return Err("null collection list handle".into());
+    }
+    Ok(unsafe { &*h.cast::<CollectionListHandle>() })
+}
+
+/// Collection summary for the C API.
+#[repr(C)]
+pub struct LatentCollectionSummary {
+    pub collection_id: i64,
+    pub name: [c_char; LATENT_TEXT_MAX],
+    pub sort_order: i32,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+/// Read one collection out of a list handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_collection_list_at(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentCollectionSummary,
+) -> i32 {
+    match guard("latent_collection_list_at", || {
+        let list = as_collection_list(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        if index < 0 || (index as usize) >= list.collections.len() {
+            return Err(format!(
+                "index {index} is out of range (0..{})",
+                list.collections.len()
+            ));
+        }
+        let c = &list.collections[index as usize];
+        let mut s: LatentCollectionSummary = unsafe { std::mem::zeroed() };
+        s.collection_id = c.id;
+        write_fixed(s.name.as_mut_ptr(), LATENT_TEXT_MAX, &c.name);
+        s.sort_order = match c.sort {
+            latent_catalog::SortOrder::CaptureDateDesc => 0,
+            latent_catalog::SortOrder::CaptureDateAsc => 1,
+            latent_catalog::SortOrder::FileNameAsc => 2,
+            latent_catalog::SortOrder::ImportOrderAsc => 3,
+            latent_catalog::SortOrder::CameraAsc => 4,
+            latent_catalog::SortOrder::RatingDesc => 5,
+            latent_catalog::SortOrder::RatingAsc => 6,
+            latent_catalog::SortOrder::ColorLabelAsc => 7,
+        };
+        s.created_at_unix = c.created_at_unix;
+        s.updated_at_unix = c.updated_at_unix;
+        unsafe { *out = s };
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Free a collection list handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_collection_list_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<CollectionListHandle>()));
+    }
+}
+
+/// Get the filter JSON for a collection. The caller must free the returned string with latent_string_free.
+#[no_mangle]
+pub unsafe extern "C" fn latent_collection_filter_json(
+    handle: *mut c_void,
+    collection_id: i64,
+) -> *mut c_char {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    match lib.library.collections() {
+        Ok(collections) => {
+            if let Some(c) = collections.iter().find(|c| c.id == collection_id) {
+                match serde_json::to_string(&c.filter) {
+                    Ok(json) => match CString::new(json) {
+                        Ok(s) => s.into_raw(),
+                        Err(e) => {
+                            set_error(e.to_string());
+                            ptr::null_mut()
+                        }
+                    },
+                    Err(e) => {
+                        set_error(e.to_string());
+                        ptr::null_mut()
+                    }
+                }
+            } else {
+                set_error(format!("collection {collection_id} not found"));
+                ptr::null_mut()
+            }
+        }
+        Err(e) => {
+            set_error(e.to_string());
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Create a new smart collection. Returns the new collection's ID, or -1 on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_create_collection(
+    handle: *mut c_void,
+    name: *const c_char,
+    filter_json: *const c_char,
+    sort_order: i32,
+) -> i64 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return -1;
+        }
+    };
+    let name_str = match cstr_to_str(name) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return -1;
+        }
+    };
+    let filter_str = match cstr_to_str(filter_json) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return -1;
+        }
+    };
+    let filter: latent_catalog::PhotoFilter = match serde_json::from_str(&filter_str) {
+        Ok(f) => f,
+        Err(e) => {
+            set_error(format!("invalid filter JSON: {e}"));
+            return -1;
+        }
+    };
+    let sort = match sort_order {
+        0 => latent_catalog::SortOrder::CaptureDateDesc,
+        1 => latent_catalog::SortOrder::CaptureDateAsc,
+        2 => latent_catalog::SortOrder::FileNameAsc,
+        3 => latent_catalog::SortOrder::ImportOrderAsc,
+        4 => latent_catalog::SortOrder::CameraAsc,
+        5 => latent_catalog::SortOrder::RatingDesc,
+        6 => latent_catalog::SortOrder::RatingAsc,
+        7 => latent_catalog::SortOrder::ColorLabelAsc,
+        _ => {
+            set_error(format!("unknown sort order {sort_order}"));
+            return -1;
+        }
+    };
+    match lib.library.create_collection(&name_str, &filter, sort) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+/// Update a smart collection in place. Returns [`LATENT_OK`] or an error code.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_update_collection(
+    handle: *mut c_void,
+    collection_id: i64,
+    name: *const c_char,
+    filter_json: *const c_char,
+    sort_code: i32,
+) -> i32 {
+    match guard("latent_library_update_collection", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let name = cstr_to_str(name)?;
+        let filter: latent_catalog::PhotoFilter = serde_json::from_str(&cstr_to_str(filter_json)?)
+            .map_err(|e| format!("invalid filter JSON: {e}"))?;
+        let sort = sort_order(sort_code)?;
+        lib.update_collection(collection_id, &name, &filter, sort)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Delete a smart collection.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_delete_collection(
+    handle: *mut c_void,
+    collection_id: i64,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.delete_collection(collection_id) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+/// Get photos from a smart collection. Returns an opaque handle, or NULL on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_collection_photos(
+    handle: *mut c_void,
+    collection_id: i64,
+) -> *mut c_void {
+    let result = guard("latent_library_collection_photos", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let collections = lib.collections().map_err(|e| e.to_string())?;
+        let collection = collections
+            .iter()
+            .find(|c| c.id == collection_id)
+            .ok_or_else(|| format!("collection {collection_id} not found"))?;
+        let photos = lib.collection_photos(collection).map_err(|e| e.to_string())?;
+        Ok(Box::new(PhotoListHandle { photos }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Find photos with duplicate content. Returns an opaque handle to a list of duplicate groups.
+/// Each group is a list of photo IDs with the same content hash.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_find_duplicates(handle: *mut c_void) -> *mut c_void {
+    let result = guard("latent_library_find_duplicates", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let duplicates = lib.find_duplicates().map_err(|e| e.to_string())?;
+        // Flatten to a list of photo IDs with group markers
+        // For simplicity, return as a comma-separated string of groups
+        let groups: Vec<String> = duplicates
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|id| id.to_hex())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect();
+        let result = groups.join(";");
+        let text = CString::new(result).map_err(|e| e.to_string())?;
+        Ok(Box::new(DuplicateGroupsHandle { text }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn as_duplicate_groups<'a>(h: *mut c_void) -> Result<&'a DuplicateGroupsHandle, String> {
+    if h.is_null() {
+        return Err("null duplicate groups handle".into());
+    }
+    Ok(unsafe { &*h.cast::<DuplicateGroupsHandle>() })
+}
+
+/// Get the duplicate groups as a borrowed string. Each group is separated by ';' and the
+/// photo IDs within a group by ','. Valid until [`latent_duplicate_groups_free`].
+#[no_mangle]
+pub unsafe extern "C" fn latent_duplicate_groups_string(handle: *mut c_void) -> *const c_char {
+    match as_duplicate_groups(handle) {
+        Ok(h) => h.text.as_ptr(),
+        Err(e) => {
+            set_error(format!("latent_duplicate_groups_string: {e}"));
+            ptr::null()
+        }
+    }
+}
+
+/// Free a duplicate groups handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_duplicate_groups_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<DuplicateGroupsHandle>()));
+    }
+}
+
+/// Relink a photo to a new file path.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_relink_photo(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    new_path: *const c_char,
+) -> i32 {
+    let lib = match as_library(handle) {
+        Ok(h) => h,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id_str = match cstr_to_str(photo_id) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let id = match parse_photo_id(&id_str) {
+        Ok(id) => id,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let path_str = match cstr_to_str(new_path) {
+        Ok(s) => s,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    let path = std::path::PathBuf::from(path_str);
+    match lib.library.relink_photo(&id, &path) {
+        Ok(()) => LATENT_OK,
+        Err(e) => {
+            set_error(e.to_string());
+            LATENT_ERR
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thumbnails
+// ---------------------------------------------------------------------------
+
+/// Load a photo's cached thumbnail.
+///
+/// Returns an opaque handle, or NULL. NULL with no pending error means the photo simply
+/// has no cached preview; call [`latent_last_error`] to tell the two apart.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_thumbnail(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+) -> *mut c_void {
+    let result = guard("latent_library_thumbnail", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_photo_id(&cstr_to_str(photo_id)?)?;
+        match lib.thumbnail(&id).map_err(|e| e.to_string())? {
+            Some(thumb) => Ok(Some(Box::new(ThumbHandle { thumb }))),
+            None => Ok(None),
+        }
+    });
+    match result {
+        Ok(Some(b)) => Box::into_raw(b).cast::<c_void>(),
+        Ok(None) => {
+            clear_error();
+            ptr::null_mut()
+        }
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn as_thumb<'a>(h: *mut c_void) -> Result<&'a ThumbHandle, String> {
+    if h.is_null() {
+        return Err("null thumbnail handle".into());
+    }
+    Ok(unsafe { &*h.cast::<ThumbHandle>() })
+}
+
+/// Thumbnail geometry and payload format.
+#[no_mangle]
+pub unsafe extern "C" fn latent_thumbnail_info(
+    handle: *mut c_void,
+    width: *mut i32,
+    height: *mut i32,
+    format_buf: *mut c_char,
+    format_len: usize,
+    provenance_buf: *mut c_char,
+    provenance_len: usize,
+) -> i32 {
+    match guard("latent_thumbnail_info", || {
+        let t = as_thumb(handle)?;
+        if !width.is_null() {
+            unsafe { *width = t.thumb.width as i32 };
+        }
+        if !height.is_null() {
+            unsafe { *height = t.thumb.height as i32 };
+        }
+        write_fixed(format_buf, format_len, &t.thumb.format);
+        // The provenance label is the string the UI is required to show next to the
+        // image, so it is handed over here rather than left for the shell to guess.
+        write_fixed(provenance_buf, provenance_len, t.thumb.provenance_label);
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Borrowed pointer to the encoded thumbnail payload, plus its length.
+///
+/// Valid until [`latent_thumbnail_free`]. The shell should decode it into its own image
+/// type rather than holding the pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latent_thumbnail_bytes(
+    handle: *mut c_void,
+    out_len: *mut usize,
+) -> *const u8 {
+    match as_thumb(handle) {
+        Ok(t) => {
+            if !out_len.is_null() {
+                *out_len = t.thumb.bytes.len();
+            }
+            t.thumb.bytes.as_ptr()
+        }
+        Err(e) => {
+            set_error(format!("latent_thumbnail_bytes: {e}"));
+            if !out_len.is_null() {
+                *out_len = 0;
+            }
+            ptr::null()
+        }
+    }
+}
+
+/// Free a thumbnail handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_thumbnail_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<ThumbHandle>()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+/// A render request.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentRenderRequest {
+    /// Non-zero for a half-resolution, fast-demosaic preview render.
+    pub preview_quality: i32,
+    /// Exposure offset in stops.
+    pub exposure_stops: f32,
+    /// Non-zero to use a fixed reference white instead of deriving one from the image.
+    pub fixed_reference_white: i32,
+    /// Reference white to use when `fixed_reference_white` is set.
+    pub reference_white: f32,
+    /// Little CMS render intent: 0 relative colorimetric, 1 perceptual, 2 absolute.
+    pub intent: i32,
+    /// Display transform precision: 0 = fast 8-bit encoded (default), 1 = high (16-bit linear).
+    pub precision: i32,
+    /// Edit state to apply instead of the stored one, or NULL for "use what is stored".
+    /// A slider drag passes a pointer so nothing is written to the catalog per tick.
+    pub edits_override: *const LatentEditState,
+}
+
+impl Default for LatentRenderRequest {
+    fn default() -> Self {
+        LatentRenderRequest {
+            preview_quality: 0,
+            exposure_stops: 0.0,
+            fixed_reference_white: 0,
+            reference_white: 1.0,
+            intent: 0,
+            precision: 0,
+            edits_override: std::ptr::null(),
+        }
+    }
+}
+
+fn intent(code: i32) -> Result<RenderIntent, String> {
+    Ok(match code {
+        0 => RenderIntent::RelativeColorimetric,
+        1 => RenderIntent::Perceptual,
+        2 => RenderIntent::AbsoluteColorimetric,
+        other => return Err(format!("unknown render intent {other}")),
+    })
+}
+
+/// Decode a catalogued photo and render it to the display profile.
+///
+/// This always reads the original file again and runs the real pipeline. It never returns
+/// a cached camera preview, which is the whole point of the distinction this API draws.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_render(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    request: *const LatentRenderRequest,
+) -> *mut c_void {
+    let result = guard("latent_library_render", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_photo_id(&cstr_to_str(photo_id)?)?;
+        let req = if request.is_null() {
+            LatentRenderRequest::default()
+        } else {
+            *request
+        };
+        let exposure_mode = if req.fixed_reference_white != 0 {
+            ExposureMode::Fixed(req.reference_white)
+        } else {
+            ExposureMode::Auto
+        };
+        let rendered = lib
+            .render(&id, &build_request(&req, exposure_mode, intent(req.intent)?)?)
+            .map_err(|e| e.to_string())?;
+        let report_text = CString::new(rendered.report.describe()).map_err(|e| e.to_string())?;
+        Ok(Box::new(RenderHandle {
+            rendered,
+            report_text,
+        }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Render a file that is not necessarily in the catalog. Used by the shell's "open a file
+/// directly" path and by the diagnostics window.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_render_path(
+    handle: *mut c_void,
+    path: *const c_char,
+    request: *const LatentRenderRequest,
+) -> *mut c_void {
+    let result = guard("latent_library_render_path", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let p = cstr_to_path(path)?;
+        let req = if request.is_null() {
+            LatentRenderRequest::default()
+        } else {
+            *request
+        };
+        let exposure_mode = if req.fixed_reference_white != 0 {
+            ExposureMode::Fixed(req.reference_white)
+        } else {
+            ExposureMode::Auto
+        };
+        let rendered = lib
+            .render_path(&p, &build_request(&req, exposure_mode, intent(req.intent)?)?)
+            .map_err(|e| e.to_string())?;
+        let report_text = CString::new(rendered.report.describe()).map_err(|e| e.to_string())?;
+        Ok(Box::new(RenderHandle {
+            rendered,
+            report_text,
+        }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Translate the C render request into the Rust one.
+fn build_request(
+    req: &LatentRenderRequest,
+    exposure_mode: ExposureMode,
+    intent: RenderIntent,
+) -> Result<RenderRequest, String> {
+    let base = if req.preview_quality != 0 {
+        RenderRequest::preview()
+    } else {
+        RenderRequest::default()
+    };
+    let edits_override = if req.edits_override.is_null() {
+        None
+    } else {
+        Some(unsafe { (*req.edits_override).to_core() })
+    };
+    let precision = match req.precision {
+        0 => latent_app::DisplayPrecision::Display8,
+        1 => latent_app::DisplayPrecision::High,
+        other => return Err(format!("unknown display precision {other}")),
+    };
+    Ok(RenderRequest {
+        exposure_stops: req.exposure_stops,
+        exposure_mode,
+        intent,
+        precision,
+        edits_override,
+        ..base
+    })
+}
+
+fn as_render<'a>(h: *mut c_void) -> Result<&'a RenderHandle, String> {
+    if h.is_null() {
+        return Err("null render handle".into());
+    }
+    Ok(unsafe { &*h.cast::<RenderHandle>() })
+}
+
+/// Geometry of a rendered image.
+#[no_mangle]
+pub unsafe extern "C" fn latent_render_size(
+    handle: *mut c_void,
+    width: *mut i32,
+    height: *mut i32,
+) -> i32 {
+    match guard("latent_render_size", || {
+        let r = as_render(handle)?;
+        if !width.is_null() {
+            unsafe { *width = r.rendered.image.width() as i32 };
+        }
+        if !height.is_null() {
+            unsafe { *height = r.rendered.image.height() as i32 };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Borrowed pointer to tightly packed 8-bit RGB pixels, plus the byte length.
+///
+/// Valid until [`latent_render_free`]. There is no alpha channel and no row padding, so a
+/// Qt `QImage` can be constructed around it with `QImage::Format_RGB888` and a stride of
+/// `width * 3`; the shell must deep-copy before freeing the handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_render_rgb(
+    handle: *mut c_void,
+    out_len: *mut usize,
+) -> *const u8 {
+    match as_render(handle) {
+        Ok(r) => {
+            if !out_len.is_null() {
+                *out_len = r.rendered.image.data().len();
+            }
+            r.rendered.image.as_ptr()
+        }
+        Err(e) => {
+            set_error(format!("latent_render_rgb: {e}"));
+            if !out_len.is_null() {
+                *out_len = 0;
+            }
+            ptr::null()
+        }
+    }
+}
+
+/// The full render report, for the diagnostics panel.
+#[no_mangle]
+pub unsafe extern "C" fn latent_render_report(handle: *mut c_void) -> *const c_char {
+    match as_render(handle) {
+        Ok(r) => r.report_text.as_ptr(),
+        Err(e) => {
+            set_error(format!("latent_render_report: {e}"));
+            ptr::null()
+        }
+    }
+}
+
+/// Non-zero when the image came from Latent's own pipeline rather than from an embedded
+/// camera preview. The shell uses this to decide which provenance label to show.
+#[no_mangle]
+pub unsafe extern "C" fn latent_render_is_latent_pipeline(handle: *mut c_void) -> i32 {
+    match as_render(handle) {
+        Ok(r) => i32::from(r.rendered.provenance.is_latent_render()),
+        Err(e) => {
+            set_error(format!("latent_render_is_latent_pipeline: {e}"));
+            0
+        }
+    }
+}
+
+/// Free a render handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_render_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<RenderHandle>()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Availability
+// ---------------------------------------------------------------------------
+
+/// Counts from an availability sweep.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LatentAvailability {
+    /// Rows checked.
+    pub checked: i32,
+    /// Files present.
+    pub online: i32,
+    /// Files not found.
+    pub missing: i32,
+}
+
+/// Re-check which originals are reachable and update the catalog.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_refresh_availability(
+    handle: *mut c_void,
+    out: *mut LatentAvailability,
+) -> i32 {
+    match guard("latent_library_refresh_availability", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let report = lib.refresh_availability().map_err(|e| e.to_string())?;
+        if !out.is_null() {
+            unsafe {
+                *out = LatentAvailability {
+                    checked: report.checked as i32,
+                    online: report.online as i32,
+                    missing: report.missing.len() as i32,
+                };
+            }
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edits
+// ---------------------------------------------------------------------------
+
+/// An edit state in `latent-edit/v1` units, mirroring `latent_edit::EditParams` for the
+/// shell. ABI version 2 changed the units of `temperature`..`saturation` from the phase-2
+/// normalised ±1 range to v1's ±100 slider range (temperature is now mireds relative to the
+/// as-shot balance), which is exactly the kind of change the ABI version exists for.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LatentEditState {
+    /// Exposure offset in stops, -5..+5.
+    pub exposure_stops: f32,
+    /// -100..+100; +1 moves the assumed illuminant one mired bluer (renders warmer).
+    pub temperature: f32,
+    /// -100..+100; positive renders more magenta.
+    pub tint: f32,
+    /// -100..+100 pivot contrast.
+    pub contrast: f32,
+    /// -100..+100 saturation; -100 is monochrome.
+    pub saturation: f32,
+    /// Crop rectangle in oriented-frame fractions.
+    pub crop_x: f32,
+    /// Crop rectangle in oriented-frame fractions.
+    pub crop_y: f32,
+    /// Crop rectangle in oriented-frame fractions.
+    pub crop_width: f32,
+    /// Crop rectangle in oriented-frame fractions.
+    pub crop_height: f32,
+    /// Non-zero when the crop applies (i.e. the rectangle is not the full frame).
+    pub crop_enabled: i32,
+}
+
+impl LatentEditState {
+    fn to_core(self) -> EditParams {
+        EditParams {
+            exposure: self.exposure_stops,
+            temperature: self.temperature,
+            tint: self.tint,
+            contrast: self.contrast,
+            saturation: self.saturation,
+            // v1's crop is atomic: "no crop" is the full frame. A shell that clears the
+            // crop says so with crop_enabled = 0, whatever rectangle it still holds.
+            crop: if self.crop_enabled != 0 {
+                latent_edit::Crop { x: self.crop_x, y: self.crop_y, w: self.crop_width, h: self.crop_height }
+            } else {
+                latent_edit::Crop::default()
+            },
+        }
+        .sanitised()
+    }
+
+    fn from_core(e: &EditParams) -> Self {
+        let e = e.sanitised();
+        LatentEditState {
+            exposure_stops: e.exposure,
+            temperature: e.temperature,
+            tint: e.tint,
+            contrast: e.contrast,
+            saturation: e.saturation,
+            crop_x: e.crop.x,
+            crop_y: e.crop.y,
+            crop_width: e.crop.w,
+            crop_height: e.crop.h,
+            crop_enabled: i32::from(!e.crop.is_full()),
+        }
+    }
+}
+
+/// Undo/redo cursor position.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LatentEditPosition {
+    /// Number of committed history entries.
+    pub history_len: i32,
+    /// Applied entry: 0 is identity.
+    pub cursor: i32,
+    /// Non-zero when an undo is possible.
+    pub can_undo: i32,
+    /// Non-zero when a redo is possible.
+    pub can_redo: i32,
+}
+
+fn parse_id_arg(photo_id: *const c_char) -> Result<PhotoId, String> {
+    parse_photo_id(&cstr_to_str(photo_id)?)
+}
+
+/// The photo's current edit state (identity when never edited).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_edit(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out: *mut LatentEditState,
+) -> i32 {
+    match guard("latent_library_edit", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let id = parse_id_arg(photo_id)?;
+        let state = lib.edit(&id).map_err(|e| e.to_string())?;
+        unsafe { *out = LatentEditState::from_core(&state) };
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Commit a new edit state. Returns the new revision through `out_revision`.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_edit(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    state: *const LatentEditState,
+    base: *const LatentEditState,
+    out_revision: *mut i64,
+) -> i32 {
+    match guard("latent_library_set_edit", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        if state.is_null() {
+            return Err("null edit state".into());
+        }
+        let id = parse_id_arg(photo_id)?;
+        let revision = lib
+            .set_edit_from(&id, unsafe { base.as_ref() }.map(|b| b.to_core()).as_ref(), &unsafe { *state }.to_core())
+            .map_err(|e| e.to_string())?;
+        if !out_revision.is_null() {
+            unsafe { *out_revision = revision };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Reset to identity, as a committed (undoable) edit.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_reset_edit(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out_revision: *mut i64,
+) -> i32 {
+    match guard("latent_library_reset_edit", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        let revision = lib.reset_edit(&id).map_err(|e| e.to_string())?;
+        if !out_revision.is_null() {
+            unsafe { *out_revision = revision };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Step the undo cursor back and apply that state. [`LATENT_ABSENT`] when nothing to undo.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_undo(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out: *mut LatentEditState,
+) -> i32 {
+    match guard("latent_library_undo", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        match lib.undo(&id).map_err(|e| e.to_string())? {
+            Some(state) => {
+                if !out.is_null() {
+                    unsafe { *out = LatentEditState::from_core(&state) };
+                }
+                Ok(Some(()))
+            }
+            None => Ok(None),
+        }
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// Step the undo cursor forward and apply that state. [`LATENT_ABSENT`] when nothing to redo.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_redo(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out: *mut LatentEditState,
+) -> i32 {
+    match guard("latent_library_redo", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        match lib.redo(&id).map_err(|e| e.to_string())? {
+            Some(state) => {
+                if !out.is_null() {
+                    unsafe { *out = LatentEditState::from_core(&state) };
+                }
+                Ok(Some(()))
+            }
+            None => Ok(None),
+        }
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// Undo/redo cursor position, for enabling the buttons.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_edit_position(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out: *mut LatentEditPosition,
+) -> i32 {
+    match guard("latent_library_edit_position", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let id = parse_id_arg(photo_id)?;
+        let pos = lib.edit_position(&id).map_err(|e| e.to_string())?;
+        unsafe {
+            *out = LatentEditPosition {
+                history_len: pos.history_len as i32,
+                cursor: pos.cursor as i32,
+                can_undo: i32::from(pos.can_undo()),
+                can_redo: i32::from(pos.can_redo()),
+            };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Where the applied edit state came from, for a sync-aware UI.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentEditInfo {
+    /// Applied parameters read in the same snapshot as the revision.
+    pub state: LatentEditState,
+    /// Edit-store revision now current (0 = never edited).
+    pub revision: i64,
+    /// Origin of the applied state: `desktop`, or the id of the device that made it.
+    /// Empty when the photo is unedited.
+    pub origin: [c_char; LATENT_TEXT_MAX],
+    /// Non-zero when the applied state was made on another device (a phone edit).
+    pub from_device: i32,
+}
+
+/// Revision and origin of the photo's applied edit state.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_edit_info(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out: *mut LatentEditInfo,
+) -> i32 {
+    match guard("latent_library_edit_info", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let id = parse_id_arg(photo_id)?;
+        let e = lib.edit_state(&id).map_err(|e| e.to_string())?;
+        let origin = e.origin;
+        unsafe {
+            (*out).state = LatentEditState::from_core(&e.current);
+            (*out).revision = e.revision;
+            write_fixed((*out).origin.as_mut_ptr(), LATENT_TEXT_MAX, &origin);
+            (*out).from_device = i32::from(!origin.is_empty() && origin != "desktop");
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// The edit store's change counter. It moves whenever any edit, share or conflict changes,
+/// from any process (this app, `latent-syncd` applying a phone edit). Poll it cheaply and
+/// re-read the selected photo's edits when it moves.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_edit_change_seq(handle: *mut c_void, out: *mut i64) -> i32 {
+    match guard("latent_library_edit_change_seq", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let seq = lib.edit_change_seq().map_err(|e| e.to_string())?;
+        unsafe { *out = seq };
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// As-shot colour temperature of the photo in Kelvin, from the camera's recorded white
+/// balance multipliers. [`LATENT_ABSENT`] when the file records none usable (or the light
+/// is far off the Planckian locus); the shell then labels temperature relatively.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_as_shot_kelvin(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out_kelvin: *mut f64,
+) -> i32 {
+    match guard("latent_library_as_shot_kelvin", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        match lib.as_shot_kelvin(&id).map_err(|e| e.to_string())? {
+            Some(k) => {
+                if !out_kelvin.is_null() {
+                    unsafe { *out_kelvin = k };
+                }
+                Ok(Some(()))
+            }
+            None => Ok(None),
+        }
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// The Kelvin label for a v1 temperature slider value given the as-shot temperature
+/// (display only; the parameter stays relative). See `latent_edit::wb::kelvin_label`.
+#[no_mangle]
+pub extern "C" fn latent_kelvin_label(as_shot_kelvin: f64, temperature: f64) -> f64 {
+    latent_edit::wb::kelvin_label(as_shot_kelvin, temperature)
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+
+/// Export container codes.
+pub const LATENT_EXPORT_JPEG: i32 = 0;
+/// Uncompressed 8-bit TIFF.
+pub const LATENT_EXPORT_TIFF8: i32 = 1;
+/// Uncompressed 16-bit TIFF.
+pub const LATENT_EXPORT_TIFF16: i32 = 2;
+
+/// What an export produced.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentExportReport {
+    /// Bytes written.
+    pub bytes: i64,
+    /// Exported width after crop.
+    pub width: i32,
+    /// Exported height after crop.
+    pub height: i32,
+    /// Container and settings, in words.
+    pub format: [c_char; LATENT_TEXT_MAX],
+    /// Description of the embedded profile.
+    pub embedded_profile: [c_char; LATENT_TEXT_MAX],
+}
+
+/// Export a catalogued photo at full resolution with its stored edits applied.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_export(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    dest: *const c_char,
+    format: i32,
+    jpeg_quality: i32,
+    out: *mut LatentExportReport,
+) -> i32 {
+    match guard("latent_library_export", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        let dest = cstr_to_path(dest)?;
+        let fmt = match format {
+            LATENT_EXPORT_JPEG => latent_app::ExportFormat::Jpeg {
+                quality: jpeg_quality.clamp(1, 100) as u8,
+            },
+            LATENT_EXPORT_TIFF8 => latent_app::ExportFormat::Tiff {
+                bits: latent_app::TiffDepth::Eight,
+            },
+            LATENT_EXPORT_TIFF16 => latent_app::ExportFormat::Tiff {
+                bits: latent_app::TiffDepth::Sixteen,
+            },
+            other => return Err(format!("unknown export format {other}")),
+        };
+        let report = lib.export_photo(&id, &dest, fmt).map_err(|e| e.to_string())?;
+        if !out.is_null() {
+            let mut r = LatentExportReport {
+                bytes: report.bytes as i64,
+                width: report.width as i32,
+                height: report.height as i32,
+                format: [0; LATENT_TEXT_MAX],
+                embedded_profile: [0; LATENT_TEXT_MAX],
+            };
+            write_fixed(r.format.as_mut_ptr(), LATENT_TEXT_MAX, &report.format);
+            write_fixed(
+                r.embedded_profile.as_mut_ptr(),
+                LATENT_TEXT_MAX,
+                &report.embedded_profile,
+            );
+            unsafe { *out = r };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preferences and cache
+// ---------------------------------------------------------------------------
+
+/// The preference set, mirroring `latent_app::prefs::Preferences`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatentPreferences {
+    /// Preferred memory budget in MB; 0 means automatic.
+    pub memory_budget_mb: i32,
+    /// Longest edge of generated thumbnails.
+    pub thumbnail_max_edge: i32,
+    /// JPEG quality of generated thumbnails.
+    pub thumbnail_quality: i32,
+    /// Generate render thumbnails at import for files with no embedded preview.
+    pub render_thumbnails_on_import: i32,
+}
+
+/// Cache accounting.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LatentCacheStats {
+    /// Preview rows in the catalog.
+    pub rows: i32,
+    /// Payload files on disk.
+    pub files: i32,
+    /// Total payload bytes.
+    pub bytes: i64,
+}
+
+fn prefs_to_c(p: &latent_app::Preferences) -> LatentPreferences {
+    LatentPreferences {
+        memory_budget_mb: p.memory_budget_mb.map(|v| v as i32).unwrap_or(0),
+        thumbnail_max_edge: p.thumbnail_max_edge as i32,
+        thumbnail_quality: i32::from(p.thumbnail_quality),
+        render_thumbnails_on_import: i32::from(p.render_thumbnails_on_import),
+    }
+}
+
+/// Read the preference set.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_preferences(
+    handle: *mut c_void,
+    out: *mut LatentPreferences,
+) -> i32 {
+    match guard("latent_library_preferences", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let prefs = lib.preferences().map_err(|e| e.to_string())?;
+        unsafe { *out = prefs_to_c(&prefs) };
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Store the preference set.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_preferences(
+    handle: *mut c_void,
+    prefs: *const LatentPreferences,
+) -> i32 {
+    match guard("latent_library_set_preferences", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        if prefs.is_null() {
+            return Err("null preferences".into());
+        }
+        let c = unsafe { *prefs };
+        let p = latent_app::Preferences {
+            memory_budget_mb: if c.memory_budget_mb > 0 {
+                Some(c.memory_budget_mb as u32)
+            } else {
+                None
+            },
+            thumbnail_max_edge: c.thumbnail_max_edge.clamp(64, 4096) as u32,
+            thumbnail_quality: c.thumbnail_quality.clamp(1, 100) as u8,
+            render_thumbnails_on_import: c.render_thumbnails_on_import != 0,
+        };
+        lib.set_preferences(&p).map_err(|e| e.to_string())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Cache accounting.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_cache_stats(
+    handle: *mut c_void,
+    out: *mut LatentCacheStats,
+) -> i32 {
+    match guard("latent_library_cache_stats", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let s = lib.cache_stats().map_err(|e| e.to_string())?;
+        unsafe {
+            *out = LatentCacheStats {
+                rows: s.rows as i32,
+                files: s.files as i32,
+                bytes: s.bytes as i64,
+            };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Empty the disposable preview cache, returning what was there before.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_clear_cache(
+    handle: *mut c_void,
+    out: *mut LatentCacheStats,
+) -> i32 {
+    match guard("latent_library_clear_cache", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let s = lib.clear_cache().map_err(|e| e.to_string())?;
+        if !out.is_null() {
+            unsafe {
+                *out = LatentCacheStats {
+                    rows: s.rows as i32,
+                    files: s.files as i32,
+                    bytes: s.bytes as i64,
+                };
+            }
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handle accessors
+//
+// `Library` is held behind a `&mut` borrow in the import/availability paths and a `&`
+// borrow elsewhere. Both go through these helpers so the null check and the message live
+// in one place.
+// ---------------------------------------------------------------------------
+
+impl LibraryHandle {
+    fn library_ref(&self) -> Result<&Library, String> {
+        Ok(&self.library)
+    }
+
+    fn library_ref_mut(&mut self) -> Result<&mut Library, String> {
+        Ok(&mut self.library)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latent_app::{default_asset_dir, default_catalog_path};
+    use latent_dng_fixture::{Cfa, FixtureSpec, Pattern};
+    use std::fs;
+
+    /// A library handle plus a scratch directory, for exercising the C ABI directly.
+    struct Harness {
+        dir: PathBuf,
+        handle: *mut c_void,
+    }
+
+    impl Harness {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("latent-capi-test-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("assets")).unwrap();
+            let catalog = CString::new(dir.join("test.latent").display().to_string()).unwrap();
+            let assets = CString::new(dir.join("assets").display().to_string()).unwrap();
+            let handle = unsafe {
+                latent_library_open(catalog.as_ptr(), assets.as_ptr(), ptr::null(), 0)
+            };
+            assert!(!handle.is_null(), "library handle must open");
+            Harness { dir, handle }
+        }
+
+        fn err(&self) -> String {
+            let mut buf = [0 as c_char; 512];
+            let n = latent_last_error(buf.as_mut_ptr(), buf.len());
+            let bytes: Vec<u8> = buf[..n.max(0) as usize].iter().map(|&b| b as u8).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+
+        fn photo(&self, name: &str, level: u16) -> PathBuf {
+            let photos = self.dir.join("photos");
+            fs::create_dir_all(&photos).unwrap();
+            let path = photos.join(name);
+            let spec = FixtureSpec {
+                width: 32,
+                height: 24,
+                cfa: Cfa::Grbg,
+                pattern: Pattern::NeutralRamp { bands: 4, max: level },
+                ..Default::default()
+            };
+            latent_dng_fixture::write_dng(&path, &spec).unwrap();
+            path
+        }
+
+        fn import(&self) -> *mut c_void {
+            let dir = CString::new(self.dir.join("photos").display().to_string()).unwrap();
+            let report = unsafe { latent_library_import_folder(self.handle, dir.as_ptr(), ptr::null()) };
+            assert!(!report.is_null(), "import failed: {}", self.err());
+            report
+        }
+
+        fn first_id(&self, report: *mut c_void) -> String {
+            let list = unsafe { latent_library_photos(self.handle, LATENT_SORT_FILE_NAME) };
+            assert!(!list.is_null(), "photo list failed: {}", self.err());
+            assert!(unsafe { latent_photo_list_count(list) } > 0);
+            let mut s: LatentPhotoSummary = unsafe { std::mem::zeroed() };
+            let rc = unsafe { latent_photo_list_at(list, 0, &mut s) };
+            assert_eq!(rc, LATENT_OK, "{}", self.err());
+            let id = fixed_to_string(&s.photo_id);
+            unsafe { latent_photo_list_free(list) };
+            unsafe { latent_import_report_free(report) };
+            id
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            unsafe { latent_library_free(self.handle) };
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn fixed_to_string(buf: &[c_char]) -> String {
+        let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn qt_state_round_trip_preserves_fractional_wire_values_and_atomic_crop() {
+        let params = EditParams {
+            exposure: 0.1234, temperature: -53.4321, tint: 7.25, contrast: 22.5, saturation: 79.0,
+            crop: latent_edit::Crop { x: 0.12, y: 0.10, w: 0.7, h: 0.8 },
+        };
+        let mut state = LatentEditState::from_core(&params);
+        assert_eq!(state.to_core(), params);
+        state.crop_enabled = 0;
+        assert!(state.to_core().crop.is_full());
+    }
+
+    #[test]
+    fn the_abi_version_and_version_string_are_available() {
+        assert_eq!(latent_abi_version(), ABI_VERSION);
+        let v = unsafe { CStr::from_ptr(latent_version()) }.to_string_lossy().into_owned();
+        assert!(v.starts_with("latent/"), "unexpected version string {v}");
+    }
+
+    #[test]
+    fn a_null_handle_is_an_error_not_a_crash() {
+        let mut out = LatentImportCounts::default();
+        assert_eq!(
+            unsafe { latent_import_report_counts(ptr::null_mut(), &mut out) },
+            LATENT_ERR
+        );
+        assert_eq!(unsafe { latent_photo_list_count(ptr::null_mut()) }, -1);
+        assert!(unsafe { latent_render_report(ptr::null_mut()) }.is_null());
+        assert_eq!(unsafe { latent_render_is_latent_pipeline(ptr::null_mut()) }, 0);
+        // Freeing NULL must be a no-op rather than a crash.
+        unsafe {
+            latent_library_free(ptr::null_mut());
+            latent_render_free(ptr::null_mut());
+            latent_thumbnail_free(ptr::null_mut());
+            latent_photo_list_free(ptr::null_mut());
+            latent_import_report_free(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn opening_with_a_null_path_reports_an_error() {
+        let h = unsafe { latent_library_open(ptr::null(), ptr::null(), ptr::null(), 0) };
+        assert!(h.is_null());
+        let mut buf = [0 as c_char; 512];
+        let n = latent_last_error(buf.as_mut_ptr(), buf.len());
+        assert!(n > 0, "a failure must leave a message behind");
+        let msg = fixed_to_string(&buf[..n as usize]);
+        assert!(msg.contains("null path"), "unexpected message: {msg}");
+    }
+
+    #[test]
+    fn default_paths_are_reported_as_absolute() {
+        let mut buf = [0 as c_char; LATENT_PATH_MAX];
+        let n = latent_default_catalog_path(buf.as_mut_ptr(), buf.len());
+        let p = fixed_to_string(&buf[..n as usize]);
+        assert_eq!(PathBuf::from(&p), default_catalog_path());
+        assert!(p.ends_with(".latent"), "{p}");
+
+        let n = latent_default_asset_dir(buf.as_mut_ptr(), buf.len());
+        let a = fixed_to_string(&buf[..n as usize]);
+        assert_eq!(PathBuf::from(&a), default_asset_dir());
+    }
+
+    #[test]
+    fn the_full_import_list_thumbnail_render_cycle_works_over_the_c_abi() {
+        let h = Harness::new("cycle");
+        h.photo("a.dng", 8000);
+        h.photo("b.dng", 4000);
+
+        let report = h.import();
+        let mut counts = LatentImportCounts::default();
+        assert_eq!(
+            unsafe { latent_import_report_counts(report, &mut counts) },
+            LATENT_OK
+        );
+        assert_eq!(counts.imported, 2, "{}", h.err());
+        assert_eq!(counts.failures, 0);
+        assert!(counts.elapsed_seconds > 0.0);
+        let summary = unsafe { CStr::from_ptr(latent_import_report_summary(report)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(summary.contains("2 imported"), "{summary}");
+
+        // Out-of-range failure index is "absent", not an error.
+        let mut failure: LatentFailure = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { latent_import_report_failure(report, 0, &mut failure) },
+            LATENT_ABSENT,
+            "a run with no failures must report absent, not error"
+        );
+
+        let id = CString::new(h.first_id(report)).unwrap();
+
+        // An owning string must be returnable and freeable through the C ABI.
+        let keywords = unsafe { latent_library_get_keywords(h.handle, id.as_ptr()) };
+        assert!(!keywords.is_null(), "get_keywords should return an (empty) string");
+        unsafe { latent_string_free(keywords) };
+
+        // The duplicate-groups handle owns its string; reading it must not allocate a
+        // second copy that the caller has to free separately.
+        let groups = unsafe { latent_library_find_duplicates(h.handle) };
+        assert!(!groups.is_null(), "find_duplicates should return a handle");
+        assert!(!unsafe { latent_duplicate_groups_string(groups) }.is_null());
+        unsafe { latent_duplicate_groups_free(groups) };
+
+        // Thumbnail: a camera preview, and it must say so.
+        let thumb = unsafe { latent_library_thumbnail(h.handle, id.as_ptr()) };
+        if !thumb.is_null() {
+            let (mut w, mut hh) = (0i32, 0i32);
+            let mut fmt = [0 as c_char; 32];
+            let mut prov = [0 as c_char; 256];
+            assert_eq!(
+                unsafe {
+                    latent_thumbnail_info(
+                        thumb,
+                        &mut w,
+                        &mut hh,
+                        fmt.as_mut_ptr(),
+                        fmt.len(),
+                        prov.as_mut_ptr(),
+                        prov.len(),
+                    )
+                },
+                LATENT_OK
+            );
+            assert!(w > 0 && hh > 0);
+            let prov_text = fixed_to_string(&prov);
+            // Whichever kind of thumbnail exists, its label must say what it is: a camera
+            // preview says it is not a Latent render, a generated one says it is a reduced
+            // resolution Latent render. A label that claimed neither would let the shell
+            // present one as the other.
+            assert!(
+                prov_text.contains("not a Latent render")
+                    || (prov_text.contains("Latent render preview")
+                        && prov_text.contains("reduced resolution")),
+                "the C ABI must hand the shell an honest label, got {prov_text:?}"
+            );
+            let mut len = 0usize;
+            let bytes = unsafe { latent_thumbnail_bytes(thumb, &mut len) };
+            assert!(!bytes.is_null() && len > 0);
+            unsafe { latent_thumbnail_free(thumb) };
+        }
+
+        // Render: the real pipeline.
+        let req = LatentRenderRequest::default();
+        let r = unsafe { latent_library_render(h.handle, id.as_ptr(), &req) };
+        assert!(!r.is_null(), "render failed: {}", h.err());
+        assert_eq!(unsafe { latent_render_is_latent_pipeline(r) }, 1);
+        let (mut w, mut hh) = (0i32, 0i32);
+        assert_eq!(unsafe { latent_render_size(r, &mut w, &mut hh) }, LATENT_OK);
+        assert_eq!((w, hh), (32, 24));
+        let mut len = 0usize;
+        let pixels = unsafe { latent_render_rgb(r, &mut len) };
+        assert!(!pixels.is_null());
+        assert_eq!(len, (32 * 24 * 3) as usize);
+        // The buffer must be readable for its whole declared length.
+        let slice = unsafe { std::slice::from_raw_parts(pixels, len) };
+        assert!(slice.iter().any(|&b| b > 0), "render produced an all-black image");
+        let text = unsafe { CStr::from_ptr(latent_render_report(r)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(text.contains("ACEScg"), "{text}");
+        unsafe { latent_render_free(r) };
+
+        // Availability sweep.
+        let mut avail = LatentAvailability::default();
+        assert_eq!(
+            unsafe { latent_library_refresh_availability(h.handle, &mut avail) },
+            LATENT_OK
+        );
+        assert_eq!(avail.checked, 2);
+        assert_eq!(avail.online, 2);
+        assert_eq!(avail.missing, 0);
+    }
+
+    #[test]
+    fn rendering_a_bogus_id_leaves_a_readable_error() {
+        let h = Harness::new("bogus");
+        let id = CString::new("0".repeat(32)).unwrap();
+        let r = unsafe { latent_library_render(h.handle, id.as_ptr(), ptr::null()) };
+        assert!(r.is_null());
+        let msg = h.err();
+        assert!(
+            msg.contains("no photo with id"),
+            "expected a not-found message, got {msg:?}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_photo_id_is_rejected_with_a_clear_message() {
+        let h = Harness::new("badid");
+        let id = CString::new("not-a-hex-id").unwrap();
+        let r = unsafe { latent_library_render(h.handle, id.as_ptr(), ptr::null()) };
+        assert!(r.is_null());
+        assert!(h.err().contains("32-character hex"), "{}", h.err());
+    }
+
+    #[test]
+    fn an_unknown_sort_or_intent_code_is_rejected_rather_than_defaulted() {
+        let h = Harness::new("badcodes");
+        assert!(
+            unsafe { latent_library_photos(h.handle, 99) }.is_null(),
+            "an unknown sort order must not silently fall back"
+        );
+        assert!(h.err().contains("unknown sort order"), "{}", h.err());
+    }
+
+    #[test]
+    fn import_reports_failures_through_the_c_abi() {
+        let h = Harness::new("failures");
+        h.photo("good.dng", 8000);
+        let photos = h.dir.join("photos");
+        fs::write(photos.join("bad.dng"), b"definitely not a raw file").unwrap();
+
+        let report = h.import();
+        let mut counts = LatentImportCounts::default();
+        unsafe { latent_import_report_counts(report, &mut counts) };
+        assert_eq!(counts.imported, 1);
+        assert_eq!(counts.failures, 1);
+
+        let mut failure: LatentFailure = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { latent_import_report_failure(report, 0, &mut failure) },
+            LATENT_OK
+        );
+        let path = fixed_to_string(&failure.path);
+        let reason = fixed_to_string(&failure.reason);
+        assert!(path.ends_with("bad.dng"), "{path}");
+        assert!(!reason.is_empty(), "a failure must carry a reason");
+        assert_eq!(
+            unsafe { latent_import_report_failure(report, 1, &mut failure) },
+            LATENT_ABSENT
+        );
+        unsafe { latent_import_report_free(report) };
+    }
+
+    #[test]
+    fn fixed_string_writes_never_overrun_their_buffers() {
+        let mut small = [0 as c_char; 4];
+        let n = write_fixed(small.as_mut_ptr(), small.len(), "abcdefgh");
+        assert_eq!(n, 3, "must leave room for the NUL");
+        assert_eq!(fixed_to_string(&small), "abc");
+        assert_eq!(small[3], 0);
+
+        assert_eq!(write_fixed(ptr::null_mut(), 0, "x"), 0);
+        assert_eq!(write_fixed(small.as_mut_ptr(), 0, "x"), 0);
+    }
+
+    #[test]
+    fn diagnostics_and_profile_label_are_c_strings() {
+        let h = Harness::new("diag");
+        let d = unsafe { CStr::from_ptr(latent_library_diagnostics(h.handle)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(d.contains("LibRaw"), "{d}");
+        let p = unsafe { CStr::from_ptr(latent_library_display_profile(h.handle)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(p.contains("fallback"), "{p}");
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "latent-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared application API: the single entry point used by the desktop shell, the CLI and (later) mobile sync and MCP."
+
+[dependencies]
+latent-core.workspace = true
+latent-color.workspace = true
+latent-raw.workspace = true
+latent-render.workspace = true
+latent-catalog.workspace = true
+latent-edit.workspace = true
+latent-sync.workspace = true
+
+[dev-dependencies]
+latent-dng-fixture.workspace = true
+# Test-only: decodes exported JPEGs so export tests verify pixels with an independent
+# decoder rather than trusting the encoder that wrote them. Never linked into a binary.
+jpeg-decoder.workspace = true

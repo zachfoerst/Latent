@@ -1,0 +1,23 @@
+[package]
+name = "latent-color"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Colour science: working-space matrices, chromatic adaptation, tone mapping, and the Little CMS display transform."
+
+# `lcms` (default) builds the Little CMS shim and the `cms`/`display` modules. The iOS
+# smart-preview renderer disables it: it needs only the pure-Rust matrices and tone curve,
+# and Little CMS is not available for the iOS targets (docs/decisions/0002-ios-core.md).
+[features]
+default = ["lcms"]
+lcms = []
+
+[dependencies]
+latent-core.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+latent-build.workspace = true
+pkg-config.workspace = true

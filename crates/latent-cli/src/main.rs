@@ -1,0 +1,1346 @@
+//! `latent` — the headless driver for Latent.
+//!
+//! This binary exists for three reasons:
+//!
+//! 1. It makes the whole pipeline runnable and measurable without the GUI, so a render can
+//!    be checked, timed and compared on its own.
+//! 2. It is the tool that produces the performance numbers quoted in the README, rather
+//!    than those numbers being estimates.
+//! 3. It exercises the same `latent-app` API the Qt shell uses, so a bug in the shared
+//!    application layer shows up here too.
+//!
+//! It is deliberately not a second implementation of anything: every command goes through
+//! [`latent_app::Library`].
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use latent_app::{
+    default_asset_dir, default_catalog_path, sqlite_version, ImportOptions, Library, RenderRequest,
+    SortOrder, ENGINE_VERSION,
+};
+use latent_color::{ExposureMode, RenderIntent};
+use latent_core::image::ImageRgb8;
+use latent_render::{DecodeOptions, Demosaic, HighlightMode, OutputSpace};
+
+const USAGE: &str = "\
+latent — Latent headless driver (phase 1: Foundation)
+
+USAGE
+    latent <command> [options]
+
+CATALOG COMMANDS
+    import <dir>          Import a folder of RAW files (add in place; originals untouched)
+    list                  List catalogued photos
+    info <file>           Print what the decoder reports about one file
+    failures              Show recorded import failures
+    integrity             Check the catalog database and its migration history
+    diagnostics           Print engine, decoder, colour-management and catalog details
+
+IMAGE COMMANDS
+    render <file> -o <out.png>   Decode and render through the real pipeline to PNG
+    export <id|file> -o <out>    Full-resolution JPEG/TIFF export with embedded sRGB
+                                 (container: --tiff or --tiff-bits 8|16, else the output
+                                 extension .tif/.tiff; --quality N sets JPEG quality)
+
+EDIT COMMANDS
+    edit <id|file> show          Print the stored edit state
+    edit <id|file> set           Apply --exposure/--temperature/--tint/--contrast/
+                                 --saturation/--crop and commit a new revision
+    edit <id|file> reset         Commit the identity state
+    edit <id|file> undo|redo     Walk the persisted edit history
+    edit <id|file> history       List committed revisions
+
+    render/edit accept the same adjustment flags; on `render` they override the stored
+    state without writing it, on `edit set` they commit it.
+
+SETTINGS COMMANDS
+    prefs [show]                 Show or set performance preferences
+                                 (--memory-budget MB --thumb-edge PX --thumb-quality Q
+                                  --no-thumbs-on-import)
+    cache stats|clear            Report or empty the disposable preview cache
+
+    thumb  <file> -o <out.jpg>   Extract the embedded camera preview (labelled as such)
+    bench  <file>                Measure decode and render time and memory
+
+UTILITY COMMANDS
+    capabilities          Print the linked LibRaw version and camera table
+    fixtures <dir>        Write synthetic DNG test files (Latent's own, no camera data)
+                          --width/--height resize every fixture (for benchmarking)
+    version               Print version information
+    help                  Print this message
+
+COMMON OPTIONS
+    --catalog <path>      Catalog file            (default: ~/Library/Application Support/Latent/default.latent)
+    --assets <dir>        Preview cache directory (default: <catalog dir>/default.previews)
+    --icc <path>          ICC profile to render against; without it Latent uses its
+                          built-in sRGB and says so in every report
+
+RENDER OPTIONS
+    -o, --out <path>      Output file (required by render and thumb)
+    --half                Half-resolution decode with the fast demosaic
+    --demosaic <name>     fast | ahd | best        (default: ahd)
+    --exposure <stops>    Exposure offset in stops (default: 0)
+    --ref-white <value>   Fixed reference white; omit to derive one from the image
+    --intent <name>       relative | perceptual | absolute (default: relative)
+    --highlight <mode>    clip | blend             (default: clip)
+    --16bit               Write a 16-bit PNG instead of 8-bit
+    --high-precision      Evaluate the display transform at 16-bit linear instead of the
+                          default fast 8-bit encoded path (~17x slower per pixel)
+    --gpu                 Disabled until the GPU renderer is pixel-correct; use the CPU path
+    --quiet               Suppress the render report
+
+IMPORT OPTIONS
+    --no-recursive        Do not descend into subdirectories
+    --hidden              Include dot-files
+    --no-previews         Do not extract embedded previews
+    --attempt-unknown     Attempt files whose extension is not a known RAW type
+    --verify              Also decode every imported file at preview quality, so a file
+                          that is truncated after its header is reported at import time
+                          instead of on first render (slower: one decompression per file)
+
+BENCH OPTIONS
+    --iterations <n>      Repeat the decode this many times (default: 3)
+";
+
+/// Make `latent x | head` exit quietly instead of dying with a backtrace.
+///
+/// Rust's `println!` panics on any stdout write error, including EPIPE, by design. That is
+/// correct for a program whose output must not be lost, and wrong for a CLI whose output is
+/// routinely piped through `head` or `less`. The panic hook turns a broken pipe into a
+/// clean exit 0 and leaves every other panic on the default path.
+fn install_pipe_tolerant_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let msg = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default();
+        if msg.contains("Broken pipe") {
+            // Flush nothing: the reader is gone. Exit without unwinding so no further
+            // output is attempted.
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
+}
+
+fn main() {
+    install_pipe_tolerant_panic_hook();
+    let args = Args::parse();
+    let command = args.positional.first().cloned().unwrap_or_else(|| {
+        if args.boolean(&["version", "V"]) {
+            "version".to_string()
+        } else {
+            "help".to_string()
+        }
+    });
+
+    // A CLI must not panic at the user. Every failure becomes a message on stderr and a
+    // non-zero exit code, which is also what makes the commands usable in scripts.
+    let result = match command.as_str() {
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        "version" | "--version" => cmd_version(),
+        "capabilities" => cmd_capabilities(&args),
+        "diagnostics" => cmd_diagnostics(&args),
+        "fixtures" => cmd_fixtures(&args),
+        "import" => cmd_import(&args),
+        "list" => cmd_list(&args),
+        "info" => cmd_info(&args),
+        "failures" => cmd_failures(&args),
+        "integrity" => cmd_integrity(&args),
+        "render" => cmd_render(&args),
+        "thumb" => cmd_thumb(&args),
+        "bench" => cmd_bench(&args),
+        "edit" => cmd_edit(&args),
+        "export" => cmd_export(&args),
+        "prefs" => cmd_prefs(&args),
+        "cache" => cmd_cache(&args),
+        other => Err(format!(
+            "unknown command {other:?}\n\nrun `latent help` for the command list"
+        )),
+    };
+
+    if let Err(msg) = result {
+        eprintln!("latent: {msg}");
+        std::process::exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument handling
+// ---------------------------------------------------------------------------
+
+struct Args {
+    positional: Vec<String>,
+    flags: HashMap<String, String>,
+    booleans: Vec<String>,
+}
+
+impl Args {
+    fn parse() -> Self {
+        // Flags that consume the following argument, even when it begins with '-'
+        // (negative exposure/tint values are ordinary inputs).
+        const VALUE_FLAGS: &[&str] = &[
+            "assets", "catalog", "contrast", "count", "n", "crop", "demosaic", "exposure",
+            "height", "highlight", "icc", "intent", "iterations", "limit", "memory-budget",
+            "o", "out", "output", "quality", "ref-white", "saturation", "sort", "temperature",
+            "thumb-edge", "thumb-quality", "tiff-bits", "tint", "width",
+        ];
+        // Flags that never take a value. Listing them explicitly is what stops a boolean
+        // flag from swallowing the positional argument that follows it.
+        const BOOL_FLAGS: &[&str] = &[
+            "16", "16bit", "V", "all", "attempt-unknown", "cameras", "decode", "gpu", "h", "half",
+            "help", "hidden", "high", "high-precision", "include-hidden", "no-crop",
+            "no-previews", "no-recursive", "no-thumbs", "no-thumbs-on-import", "q", "quiet",
+            "thumbs-on-import", "tiff", "v", "verify", "verify-decode", "version",
+        ];
+
+        let raw: Vec<String> = std::env::args().skip(1).collect();
+        let mut positional = Vec::new();
+        let mut flags = HashMap::new();
+        let mut booleans = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let a = &raw[i];
+            if a == "--" {
+                positional.extend(raw[i + 1..].iter().cloned());
+                break;
+            }
+            let name = if let Some(rest) = a.strip_prefix("--") {
+                Some(rest)
+            } else {
+                a.strip_prefix('-')
+            };
+            let Some(name) = name else {
+                positional.push(a.clone());
+                i += 1;
+                continue;
+            };
+            if name.is_empty() {
+                positional.push(a.clone());
+                i += 1;
+                continue;
+            }
+
+            // `--flag=value` (and `-o=value`) is unambiguous even for negative values.
+            if let Some((flag, value)) = name.split_once('=') {
+                flags.insert(flag.to_string(), value.to_string());
+                i += 1;
+                continue;
+            }
+
+            if VALUE_FLAGS.contains(&name) {
+                if i + 1 < raw.len() {
+                    flags.insert(name.to_string(), raw[i + 1].clone());
+                    i += 2;
+                } else {
+                    // Let the command report the missing value rather than treating the
+                    // flag itself as a value.
+                    booleans.push(name.to_string());
+                    i += 1;
+                }
+                continue;
+            }
+
+            if BOOL_FLAGS.contains(&name) {
+                booleans.push(name.to_string());
+                i += 1;
+                continue;
+            }
+
+            // Unknown flag: preserve the old convenience form (`--foo bar`), but do not
+            // consume a following flag or positional that looks like a number.
+            if i + 1 < raw.len() && !raw[i + 1].starts_with('-') {
+                flags.insert(name.to_string(), raw[i + 1].clone());
+                i += 2;
+            } else {
+                booleans.push(name.to_string());
+                i += 1;
+            }
+        }
+        Args {
+            positional,
+            flags,
+            booleans,
+        }
+    }
+
+    fn flag(&self, names: &[&str]) -> Option<&str> {
+        for n in names {
+            if let Some(v) = self.flags.get(*n) {
+                return Some(v.as_str());
+            }
+        }
+        None
+    }
+
+    fn boolean(&self, names: &[&str]) -> bool {
+        names.iter().any(|n| self.booleans.iter().any(|b| b == n))
+    }
+
+    fn positional(&self, index: usize) -> Result<String, String> {
+        self.positional
+            .get(index)
+            .cloned()
+            .ok_or_else(|| format!("missing required argument #{index}\n\nrun `latent help`"))
+    }
+
+    fn catalog(&self) -> PathBuf {
+        self.flag(&["catalog"])
+            .map(PathBuf::from)
+            .unwrap_or_else(default_catalog_path)
+    }
+
+    fn assets(&self) -> PathBuf {
+        self.flag(&["assets"])
+            .map(PathBuf::from)
+            .unwrap_or_else(default_asset_dir)
+    }
+
+    fn display_icc(&self) -> Result<Option<Vec<u8>>, String> {
+        match self.flag(&["icc"]) {
+            Some(p) => {
+                let bytes = fs::read(p)
+                    .map_err(|e| format!("cannot read ICC profile {p}: {e}"))?;
+                Ok(Some(bytes))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn open_library(&self) -> Result<Library, String> {
+        let icc = self.display_icc()?;
+        Library::open(&self.catalog(), &self.assets(), icc).map_err(|e| e.to_string())
+    }
+
+    fn f32_flag(&self, names: &[&str], default: f32) -> Result<f32, String> {
+        match self.flag(names) {
+            Some(v) => v
+                .parse::<f32>()
+                .map_err(|_| format!("{} expects a number, got {v:?}", names[0])),
+            None => Ok(default),
+        }
+    }
+
+    fn usize_flag(&self, names: &[&str], default: usize) -> Result<usize, String> {
+        match self.flag(names) {
+            Some(v) => v
+                .parse::<usize>()
+                .map_err(|_| format!("{} expects a whole number, got {v:?}", names[0])),
+            None => Ok(default),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+fn cmd_version() -> Result<(), String> {
+    let (major, minor) = latent_color::lcms_version();
+    println!("latent {ENGINE_VERSION}");
+    println!("decoder:          {}", latent_render::decoder_summary());
+    println!("colour management: Little CMS {major}.{minor}");
+    println!("working space:    {} ({})", latent_color::WORKING_SPACE_NAME, latent_color::WORKING_SPACE_VERSION);
+    println!("display transform: {}", latent_color::DISPLAY_TRANSFORM_NAME);
+    println!("sqlite:           {}", sqlite_version());
+    Ok(())
+}
+
+fn cmd_capabilities(args: &Args) -> Result<(), String> {
+    println!("LibRaw version: {}", latent_render::libraw_version());
+    let cameras = latent_render::camera_list();
+    println!("cameras in the decoder's table: {}", cameras.len());
+    println!();
+    println!(
+        "Known RAW extensions Latent's file pickers offer (a hint only — import asks the \
+         decoder, it does not guess from the extension):"
+    );
+    println!("  {}", latent_render::KNOWN_RAW_EXTENSIONS.join(" "));
+    if args.boolean(&["cameras", "all", "v"]) {
+        println!();
+        println!("Full camera table:");
+        for c in &cameras {
+            println!("  {c}");
+        }
+    } else {
+        println!();
+        println!("Priority cameras from the spec, matched against this build's table:");
+        for needle in ["Panasonic", "Canon PowerShot", "Olympus", "TG-7", "Ricoh GR", "S9", "S1R"] {
+            let hits: Vec<&String> = cameras
+                .iter()
+                .filter(|c| c.to_lowercase().contains(&needle.to_lowercase()))
+                .collect();
+            if hits.is_empty() {
+                println!("  {needle:<18} — no match (not proof of lack of support)");
+            } else {
+                let shown: Vec<&str> = hits.iter().take(4).map(|s| s.as_str()).collect();
+                let more = if hits.len() > 4 {
+                    format!(" (+{} more)", hits.len() - 4)
+                } else {
+                    String::new()
+                };
+                println!("  {needle:<18} — {}{more}", shown.join("; "));
+            }
+        }
+        println!();
+        println!("Pass --cameras for the full table.");
+        println!();
+        println!(
+            "NOTE: a name in this table means LibRaw recognises the camera, not that a\n\
+             particular file decodes correctly. The only real test is `latent info <file>`\n\
+             and `latent render <file>` on the owner's own photographs."
+        );
+    }
+    Ok(())
+}
+
+fn cmd_diagnostics(args: &Args) -> Result<(), String> {
+    let library = args.open_library()?;
+    print!("{}", library.diagnostics().map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+fn cmd_fixtures(args: &Args) -> Result<(), String> {
+    let dir = PathBuf::from(args.positional(1)?);
+    let count = args.usize_flag(&["count", "n"], 6)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+
+    let mut specs = fixture_specs(count);
+    // Optional size override, used to generate a benchmark file at a realistic resolution
+    // without committing a large binary to the repository. A 48 MP uncompressed DNG is
+    // about 92 MB, so this is deliberately not a default.
+    let override_w = args.usize_flag(&["width"], 0)?;
+    let override_h = args.usize_flag(&["height"], 0)?;
+    if override_w > 0 && override_h > 0 {
+        for (name, spec) in specs.iter_mut() {
+            spec.width = override_w;
+            spec.height = override_h;
+            *name = name.replace(".dng", &format!("-{override_w}x{override_h}.dng"));
+        }
+    }
+    println!(
+        "Writing {} synthetic DNG fixtures to {}",
+        specs.len(),
+        dir.display()
+    );
+    println!(
+        "These are generated by latent-dng-fixture: uncompressed Bayer mosaics in a real\n\
+         DNG 1.4 container, written by Latent, containing no camera or third-party data.\n\
+         They exercise the real LibRaw decode path but cannot validate a real camera.\n"
+    );
+    for (name, spec) in &specs {
+        let path = dir.join(name);
+        let n = latent_dng_fixture::write_dng(&path, spec)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        println!(
+            "  {name:<26} {n:>7} bytes  {}x{} {} white={} black={} {:?}",
+            spec.width, spec.height, spec.cfa.label(), spec.white_level, spec.black_level,
+            describe_pattern(&spec.pattern)
+        );
+    }
+    Ok(())
+}
+
+fn describe_pattern(p: &latent_dng_fixture::Pattern) -> String {
+    use latent_dng_fixture::Pattern;
+    match p {
+        Pattern::Flat(rgb) => format!("flat rgb {rgb:?}"),
+        Pattern::NeutralRamp { bands, max } => format!("{bands}-band neutral ramp to {max}"),
+        Pattern::PrimaryPatches { max } => format!("R/G/B patches at {max}"),
+        Pattern::Checkerboard { period, on, off } => {
+            format!("{period}px checkerboard {on}/{off}")
+        }
+        Pattern::HueSweep { max } => format!("hue sweep, peak {max}"),
+    }
+}
+
+fn fixture_specs(count: usize) -> Vec<(String, latent_dng_fixture::FixtureSpec)> {
+    use latent_dng_fixture::{Cfa, FixtureSpec, Pattern};
+    let mut all = vec![
+        (
+            "fixture-neutral-ramp.dng".to_string(),
+            FixtureSpec {
+                width: 512,
+                height: 384,
+                pattern: Pattern::NeutralRamp { bands: 16, max: 16383 },
+                ..Default::default()
+            },
+        ),
+        (
+            "fixture-colour-patches.dng".to_string(),
+            FixtureSpec {
+                width: 384,
+                height: 256,
+                pattern: Pattern::PrimaryPatches { max: 14000 },
+                ..Default::default()
+            },
+        ),
+        (
+            "fixture-checkerboard.dng".to_string(),
+            FixtureSpec {
+                width: 320,
+                height: 240,
+                pattern: Pattern::Checkerboard {
+                    period: 8,
+                    on: 14000,
+                    off: 700,
+                },
+                ..Default::default()
+            },
+        ),
+        (
+            "fixture-rggb-12bit.dng".to_string(),
+            FixtureSpec {
+                width: 256,
+                height: 192,
+                cfa: Cfa::Rggb,
+                white_level: 4095,
+                black_level: 128,
+                raw_bits: 12,
+                pattern: Pattern::NeutralRamp { bands: 8, max: 4095 },
+                camera_model: "Latent Synthetic 12-bit RGGB".to_string(),
+                ..Default::default()
+            },
+        ),
+        (
+            "fixture-gbrg.dng".to_string(),
+            FixtureSpec {
+                width: 256,
+                height: 192,
+                cfa: Cfa::Gbrg,
+                pattern: Pattern::PrimaryPatches { max: 12000 },
+                camera_model: "Latent Synthetic GBRG".to_string(),
+                ..Default::default()
+            },
+        ),
+        (
+            "fixture-bggr.dng".to_string(),
+            FixtureSpec {
+                width: 256,
+                height: 192,
+                cfa: Cfa::Bggr,
+                pattern: Pattern::Checkerboard {
+                    period: 16,
+                    on: 11000,
+                    off: 400,
+                },
+                camera_model: "Latent Synthetic BGGR".to_string(),
+                ..Default::default()
+            },
+        ),
+        (
+            "fixture-hue-sweep.dng".to_string(),
+            FixtureSpec {
+                width: 800,
+                height: 532,
+                pattern: Pattern::HueSweep { max: 15000 },
+                white_level: 16383,
+                black_level: 0,
+                camera_model: "Latent Synthetic Hue Sweep".to_string(),
+                ..Default::default()
+            },
+        ),
+        (
+            "fixture-hue-sweep-dark.dng".to_string(),
+            FixtureSpec {
+                width: 800,
+                height: 532,
+                pattern: Pattern::HueSweep { max: 6000 },
+                white_level: 16383,
+                black_level: 0,
+                camera_model: "Latent Synthetic Hue Sweep (underexposed)".to_string(),
+                ..Default::default()
+            },
+        ),
+        (
+            "fixture-mid-grey.dng".to_string(),
+            FixtureSpec {
+                width: 128,
+                height: 96,
+                // 18% of the 14-bit white level: the reference point a display transform
+                // is judged against.
+                pattern: Pattern::Flat([2949, 2949, 2949]),
+                camera_model: "Latent Synthetic Mid Grey".to_string(),
+                ..Default::default()
+            },
+        ),
+    ];
+    all.truncate(count.max(1));
+    all
+}
+
+fn cmd_import(args: &Args) -> Result<(), String> {
+    let dir = PathBuf::from(args.positional(1)?);
+    let mut library = args.open_library()?;
+    // `--no-thumbs` is an explicit per-run override; otherwise honour the stored preference.
+    let render_missing_thumbnails = if args.boolean(&["no-thumbs"]) {
+        false
+    } else {
+        library
+            .preferences()
+            .map_err(|e| e.to_string())?
+            .render_thumbnails_on_import
+    };
+    let options = ImportOptions {
+        recursive: !args.boolean(&["no-recursive"]),
+        include_hidden: args.boolean(&["hidden", "include-hidden"]),
+        extract_previews: !args.boolean(&["no-previews"]),
+        attempt_unknown_extensions: args.boolean(&["attempt-unknown"]),
+        verify_decode: args.boolean(&["verify", "verify-decode"]),
+        render_missing_thumbnails,
+    };
+
+    println!("Importing {} (add in place)", dir.display());
+    println!("  catalog:  {}", args.catalog().display());
+    println!("  previews: {}", args.assets().display());
+    println!();
+
+    let started = Instant::now();
+    let report = library
+        .import_folder(&dir, &options)
+        .map_err(|e| e.to_string())?;
+
+    for p in &report.imported {
+        println!(
+            "  + {} | {} | {}x{} | {}",
+            p.path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.path.display().to_string()),
+            p.camera,
+            p.dimensions.0,
+            p.dimensions.1,
+            p.photo_id
+        );
+    }
+    for d in &report.duplicates {
+        let kind = if d.same_content_different_path {
+            "identical content already catalogued elsewhere"
+        } else {
+            "already catalogued"
+        };
+        println!("  = {} ({kind})", d.path.display());
+    }
+    for f in &report.failures {
+        println!("  ! {}", f.path.display());
+        println!("      {}", f.reason);
+    }
+    for f in &report.decode_failures {
+        println!("  ~ {} was catalogued but CANNOT BE DECODED", f.path.display());
+        println!("      {}", f.reason);
+    }
+    for f in &report.preview_failures {
+        println!("  ~ {} imported; its embedded preview is unusable", f.path.display());
+        println!("      {}", f.reason);
+    }
+    if report.skipped_not_raw > 0 {
+        println!(
+            "  - {} file(s) skipped: extension is not a known RAW type \
+             (pass --attempt-unknown to try them anyway)",
+            report.skipped_not_raw
+        );
+    }
+    println!();
+    println!("{}", report.summary());
+    if !options.verify_decode {
+        println!(
+            "note: import validated file headers only. A file truncated after its header \
+             would be catalogued and fail on first render; re-run with --verify to check \
+             pixel data too."
+        );
+    }
+    println!("wall clock for the import command: {:?}", started.elapsed());
+    println!("catalog now holds {} photo(s)", library.photo_count().map_err(|e| e.to_string())?);
+    println!();
+    println!("Originals were opened read-only. Nothing was moved, renamed or rewritten.");
+    Ok(())
+}
+
+/// Accept a 32-hex photo id or a file path, and resolve either to a catalogued photo.
+fn resolve_photo(
+    library: &latent_app::Library,
+    arg: &str,
+) -> Result<latent_app::PhotoSummary, String> {
+    if let Some(id) = latent_core::PhotoId::parse(arg) {
+        return library
+            .photos(latent_app::SortOrder::ImportOrderAsc)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|p| p.photo_id == id)
+            .ok_or_else(|| format!("no photo with id {arg} in this catalog"));
+    }
+    let path = PathBuf::from(arg);
+    let record = library
+        .catalog()
+        .photo_by_path(&path)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{arg} is neither a photo id nor a catalogued path"))?;
+    Ok(latent_app::PhotoSummary {
+        photo_id: record.photo_id,
+        file_name: record.file_name,
+        path: record.file_path,
+        camera: record.metadata.camera(),
+        captured_at_unix: record.metadata.timestamp_unix,
+        dimensions: (record.metadata.width, record.metadata.height),
+        megapixels: record.metadata.megapixels(),
+        online: record.online,
+        has_preview: false,
+        raw_bits: record.metadata.raw_bits,
+        rating: record.rating,
+        color_label: record.color_label,
+        pick_flag: record.pick_flag,
+    })
+}
+
+fn print_edit_state(id: &str, state: &latent_app::EditParams) {
+    println!("photo {id}: {}", state.to_json());
+    println!(
+        "  exposure {:+.3} stops | temperature {:+.3} | tint {:+.3} | contrast {:+.3} | saturation {:+.3}",
+        state.exposure, state.temperature, state.tint, state.contrast, state.saturation
+    );
+    if !state.crop.is_full() {
+        println!(
+            "  crop x={:.4} y={:.4} w={:.4} h={:.4}",
+            state.crop.x, state.crop.y, state.crop.w, state.crop.h
+        );
+    }
+}
+
+fn cmd_edit(args: &Args) -> Result<(), String> {
+    let mut library = args.open_library()?;
+    let target = args.positional(1)?;
+    let action = args.positional(2).unwrap_or_else(|_| "show".to_string());
+    let photo = resolve_photo(&library, &target)?;
+    let id = photo.photo_id;
+
+    match action.as_str() {
+        "show" => {
+            let state = library.edit(&id).map_err(|e| e.to_string())?;
+            print_edit_state(&id.to_hex(), &state);
+            let pos = library.edit_position(&id).map_err(|e| e.to_string())?;
+            println!(
+                "  history: {} committed state(s), cursor at {} (undo {}, redo {})",
+                pos.history_len,
+                pos.cursor,
+                if pos.can_undo() { "available" } else { "-" },
+                if pos.can_redo() { "available" } else { "-" }
+            );
+        }
+        "set" => {
+            let base = library.edit(&id).map_err(|e| e.to_string())?;
+            let mut state = base;
+            if let Some(v) = args.flag(&["exposure"]) {
+                state.exposure = v.parse().map_err(|_| "--exposure expects a number")?;
+            }
+            if let Some(v) = args.flag(&["temperature"]) {
+                state.temperature = v.parse().map_err(|_| "--temperature expects -100..100")?;
+            }
+            if let Some(v) = args.flag(&["tint"]) {
+                state.tint = v.parse().map_err(|_| "--tint expects -100..100")?;
+            }
+            if let Some(v) = args.flag(&["contrast"]) {
+                state.contrast = v.parse().map_err(|_| "--contrast expects -100..100")?;
+            }
+            if let Some(v) = args.flag(&["saturation"]) {
+                state.saturation = v.parse().map_err(|_| "--saturation expects -100..100")?;
+            }
+            if let Some(c) = args.flag(&["crop"]) {
+                let n: Vec<f32> = c
+                    .split(',')
+                    .map(|p| p.parse::<f32>().map_err(|_| "--crop expects x,y,w,h"))
+                    .collect::<Result<_, _>>()?;
+                if n.len() != 4 {
+                    return Err("--crop expects x,y,w,h".into());
+                }
+                state.crop = latent_app::Crop { x: n[0], y: n[1], w: n[2], h: n[3] };
+            }
+            if args.boolean(&["no-crop"]) {
+                state.crop = latent_app::Crop::default();
+            }
+            let revision = library.set_edit_from(&id, Some(&base), &state).map_err(|e| e.to_string())?;
+            println!("committed revision {revision}");
+            print_edit_state(&id.to_hex(), &library.edit(&id).map_err(|e| e.to_string())?);
+        }
+        "reset" => {
+            let revision = library.reset_edit(&id).map_err(|e| e.to_string())?;
+            println!("reset to identity as revision {revision}");
+        }
+        "undo" => match library.undo(&id).map_err(|e| e.to_string())? {
+            Some(state) => {
+                println!("undone; now at:");
+                print_edit_state(&id.to_hex(), &state);
+            }
+            None => println!("nothing to undo"),
+        },
+        "redo" => match library.redo(&id).map_err(|e| e.to_string())? {
+            Some(state) => {
+                println!("redone; now at:");
+                print_edit_state(&id.to_hex(), &state);
+            }
+            None => println!("nothing to redo"),
+        },
+        "history" => {
+            let history = library.edit_history(&id).map_err(|e| e.to_string())?;
+            if history.is_empty() {
+                println!("no committed edits");
+            }
+            for r in &history {
+                println!(
+                    "  revision {} from {}: {}",
+                    r.revision,
+                    r.origin,
+                    r.params.to_json()
+                );
+            }
+        }
+        other => return Err(format!("unknown edit action {other:?} (show, set, reset, undo, redo, history)")),
+    }
+    Ok(())
+}
+
+fn cmd_export(args: &Args) -> Result<(), String> {
+    let library = args.open_library()?;
+    let target = args.positional(1)?;
+    let out = PathBuf::from(args.flag(&["o", "out", "output"]).ok_or("export requires -o <file>")?);
+    let photo = resolve_photo(&library, &target)?;
+    // The container comes from the flags when given, otherwise from the output extension:
+    // silently writing JPEG bytes into a path the user named .tif would be a trap.
+    let tiff_bits = args.usize_flag(&["tiff-bits"], 0)?;
+    if tiff_bits != 0 && tiff_bits != 8 && tiff_bits != 16 {
+        return Err("--tiff-bits accepts 8 or 16".to_string());
+    }
+    let extension = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let wants_tiff =
+        args.boolean(&["tiff"]) || tiff_bits == 16 || matches!(extension.as_deref(), Some("tif") | Some("tiff"));
+    let format = if wants_tiff {
+        latent_app::ExportFormat::Tiff {
+            bits: if tiff_bits == 16 {
+                latent_app::TiffDepth::Sixteen
+            } else {
+                latent_app::TiffDepth::Eight
+            },
+        }
+    } else {
+        latent_app::ExportFormat::Jpeg {
+            quality: args.usize_flag(&["quality"], 92)?.clamp(1, 100) as u8,
+        }
+    };
+    let report = library
+        .export_photo(&photo.photo_id, &out, format)
+        .map_err(|e| e.to_string())?;
+    println!("{}", report.summary());
+    println!("edits applied: {}", report.edits.to_json());
+    Ok(())
+}
+
+fn cmd_prefs(args: &Args) -> Result<(), String> {
+    let mut library = args.open_library()?;
+    let mut prefs = library.preferences().map_err(|e| e.to_string())?;
+    let mut changed = false;
+    if let Some(v) = args.flag(&["memory-budget"]) {
+        prefs.memory_budget_mb = Some(v.parse().map_err(|_| "--memory-budget expects MB")?);
+        changed = true;
+    }
+    if let Some(v) = args.flag(&["thumb-edge"]) {
+        prefs.thumbnail_max_edge = v.parse().map_err(|_| "--thumb-edge expects pixels")?;
+        changed = true;
+    }
+    if let Some(v) = args.flag(&["thumb-quality"]) {
+        prefs.thumbnail_quality = v.parse().map_err(|_| "--thumb-quality expects 1-100")?;
+        changed = true;
+    }
+    if args.boolean(&["no-thumbs-on-import"]) {
+        prefs.render_thumbnails_on_import = false;
+        changed = true;
+    }
+    if args.boolean(&["thumbs-on-import"]) {
+        prefs.render_thumbnails_on_import = true;
+        changed = true;
+    }
+    if changed {
+        library.set_preferences(&prefs).map_err(|e| e.to_string())?;
+        println!("stored.");
+    }
+    println!("{}", prefs.describe());
+    Ok(())
+}
+
+fn cmd_cache(args: &Args) -> Result<(), String> {
+    let mut library = args.open_library()?;
+    match args.positional(1).unwrap_or_else(|_| "stats".to_string()).as_str() {
+        "stats" => {
+            let stats = library.cache_stats().map_err(|e| e.to_string())?;
+            println!("{}", stats.summary());
+        }
+        "clear" => {
+            let before = library.clear_cache().map_err(|e| e.to_string())?;
+            println!("cleared: {}", before.summary());
+            println!("remaining: {}", library.cache_stats().map_err(|e| e.to_string())?.summary());
+        }
+        other => return Err(format!("unknown cache action {other:?} (stats, clear)")),
+    }
+    Ok(())
+}
+
+fn cmd_list(args: &Args) -> Result<(), String> {
+    let library = args.open_library()?;
+    let sort = match args.flag(&["sort"]).unwrap_or("capture-desc") {
+        "capture-desc" => SortOrder::CaptureDateDesc,
+        "capture-asc" => SortOrder::CaptureDateAsc,
+        "name" => SortOrder::FileNameAsc,
+        "import" => SortOrder::ImportOrderAsc,
+        "camera" => SortOrder::CameraAsc,
+        other => return Err(format!("unknown sort order {other:?} (try capture-desc, capture-asc, name, import, camera)")),
+    };
+    let photos = library.photos(sort).map_err(|e| e.to_string())?;
+    if photos.is_empty() {
+        println!("The catalog is empty. Import a folder with `latent import <dir>`.");
+        return Ok(());
+    }
+    println!("{:<32} {:<28} {:<10} {:<19} {}", "PHOTO ID", "FILE", "PIXELS", "CAPTURED", "PREVIEW");
+    for p in &photos {
+        let captured = match p.captured_at_unix {
+            Some(t) => format_unix(t),
+            None => "(no timestamp)".to_string(),
+        };
+        let preview = if p.has_preview {
+            "embedded camera preview"
+        } else {
+            "none"
+        };
+        println!(
+            "{:<32} {:<28} {:<10} {:<19} {}",
+            p.photo_id,
+            truncate(&p.file_name, 28),
+            format!("{}x{}", p.dimensions.0, p.dimensions.1),
+            captured,
+            preview
+        );
+    }
+    println!();
+    println!("{} photo(s)", photos.len());
+    Ok(())
+}
+
+fn cmd_info(args: &Args) -> Result<(), String> {
+    let path = PathBuf::from(args.positional(1)?);
+    let (metadata, info) = latent_render::identify(&path).map_err(|e| e.to_string())?;
+    println!("file: {}", path.display());
+    println!("  size on disk: {} bytes", fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+    println!("  camera:       {}", metadata.camera());
+    println!("  normalised:   {} / {}", metadata.normalized_make, metadata.normalized_model);
+    println!("  software:     {}", if metadata.software.is_empty() { "(none)" } else { &metadata.software });
+    println!("  decoder:      {}", metadata.decoder);
+    println!("  visible:      {}x{} ({:.1} MP)", metadata.width, metadata.height, metadata.megapixels());
+    println!("  sensor area:  {}x{}", metadata.raw_width, metadata.raw_height);
+    println!("  raw bits:     {}", metadata.raw_bits);
+    println!("  black level:  {}", metadata.black_level);
+    println!("  white level:  {}", metadata.white_level);
+    println!("  data maximum: {}", info.data_maximum);
+    println!("  colour order: {} (LibRaw cdesc; filters = {:#x})", metadata.colour_order, metadata.filters);
+    println!("  bayer mosaic: {}", info.is_bayer_mosaic());
+    println!("  foveon:       {}", info.is_foveon);
+    println!("  raw count:    {}", info.raw_count);
+    println!("  orientation:  {}", metadata.flip);
+    if metadata.dng_version != 0 {
+        println!(
+            "  DNG version:  {} (packed {:#010x})",
+            latent_render::dng_version_text(metadata.dng_version),
+            metadata.dng_version
+        );
+    }
+    println!(
+        "  EXIF:         ISO {} | {}s | f/{} | {}mm",
+        metadata.iso_speed, metadata.shutter_seconds, metadata.aperture, metadata.focal_length_mm
+    );
+    println!(
+        "  captured:     {}",
+        metadata.timestamp_unix.map(format_unix).unwrap_or_else(|| "(none)".into())
+    );
+    println!("  lens:         {}", if metadata.lens.is_empty() { "(none)" } else { &metadata.lens });
+    println!(
+        "  embedded preview: {}",
+        match info.embedded_preview {
+            Some((w, h)) => format!("{w}x{h}"),
+            None => "none".to_string(),
+        }
+    );
+    println!("  decoder cam_xyz (diagnostic only, not used by Latent's colour pipeline):");
+    for row in &info.cam_xyz {
+        println!(
+            "    [{:>10.6} {:>10.6} {:>10.6}]",
+            f64::from(row[0]),
+            f64::from(row[1]),
+            f64::from(row[2])
+        );
+    }
+
+    if args.boolean(&["decode"]) {
+        println!();
+        println!("Decoding (this reads the whole file)...");
+        let library = args.open_library()?;
+        let rendered = library
+            .render_path(&path, &RenderRequest::default())
+            .map_err(|e| e.to_string())?;
+        print!("{}", rendered.report.describe());
+    }
+    Ok(())
+}
+
+fn cmd_failures(args: &Args) -> Result<(), String> {
+    let library = args.open_library()?;
+    let limit = args.usize_flag(&["limit", "n"], 50)?;
+    let entries = library.recent_imports(limit).map_err(|e| e.to_string())?;
+    let failures: Vec<_> = entries.iter().filter(|e| e.outcome == "failed").collect();
+    if failures.is_empty() {
+        println!("No recorded import failures in the last {limit} attempts.");
+        return Ok(());
+    }
+    println!("{} recorded failure(s) in the last {limit} import attempts:", failures.len());
+    for e in failures {
+        println!("  {} — {}", e.file_path.display(), e.reason);
+    }
+    Ok(())
+}
+
+fn cmd_integrity(args: &Args) -> Result<(), String> {
+    let library = args.open_library()?;
+    let report = library.catalog().integrity_check().map_err(|e| e.to_string())?;
+    println!("{}", report.summary());
+    println!();
+    println!("Applied migrations:");
+    for m in library.catalog().applied_migrations().map_err(|e| e.to_string())? {
+        println!(
+            "  v{} — {} (checksum {}, applied {})",
+            m.version,
+            m.description,
+            &m.checksum[..12],
+            format_unix(m.applied_at_unix)
+        );
+    }
+    println!();
+    if report.is_healthy() {
+        println!("Catalog is healthy.");
+        Ok(())
+    } else {
+        Err("catalog integrity check reported problems; see above".to_string())
+    }
+}
+
+fn cmd_render(args: &Args) -> Result<(), String> {
+    let path = PathBuf::from(args.positional(1)?);
+    let out = PathBuf::from(
+        args.flag(&["o", "out", "output"])
+            .ok_or("render requires -o <output.png>")?,
+    );
+    let library = args.open_library()?;
+    let request = render_request(args)?;
+
+    let started = Instant::now();
+    let rendered = library
+        .render_path(&path, &request)
+        .map_err(|e| e.to_string())?;
+    let wall = started.elapsed();
+
+    let sixteen = args.boolean(&["16bit", "16"]);
+    write_png(&out, &rendered.image, sixteen)?;
+
+    if !args.boolean(&["quiet", "q"]) {
+        print!("{}", rendered.report.describe());
+        println!("wrote {} ({}x{}, {}) in {:?}",
+            out.display(),
+            rendered.image.width(),
+            rendered.image.height(),
+            if sixteen { "16-bit PNG" } else { "8-bit PNG" },
+            wall,
+        );
+        println!("resident set after render: {}", sample_rss());
+        println!();
+        println!("Provenance: {}", rendered.provenance.label());
+    }
+    Ok(())
+}
+
+fn cmd_thumb(args: &Args) -> Result<(), String> {
+    let path = PathBuf::from(args.positional(1)?);
+    let out = PathBuf::from(
+        args.flag(&["o", "out", "output"])
+            .ok_or("thumb requires -o <output.jpg>")?,
+    );
+    let Some(preview) = latent_render::embedded_preview(&path).map_err(|e| e.to_string())? else {
+        return Err(format!(
+            "{} has no usable embedded preview; nothing was written",
+            path.display()
+        ));
+    };
+    fs::write(&out, &preview.bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!("wrote {} ({} bytes, {}x{}, {} payload) in {:?}",
+        out.display(),
+        preview.bytes.len(),
+        preview.width,
+        preview.height,
+        preview.format,
+        preview.elapsed,
+    );
+    println!();
+    println!("PROVENANCE: {}", preview.provenance.label());
+    println!(
+        "This is the camera's own preview. It carries the camera's white balance, tone\n\
+         curve and colour look, and is NOT a Latent render. Use `latent render` for that."
+    );
+    Ok(())
+}
+
+fn cmd_bench(args: &Args) -> Result<(), String> {
+    let path = PathBuf::from(args.positional(1)?);
+    let iterations = args.usize_flag(&["iterations", "n"], 3)?;
+    let library = args.open_library()?;
+    let request = render_request(args)?;
+
+    println!("Benchmarking {}", path.display());
+    println!("  engine:         {ENGINE_VERSION}");
+    println!("  decoder:        {}", latent_render::decoder_summary());
+    println!("  display target: {}", library.display_profile_label());
+    println!(
+        "  decode:         half_size={} demosaic={:?} highlight={:?}",
+        request.decode.half_size, request.decode.demosaic, request.decode.highlight
+    );
+    println!("  iterations:     {iterations}");
+    println!();
+
+    let mut totals = Vec::new();
+    for i in 0..iterations {
+        let rss_before = sample_rss();
+        let started = Instant::now();
+        let rendered = library
+            .render_path(&path, &request)
+            .map_err(|e| e.to_string())?;
+        let wall = started.elapsed();
+        let rss_after = sample_rss();
+        totals.push(wall);
+        println!("run {}: wall {:>10.3?} | {}", i + 1, wall, rendered.report.timings.summary());
+        println!(
+            "         scene-linear range [{:.4}, {:.4}] | clipped {} high / {} low | RSS {} -> {}",
+            rendered.report.scene_linear_range.0,
+            rendered.report.scene_linear_range.1,
+            rendered.report.tone_stats.clipped_high,
+            rendered.report.tone_stats.clipped_low,
+            rss_before,
+            rss_after,
+        );
+        if i == 0 {
+            println!();
+            println!("--- first-run report ---");
+            print!("{}", rendered.report.describe());
+            println!("------------------------");
+            println!();
+        }
+    }
+
+    let mean = totals.iter().sum::<std::time::Duration>() / totals.len() as u32;
+    let best = totals.iter().min().copied().unwrap_or_default();
+    let worst = totals.iter().max().copied().unwrap_or_default();
+    println!("mean {mean:.3?} | best {best:.3?} | worst {worst:.3?} over {iterations} run(s)");
+    println!("resident set now: {}", sample_rss());
+    println!();
+    println!(
+        "Note: `resident set` is sampled with `ps`, so it is a snapshot, not a peak. For a\n\
+        true peak run: /usr/bin/time -l latent bench <file>"
+    );
+    Ok(())
+}
+
+fn render_request(args: &Args) -> Result<RenderRequest, String> {
+    let default_demosaic = if args.boolean(&["half"]) { "fast" } else { "ahd" };
+    let demosaic = match args.flag(&["demosaic"]).unwrap_or(default_demosaic) {
+        "fast" | "bilinear" => Demosaic::Fast,
+        "ahd" => Demosaic::Ahd,
+        "best" => Demosaic::Best,
+        other => return Err(format!("unknown demosaic {other:?} (try fast, ahd, best)")),
+    };
+    let highlight = match args.flag(&["highlight"]).unwrap_or("clip") {
+        "clip" => HighlightMode::Clip,
+        "blend" => HighlightMode::Blend,
+        other => return Err(format!("unknown highlight mode {other:?} (try clip, blend)")),
+    };
+    let intent = match args.flag(&["intent"]).unwrap_or("relative") {
+        "relative" => RenderIntent::RelativeColorimetric,
+        "perceptual" => RenderIntent::Perceptual,
+        "absolute" => RenderIntent::AbsoluteColorimetric,
+        other => return Err(format!("unknown intent {other:?} (try relative, perceptual, absolute)")),
+    };
+    let exposure_mode = match args.flag(&["ref-white"]) {
+        Some(v) => ExposureMode::Fixed(
+            v.parse::<f32>()
+                .map_err(|_| format!("--ref-white expects a number, got {v:?}"))?,
+        ),
+        None => ExposureMode::Auto,
+    };
+
+    let half = args.boolean(&["half"]);
+    let precision = if args.boolean(&["high-precision", "high"]) {
+        latent_app::DisplayPrecision::High
+    } else {
+        latent_app::DisplayPrecision::Display8
+    };
+    // The current GPU path double-applies exposure/ACES, uses placeholder splines and
+    // bypasses the display ICC profile. Refuse it rather than write a wrong image; the
+    // CPU path is the supported renderer until the pixel-equivalence work lands.
+    if args.boolean(&["gpu"]) {
+        return Err(
+            "GPU rendering is not yet pixel-correct (see docs/BACKLOG.md P2-5); \
+             omit --gpu to use the CPU renderer"
+                .into(),
+        );
+    }
+    let mode = latent_render::RenderMode::Cpu;
+    Ok(RenderRequest {
+        precision,
+        // `--half` and an explicit `--demosaic` compose: the flag halves the resolution and
+        // the demosaic choice is whatever was asked for, defaulting to the fast one when
+        // half size is requested and AHD otherwise.
+        decode: DecodeOptions {
+            output_space: OutputSpace::ProPhotoLinear,
+            demosaic,
+            half_size: half,
+            highlight,
+            ..DecodeOptions::default()
+        },
+        exposure_stops: 0.0,
+        exposure_mode,
+        intent,
+        edits_override: edit_overrides(args)?,
+        mode,
+    })
+}
+
+/// Edit overrides from the command line, or `None` when none were given (meaning "use the
+/// photo's stored edits").
+fn edit_overrides(args: &Args) -> Result<Option<latent_app::EditParams>, String> {
+    let names = ["exposure", "temperature", "tint", "contrast", "saturation", "crop"];
+    if !names.iter().any(|n| args.flag(&[n]).is_some()) {
+        return Ok(None);
+    }
+    let mut e = latent_app::EditParams::default();
+    e.exposure = args.f32_flag(&["exposure"], 0.0)?;
+    e.temperature = args.f32_flag(&["temperature"], 0.0)?;
+    e.tint = args.f32_flag(&["tint"], 0.0)?;
+    e.contrast = args.f32_flag(&["contrast"], 0.0)?;
+    e.saturation = args.f32_flag(&["saturation"], 0.0)?;
+    if let Some(c) = args.flag(&["crop"]) {
+        let parts: Vec<&str> = c.split(',').collect();
+        if parts.len() != 4 {
+            return Err("--crop expects x,y,width,height as fractions, e.g. 0.1,0.1,0.8,0.8".into());
+        }
+        let nums: Result<Vec<f32>, String> = parts
+            .iter()
+            .map(|p| p.parse::<f32>().map_err(|_| format!("--crop part {p:?} is not a number")))
+            .collect();
+        let n = nums?;
+        e.crop = latent_app::Crop { x: n[0], y: n[1], w: n[2], h: n[3] };
+    }
+    Ok(Some(e.sanitised()))
+}
+
+// ---------------------------------------------------------------------------
+// Output helpers
+// ---------------------------------------------------------------------------
+
+fn write_png(path: &Path, image: &ImageRgb8, sixteen_bit: bool) -> Result<(), String> {
+    let file = fs::File::create(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let w = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, image.width(), image.height());
+    // Must be set explicitly: the encoder defaults to grayscale and will reject RGB data.
+    encoder.set_color(png::ColorType::Rgb);
+    if sixteen_bit {
+        // 16-bit output is a straight 8->16 bit expansion of the same display-referred
+        // values. It is not extra precision recovered from the RAW: the display transform
+        // already quantised to 8 bits. Saying otherwise would overstate what this writes.
+        encoder.set_depth(png::BitDepth::Sixteen);
+        let bytes: Vec<u8> = image
+            .data()
+            .iter()
+            // PNG stores 16-bit samples big-endian.
+            .flat_map(|&b| (u16::from(b) * 257).to_be_bytes())
+            .collect();
+        encoder
+            .write_header()
+            .and_then(|mut w| w.write_image_data(&bytes))
+            .map_err(|e| format!("cannot write 16-bit PNG: {e}"))?;
+    } else {
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .and_then(|mut w| w.write_image_data(image.data()))
+            .map_err(|e| format!("cannot write PNG: {e}"))?;
+    }
+    Ok(())
+}
+
+fn sample_rss() -> String {
+    // `ps` is present on every macOS and avoids adding a libc dependency just to read one
+    // number. Failure is reported honestly rather than shown as zero.
+    let pid = std::process::id();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            match text.parse::<u64>() {
+                Ok(kb) => format!("{:.1} MB RSS", kb as f64 / 1024.0),
+                Err(_) => format!("RSS unavailable (ps returned {text:?})"),
+            }
+        }
+        _ => "RSS unavailable (ps failed)".to_string(),
+    }
+}
+
+fn format_unix(t: i64) -> String {
+    // Days-and-seconds civil-from-days conversion, so the CLI does not need a date crate.
+    // Only used for display; the catalog stores Unix seconds verbatim.
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to (year, month, day).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let kept: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{kept}…")
+    }
+}

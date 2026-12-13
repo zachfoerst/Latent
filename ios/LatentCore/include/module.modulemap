@@ -1,0 +1,5 @@
+module LatentCore {
+    header "latent_mobile.h"
+    link "latent_mobile"
+    export *
+}
