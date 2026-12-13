@@ -5,6 +5,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -13,7 +14,9 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
 #include <QKeySequence>
@@ -26,14 +29,22 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPushButton>
+#include <QScreen>
+#include <QShowEvent>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWindow>
 #include <QtConcurrent>
 
+#include <algorithm>
+
 #include "EditPanel.h"
+#include "ImportDialogs.h"
 #include "MetadataPanel.h"
 #include "PhotoListModel.h"
 #include "PhotoView.h"
@@ -44,25 +55,29 @@ namespace {
 // A slider drag emits a change per tick; rendering per tick would queue dozens of 44 MP
 // decodes. Coalesce them: the last change within this window is the one that renders.
 constexpr int kPreviewDebounceMs = 70;
+constexpr int kDisplayChangeDebounceMs = 50;
 constexpr int kExportJpegQuality = 90;
 }  // namespace
 
 MainWindow::MainWindow(const QString &catalogPath, const QString &assetDir,
-                       const QByteArray &displayIcc, const QString &displayIccNote,
-                       QWidget *parent)
+                       const DisplayProfileInfo &initialDisplay, QWidget *parent)
     : QMainWindow(parent),
       m_catalogPath(catalogPath),
       m_assetPath(assetDir),
-      m_displayIccNote(displayIccNote),
-      m_displayIccSnapshot(displayIcc) {
+      m_displayInfo(initialDisplay) {
     QString error;
-    if (!Core::open(catalogPath, assetDir, displayIcc, &m_core, &error)) {
+    if (!Core::open(catalogPath, assetDir, m_displayInfo.iccBytes, &m_core, &error)) {
         showFatal(QStringLiteral("Could not open the Latent catalog"), error);
         return;
     }
 
     buildUi();
     buildActions();
+    m_displayDebounce = new QTimer(this);
+    m_displayDebounce->setSingleShot(true);
+    m_displayDebounce->setInterval(kDisplayChangeDebounceMs);
+    connect(m_displayDebounce, &QTimer::timeout, this, &MainWindow::onDisplayProfileCheck);
+
     auto *syncTimer = new QTimer(this);
     connect(syncTimer, &QTimer::timeout, this, [this] {
         if (m_activePhotoId.isEmpty() || m_useOverride) return;
@@ -79,14 +94,91 @@ MainWindow::MainWindow(const QString &catalogPath, const QString &assetDir,
     syncTimer->start(750);
     reloadGrid();
 
+    // Run an automatic consistent backup if enabled and due under the catalog's policy.
+    bool autoCreated = false;
+    BackupEntry autoBackup;
+    QString autoErr;
+    m_core.maybeAutoBackup(&autoCreated, &autoBackup, &autoErr);
+
     setWindowTitle(QStringLiteral("Latent — %1").arg(versionString()));
-    setStatus(QStringLiteral("Catalog: %1 · %2 photo(s) · display: %3")
-                  .arg(m_catalogPath)
-                  .arg(m_model->rowCount())
-                  .arg(m_core.displayProfileLabel()));
+    QString startupStatus = QStringLiteral("Catalog: %1 · %2 photo(s) · display: %3")
+                                .arg(m_catalogPath)
+                                .arg(m_model->rowCount())
+                                .arg(activeDisplaySummary());
+    if (autoCreated) {
+        startupStatus +=
+            QStringLiteral(" · automatic backup saved (%1)").arg(autoBackup.backupId);
+    }
+    setStatus(startupStatus);
 }
 
 MainWindow::~MainWindow() = default;
+
+void MainWindow::showEvent(QShowEvent *event) {
+    QMainWindow::showEvent(event);
+    if (!m_displayObserver.isActive() && winId() != 0) {
+        m_displayObserver = DisplayProfileObserver(winId(), [this]() {
+            if (m_displayDebounce != nullptr) {
+                m_displayDebounce->start();
+            }
+        });
+        if (QWindow *win = windowHandle()) {
+            connect(
+                win, &QWindow::screenChanged, this,
+                [this](QScreen *) {
+                    if (m_displayDebounce != nullptr) {
+                        m_displayDebounce->start();
+                    }
+                },
+                Qt::UniqueConnection);
+        }
+        // Inspect the exact monitor the window landed on (may differ from mainScreen).
+        refreshDisplayProfile(/*forceRerender=*/false);
+    }
+}
+
+QString MainWindow::activeDisplaySummary() const {
+    const QString profile = m_core.displayProfileLabel();
+    if (m_displayInfo.screenName.isEmpty()) {
+        return profile;
+    }
+    const QString gamut = m_displayInfo.isWideGamut ? QStringLiteral("wide gamut")
+                                                    : QStringLiteral("standard gamut");
+    return QStringLiteral("%1 (%2) · %3").arg(m_displayInfo.screenName, gamut, profile);
+}
+
+void MainWindow::onDisplayProfileCheck() { refreshDisplayProfile(/*forceRerender=*/false); }
+
+void MainWindow::onRefreshDisplayProfile() { refreshDisplayProfile(/*forceRerender=*/true); }
+
+void MainWindow::refreshDisplayProfile(bool forceRerender) {
+    if (!m_core.isValid() || winId() == 0) {
+        return;
+    }
+    const DisplayProfileInfo next = macosDisplayProfileForWindow(winId());
+    const bool iccChanged = (next.iccBytes != m_displayInfo.iccBytes);
+    const bool screenChanged =
+        (next.displayId != m_displayInfo.displayId) || (next.screenName != m_displayInfo.screenName);
+
+    if (!iccChanged && !screenChanged && !forceRerender) {
+        return;
+    }
+
+    if (iccChanged || forceRerender) {
+        QString error;
+        if (!m_core.setDisplayIcc(next.iccBytes, &error)) {
+            setStatus(QStringLiteral("Could not apply display ICC for %1: %2")
+                          .arg(next.screenName, error));
+            return;
+        }
+    }
+
+    m_displayInfo = next;
+    if ((iccChanged || forceRerender) && !m_activePhotoId.isEmpty()) {
+        renderSelected(/*previewQuality=*/false, m_useOverride);
+    }
+    setStatus(QStringLiteral("Display profile updated: %1").arg(activeDisplaySummary()));
+}
 
 void MainWindow::keyPressEvent(QKeyEvent *event) {
     // Get the currently selected photo
@@ -249,7 +341,7 @@ void MainWindow::buildUi() {
     m_grid->setGridSize(QSize(196, 224));
     m_grid->setUniformItemSizes(true);
     m_grid->setSelectionBehavior(QAbstractItemView::SelectItems);
-    m_grid->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_grid->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_grid->setWordWrap(true);
     m_grid->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     splitter->addWidget(m_grid);
@@ -346,10 +438,13 @@ void MainWindow::buildUi() {
 
 void MainWindow::buildActions() {
     QMenu *file = menuBar()->addMenu(QStringLiteral("&File"));
-    file->addAction(QStringLiteral("&Import Folder…"), this, &MainWindow::onImportFolder)
+    file->addAction(QStringLiteral("&Import Photos…"), this, &MainWindow::onImportFolder)
         ->setShortcut(QKeySequence::Open);
     file->addAction(QStringLiteral("&New Session…"), this, &MainWindow::onNewSession);
     file->addAction(QStringLiteral("Open &Session…"), this, &MainWindow::onOpenSession);
+    file->addAction(QStringLiteral("&Batch Rename Selected…"), this, &MainWindow::onBatchRename)
+        ->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+R")));
+    file->addAction(QStringLiteral("Catalog &Backups && Restore…"), this, &MainWindow::onBackups);
     file->addAction(QStringLiteral("&Refresh Availability"), this,
                     &MainWindow::onRefreshAvailability);
     file->addSeparator();
@@ -368,6 +463,9 @@ void MainWindow::buildActions() {
         ->setShortcut(QKeySequence::Undo);
     edit->addAction(QStringLiteral("&Redo"), this, &MainWindow::onRedo)
         ->setShortcut(QKeySequence::Redo);
+    edit->addSeparator();
+    edit->addAction(QStringLiteral("Select &All"), m_grid, &QAbstractItemView::selectAll)
+        ->setShortcut(QKeySequence::SelectAll);
     edit->addSeparator();
     edit->addAction(QStringLiteral("Re&set Adjustments"), this, &MainWindow::onResetEdit);
 
@@ -420,6 +518,9 @@ void MainWindow::buildActions() {
     QAction *metaAction = m_metaDock->toggleViewAction();
     metaAction->setText(QStringLiteral("&Metadata Panel"));
     view->addAction(metaAction);
+    view->addSeparator();
+    view->addAction(QStringLiteral("Refresh &Display Profile"), this,
+                    &MainWindow::onRefreshDisplayProfile);
 
     QMenu *settings = menuBar()->addMenu(QStringLiteral("&Settings"));
     settings->addAction(QStringLiteral("&Preferences…"), this, &MainWindow::onPreferences);
@@ -441,8 +542,8 @@ void MainWindow::buildActions() {
                 "opened read-only and are never modified, moved or renamed.</p>"
                 "<p>Display profile: %2<br/>%3</p>")
                 .arg(m_core.diagnostics().toHtmlEscaped().replace('\n', "<br/>"),
-                     m_core.displayProfileLabel().toHtmlEscaped(),
-                     m_displayIccNote.toHtmlEscaped()));
+                     activeDisplaySummary().toHtmlEscaped(),
+                     m_displayInfo.sourceNote.toHtmlEscaped()));
     });
 }
 
@@ -495,12 +596,12 @@ void MainWindow::reloadGrid() {
                            m_folderList && m_folderList->currentItem()
                                ? m_folderList->currentItem()->text()
                                : QStringLiteral("Capture"),
-                           QString::number(count), m_core.displayProfileLabel()));
+                           QString::number(count), activeDisplaySummary()));
     } else {
         setStatus(QStringLiteral("Catalog: %1 · %2 photo(s) · display: %3")
                       .arg(m_catalogPath)
                       .arg(count)
-                      .arg(m_core.displayProfileLabel()));
+                      .arg(activeDisplaySummary()));
     }
 
     if (count == 0) {
@@ -560,7 +661,7 @@ void MainWindow::onNewSession() {
         return;
     }
     Core core;
-    if (!Core::openSession(path, m_displayIccSnapshot, &core, &error)) {
+    if (!Core::openSession(path, m_displayInfo.iccBytes, &core, &error)) {
         QMessageBox::warning(this, QStringLiteral("Could not open session"), error);
         return;
     }
@@ -577,7 +678,7 @@ void MainWindow::onOpenSession() {
     }
     Core core;
     QString error;
-    if (!Core::openSession(dir, m_displayIccSnapshot, &core, &error)) {
+    if (!Core::openSession(dir, m_displayInfo.iccBytes, &core, &error)) {
         QMessageBox::warning(this, QStringLiteral("Could not open session"), error);
         return;
     }
@@ -658,20 +759,22 @@ void MainWindow::onImportFolder() {
     if (!m_core.isValid()) {
         return;
     }
-    const QString dir = QFileDialog::getExistingDirectory(
-        this, m_core.isSession()
-                  ? QStringLiteral("Import RAWs into Session Capture (copies files)")
-                  : QStringLiteral("Import a folder of RAW files (added in place)"));
+    ImportDialog dialog(&m_core, QString(), this);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+    const QString dir = dialog.sourceDir();
     if (dir.isEmpty()) {
         return;
     }
+    const ImportConfig cfg = dialog.config();
 
     QApplication::setOverrideCursor(Qt::BusyCursor);
     ImportResult result;
     QString error;
     const bool ok = m_core.isSession()
-                        ? m_core.importIntoCapture(dir, /*verifyDecode=*/true, &result, &error)
-                        : m_core.importFolder(dir, /*verifyDecode=*/true, &result, &error);
+                        ? m_core.importIntoCapture(dir, cfg.verifyDecode, &result, &error)
+                        : m_core.importFolder(dir, cfg, &result, &error);
     QApplication::restoreOverrideCursor();
 
     if (!ok) {
@@ -695,24 +798,301 @@ void MainWindow::onImportFolder() {
                 kind = "catalogued but undecodable";
             } else if (result.problemKinds.at(i) == LATENT_FAILURE_PREVIEW) {
                 kind = "preview unusable";
+            } else if (result.problemKinds.at(i) == LATENT_FAILURE_COLLISION) {
+                kind = "collision (skipped)";
             }
             detail += QStringLiteral("\n  [%1] %2\n      %3")
                           .arg(QString::fromLatin1(kind), result.problems.at(i).first,
                                result.problems.at(i).second);
         }
     }
-    detail += m_core.isSession()
-                  ? QStringLiteral(
-                        "\n\nFiles were copied into Capture/. Sources outside the session were "
-                        "left untouched.")
-                  : QStringLiteral(
-                        "\n\nOriginals were opened read-only. Nothing was moved, renamed or "
-                        "rewritten.");
+    if (m_core.isSession()) {
+        detail += QStringLiteral(
+            "\n\nFiles were copied into Capture/. Sources outside the session were left "
+            "untouched.");
+    } else {
+        switch (cfg.mode) {
+            case LATENT_IMPORT_ADD_IN_PLACE:
+                detail += QStringLiteral(
+                    "\n\nOriginals were opened read-only. Nothing was moved, renamed or "
+                    "rewritten.");
+                break;
+            case LATENT_IMPORT_COPY:
+            case LATENT_IMPORT_MANAGED:
+                detail += QStringLiteral(
+                    "\n\nCopied files were verified with BLAKE3 checksums. Source originals were "
+                    "left untouched.");
+                break;
+            case LATENT_IMPORT_MOVE:
+                detail += QStringLiteral(
+                    "\n\nMoved %1 verified original(s) after BLAKE3 checksum verification and "
+                    "catalog commit.")
+                              .arg(result.sourcesDeleted);
+                break;
+        }
+    }
 
     QMessageBox box(QMessageBox::Information, QStringLiteral("Import complete"), detail,
                     QMessageBox::Ok, this);
     box.setTextInteractionFlags(Qt::TextSelectableByMouse);
     box.exec();
+}
+
+void MainWindow::onBatchRename() {
+    if (!m_core.isValid()) {
+        return;
+    }
+    QModelIndexList selected = m_grid->selectionModel()->selectedIndexes();
+    if (selected.isEmpty()) {
+        QMessageBox::information(
+            this, QStringLiteral("Batch Rename"),
+            QStringLiteral("Select one or more photos in the grid first (use Cmd+A to select "
+                           "all visible photos)."));
+        return;
+    }
+    std::sort(selected.begin(), selected.end(),
+              [](const QModelIndex &a, const QModelIndex &b) { return a.row() < b.row(); });
+    QStringList ids;
+    ids.reserve(selected.size());
+    for (const QModelIndex &idx : selected) {
+        ids.append(idx.data(PhotoIdRole).toString());
+    }
+
+    BatchRenameDialog dialog(&m_core, ids, this);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    QApplication::setOverrideCursor(Qt::BusyCursor);
+    BatchRenameResult result;
+    QString error;
+    const bool ok = m_core.batchRename(ids, dialog.config(), &result, &error);
+    QApplication::restoreOverrideCursor();
+
+    if (!ok) {
+        QMessageBox::warning(this, QStringLiteral("Batch Rename failed"), error);
+        return;
+    }
+    reloadGrid();
+
+    QString detail = result.summary;
+    if (!result.problems.isEmpty()) {
+        detail += QStringLiteral("\n\nProblems reported:");
+        for (const auto &p : result.problems) {
+            detail += QStringLiteral("\n  %1\n      %2").arg(p.first, p.second);
+        }
+    }
+    QMessageBox box(QMessageBox::Information, QStringLiteral("Batch Rename complete"), detail,
+                    QMessageBox::Ok, this);
+    box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+    box.exec();
+}
+
+void MainWindow::onBackups() {
+    if (!m_core.isValid()) {
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Catalog Backups & Restore"));
+    dialog.resize(780, 520);
+    auto *layout = new QVBoxLayout(&dialog);
+
+    QString healthText;
+    QString healthErr;
+    const bool healthy = m_core.checkHealth(&healthText, &healthErr);
+    auto *healthLabel = new QLabel(
+        healthy ? QStringLiteral("Health check passed:\n%1").arg(healthText)
+                : QStringLiteral("Health check warning:\n%1").arg(healthErr),
+        &dialog);
+    healthLabel->setWordWrap(true);
+    healthLabel->setStyleSheet(healthy ? QStringLiteral("color: #2ea043;")
+                                       : QStringLiteral("color: #dc2626; font-weight: bold;"));
+    layout->addWidget(healthLabel);
+
+    // Automatic backup policy controls.
+    LatentBackupPolicy policy{};
+    policy.auto_backup_enabled = 1;
+    policy.interval_hours = 24;
+    policy.retention_count = 10;
+    m_core.backupPolicy(&policy, nullptr);
+
+    auto *policyGroup = new QGroupBox(QStringLiteral("Automatic Backup Policy"), &dialog);
+    auto *policyRow = new QHBoxLayout(policyGroup);
+    auto *autoCheck = new QCheckBox(QStringLiteral("Enable automatic backups"), policyGroup);
+    autoCheck->setChecked(policy.auto_backup_enabled != 0);
+    auto *intervalSpin = new QSpinBox(policyGroup);
+    intervalSpin->setRange(1, 8760);
+    intervalSpin->setSuffix(QStringLiteral(" h"));
+    intervalSpin->setValue(policy.interval_hours);
+    auto *retainSpin = new QSpinBox(policyGroup);
+    retainSpin->setRange(1, 500);
+    retainSpin->setValue(policy.retention_count);
+    auto *savePolicyBtn = new QPushButton(QStringLiteral("Save Policy"), policyGroup);
+    policyRow->addWidget(autoCheck);
+    policyRow->addSpacing(12);
+    policyRow->addWidget(new QLabel(QStringLiteral("Every:"), policyGroup));
+    policyRow->addWidget(intervalSpin);
+    policyRow->addWidget(new QLabel(QStringLiteral("Keep:"), policyGroup));
+    policyRow->addWidget(retainSpin);
+    policyRow->addWidget(savePolicyBtn);
+    policyRow->addStretch();
+    layout->addWidget(policyGroup);
+
+    // Backups table.
+    auto *table = new QTableWidget(0, 5, &dialog);
+    table->setHorizontalHeaderLabels({QStringLiteral("Backup ID"), QStringLiteral("Trigger"),
+                                      QStringLiteral("Photos"), QStringLiteral("Revisions"),
+                                      QStringLiteral("Size")});
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    layout->addWidget(table, 1);
+
+    QVector<BackupEntry> entries;
+    auto reloadList = [&]() {
+        entries = m_core.listBackups();
+        table->setRowCount(entries.size());
+        for (int i = 0; i < entries.size(); ++i) {
+            const BackupEntry &e = entries.at(i);
+            table->setItem(i, 0, new QTableWidgetItem(e.backupId));
+            table->setItem(i, 1, new QTableWidgetItem(e.trigger));
+            table->setItem(i, 2, new QTableWidgetItem(QString::number(e.photoCount)));
+            table->setItem(i, 3, new QTableWidgetItem(QString::number(e.editRevisionCount)));
+            table->setItem(i, 4,
+                           new QTableWidgetItem(
+                               QStringLiteral("%1 KB").arg((e.totalBytes + 1023) / 1024)));
+        }
+    };
+    reloadList();
+
+    auto *actionRow = new QHBoxLayout();
+    auto *backupNowBtn = new QPushButton(QStringLiteral("Back Up Now"), &dialog);
+    auto *verifyBtn = new QPushButton(QStringLiteral("Verify Selected"), &dialog);
+    auto *restoreBtn = new QPushButton(QStringLiteral("Restore Selected…"), &dialog);
+    auto *closeBtn = new QPushButton(QStringLiteral("Close"), &dialog);
+    actionRow->addWidget(backupNowBtn);
+    actionRow->addWidget(verifyBtn);
+    actionRow->addWidget(restoreBtn);
+    actionRow->addStretch();
+    actionRow->addWidget(closeBtn);
+    layout->addLayout(actionRow);
+
+    connect(savePolicyBtn, &QPushButton::clicked, &dialog, [&]() {
+        LatentBackupPolicy next{};
+        next.auto_backup_enabled = autoCheck->isChecked() ? 1 : 0;
+        next.interval_hours = intervalSpin->value();
+        next.retention_count = retainSpin->value();
+        QString err;
+        if (!m_core.setBackupPolicy(next, &err)) {
+            QMessageBox::warning(&dialog, QStringLiteral("Backup Policy"), err);
+        } else {
+            setStatus(QStringLiteral("Backup policy saved"));
+        }
+    });
+
+    connect(backupNowBtn, &QPushButton::clicked, &dialog, [&]() {
+        QApplication::setOverrideCursor(Qt::BusyCursor);
+        BackupEntry created;
+        QString err;
+        const bool ok = m_core.createBackup(QString(), &created, &err);
+        QApplication::restoreOverrideCursor();
+        if (!ok) {
+            QMessageBox::warning(&dialog, QStringLiteral("Backup failed"), err);
+            return;
+        }
+        reloadList();
+        QMessageBox::information(
+            &dialog, QStringLiteral("Backup complete"),
+            QStringLiteral("Created verified backup %1\n\n%2 photo(s), %3 edit revision(s), %4 KB\n"
+                           "Path: %5\n\nDisposable preview caches were excluded.")
+                .arg(created.backupId)
+                .arg(created.photoCount)
+                .arg(created.editRevisionCount)
+                .arg((created.totalBytes + 1023) / 1024)
+                .arg(created.path));
+    });
+
+    connect(verifyBtn, &QPushButton::clicked, &dialog, [&]() {
+        const int row = table->currentRow();
+        if (row < 0 || row >= entries.size()) {
+            return;
+        }
+        QString summary;
+        QString err;
+        if (verifyBackupDir(entries.at(row).path, &summary, &err)) {
+            QMessageBox::information(&dialog, QStringLiteral("Backup verified"), summary);
+        } else {
+            QMessageBox::warning(&dialog, QStringLiteral("Backup verification failed"),
+                                 summary.isEmpty() ? err : summary);
+        }
+    });
+
+    bool restored = false;
+    connect(restoreBtn, &QPushButton::clicked, &dialog, [&]() {
+        const int row = table->currentRow();
+        if (row < 0 || row >= entries.size()) {
+            return;
+        }
+        const BackupEntry selected = entries.at(row);
+        const auto confirm = QMessageBox::warning(
+            &dialog, QStringLiteral("Confirm Catalog Restore"),
+            QStringLiteral(
+                "Restore catalog and edits from backup \"%1\" (%2 photo(s), %3 edit revision(s))?\n\n"
+                "Latent will verify the backup checksums first and automatically preserve your "
+                "current catalog in a pre-restore safety backup before swapping files.")
+                .arg(selected.backupId)
+                .arg(selected.photoCount)
+                .arg(selected.editRevisionCount),
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (confirm != QMessageBox::Yes) {
+            return;
+        }
+
+        // Wait for any in-flight background render worker before closing the live DB.
+        if (m_watcher->isRunning()) {
+            m_watcher->waitForFinished();
+        }
+        m_core.close();
+
+        QApplication::setOverrideCursor(Qt::BusyCursor);
+        QString summary;
+        QString err;
+        const bool ok =
+            restoreBackupDir(selected.path, m_catalogPath, m_assetPath, &summary, &err);
+        // Re-open the live library handle regardless of restore outcome.
+        QString openErr;
+        const bool reopened =
+            Core::open(m_catalogPath, m_assetPath, m_displayInfo.iccBytes, &m_core, &openErr);
+        QApplication::restoreOverrideCursor();
+
+        if (!reopened) {
+            showFatal(QStringLiteral("Could not reopen catalog after restore"), openErr);
+            dialog.reject();
+            return;
+        }
+        if (!ok) {
+            QMessageBox::warning(&dialog, QStringLiteral("Restore failed"), err);
+            return;
+        }
+        restored = true;
+        QMessageBox::information(&dialog, QStringLiteral("Restore complete"), summary);
+        dialog.accept();
+    });
+
+    connect(closeBtn, &QPushButton::clicked, &dialog, &QDialog::accept);
+    dialog.exec();
+
+    if (restored) {
+        m_activePhotoId.clear();
+        reloadGrid();
+        setStatus(QStringLiteral("Catalog restored from backup"));
+    }
 }
 
 void MainWindow::onRefreshAvailability() {
@@ -735,8 +1115,11 @@ void MainWindow::onRefreshAvailability() {
 }
 
 void MainWindow::onShowDiagnostics() {
-    QMessageBox box(QMessageBox::Information, QStringLiteral("Diagnostics"),
-                    m_core.diagnostics(), QMessageBox::Ok, this);
+    const QString text =
+        QStringLiteral("%1\nActive monitor: %2\n")
+            .arg(m_core.diagnostics(), m_displayInfo.sourceNote);
+    QMessageBox box(QMessageBox::Information, QStringLiteral("Diagnostics"), text, QMessageBox::Ok,
+                    this);
     box.setTextInteractionFlags(Qt::TextSelectableByMouse);
     box.exec();
 }
@@ -746,9 +1129,16 @@ void MainWindow::onSelectionChanged() {
     if (selected.isEmpty()) {
         return;
     }
+    const QModelIndex index = m_grid->currentIndex().isValid() &&
+                                      m_grid->selectionModel()->isSelected(m_grid->currentIndex())
+                                  ? m_grid->currentIndex()
+                                  : selected.first();
+    const QString nextPhotoId = index.data(PhotoIdRole).toString();
+    if (nextPhotoId == m_activePhotoId && !m_activePhotoId.isEmpty()) {
+        return;
+    }
     m_previewDebounce->stop();
-    const QModelIndex index = selected.first();
-    m_activePhotoId = index.data(PhotoIdRole).toString();
+    m_activePhotoId = nextPhotoId;
     m_panel->setAsShotKelvin(m_core.asShotKelvin(m_activePhotoId));
     const QString provenance = index.data(ProvenanceRole).toString();
     m_report->setPlainText(QStringLiteral("Grid tile provenance: %1\n\n%2")
@@ -912,14 +1302,15 @@ void MainWindow::renderSelected(bool previewQuality, bool useOverride) {
     // whole render.
     const QString catalog = m_catalogPath;
     const QString assets = m_assetPath;
-    const QByteArray icc = m_displayIccSnapshot;
+    const QByteArray icc = m_displayInfo.iccBytes;
+    const QString displaySource = m_displayInfo.sourceNote;
     const LatentRenderRequest base = Core::defaultRequest(previewQuality);
     const QString photoId = m_activePhotoId;
     const LatentEditState overrideEdit = m_overrideEdit;
     const bool applyOverride = useOverride;
 
     m_watcher->setFuture(QtConcurrent::run(
-        [catalog, assets, icc, photoId, base, overrideEdit, applyOverride]() {
+        [catalog, assets, icc, displaySource, photoId, base, overrideEdit, applyOverride]() {
             RenderedImage out;
             Core worker;
             QString error;
@@ -940,9 +1331,10 @@ void MainWindow::renderSelected(bool previewQuality, bool useOverride) {
                 out.report = QStringLiteral("Render failed: %1").arg(error);
                 return out;
             }
-            out.report = QStringLiteral("Shell-side wall clock for this render: %1 ms\n\n%2")
+            out.report = QStringLiteral("Shell-side wall clock for this render: %1 ms\n"
+                                        "Active monitor: %2\n\n%3")
                              .arg(timer.elapsed())
-                             .arg(out.report);
+                             .arg(displaySource, out.report);
             return out;
         }));
 }
@@ -972,7 +1364,7 @@ void MainWindow::onRenderFinished() {
                                                : QStringLiteral("NOT a Latent render"))
                   .arg(m_useOverride ? QStringLiteral(" (preview of uncommitted adjustments)")
                                      : QString())
-                  .arg(m_core.displayProfileLabel()));
+                  .arg(activeDisplaySummary()));
 }
 
 void MainWindow::onZoomChanged(double zoom) {

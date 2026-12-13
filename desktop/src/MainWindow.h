@@ -9,6 +9,7 @@
 #include <QMainWindow>
 #include <QString>
 
+#include "DisplayProfile.h"
 #include "LatentCore.h"
 
 class QCheckBox;
@@ -32,12 +33,12 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     explicit MainWindow(const QString &catalogPath, const QString &assetDir,
-                        const QByteArray &displayIcc, const QString &displayIccNote,
-                        QWidget *parent = nullptr);
+                        const DisplayProfileInfo &initialDisplay, QWidget *parent = nullptr);
     ~MainWindow() override;
 
 protected:
     void keyPressEvent(QKeyEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onImportFolder();
@@ -47,7 +48,11 @@ private slots:
     void onMoveToSelects();
     void onMoveToCapture();
     void onMoveToTrash();
+    void onBatchRename();
+    void onBackups();
     void onRefreshAvailability();
+    void onRefreshDisplayProfile();
+    void onDisplayProfileCheck();
     void onShowDiagnostics();
     void onSelectionChanged();
     void onRenderFinished();
@@ -88,15 +93,17 @@ private:
     void applyEditState(const LatentEditState &state);
     void refreshEditPosition();
     void setStatus(const QString &text);
+    void refreshDisplayProfile(bool forceRerender);
+    QString activeDisplaySummary() const;
     void showFatal(const QString &what, const QString &detail);
     void exportCurrent(int formatCode, const QString &filter, const QString &defaultSuffix);
 
     Core m_core;
     QString m_catalogPath;
     QString m_assetPath;
-    QString m_displayIccNote;
-    /// Kept so the background renderer can open its own handle against the same profile.
-    QByteArray m_displayIccSnapshot;
+    DisplayProfileInfo m_displayInfo;
+    DisplayProfileObserver m_displayObserver;
+    QTimer *m_displayDebounce = nullptr;
 
     PhotoListModel *m_model = nullptr;
     QListWidget *m_folderList = nullptr;

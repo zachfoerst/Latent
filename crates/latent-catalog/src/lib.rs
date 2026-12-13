@@ -55,27 +55,35 @@ pub const ENGINE_VERSION: &str = concat!("latent/", env!("CARGO_PKG_VERSION"), "
 
 /// How a file entered the catalog.
 ///
-/// Only `AddInPlace` exists in phase 1. Copy/move/app-managed organisation are backlog
-/// items, and the column exists now so that adding them is a data change rather than a
-/// schema change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The column has carried these keys since schema v1 so that adding copy, move and
+/// app-managed organisation is a data change rather than a schema migration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImportMode {
     /// Reference the file where it already is. The original is never modified, moved or
     /// renamed.
+    #[default]
     AddInPlace,
-    /// File was copied into a managed location (e.g. a Session `Capture/` folder) before
-    /// cataloguing. The catalogued path is the copy; the source outside the session is
-    /// left untouched.
+    /// Copy the file (and its sidecars) to a destination folder — user-chosen path, NAS,
+    /// or a Session `Capture/` folder — leaving the source outside untouched.
     Copy,
+    /// Copy with full content-hash verification, catalog the destination, and delete the
+    /// source only after verification and catalog commit succeed. Requires explicit user
+    /// consent.
+    Move,
+    /// Copy into Latent's app-managed originals folder organised by date, project or a
+    /// custom folder structure, leaving the source untouched.
+    Managed,
 }
 
 impl ImportMode {
-    /// Stable storage key. Changing this string would orphan existing rows, so it is part
-    /// of the schema contract.
+    /// Stable storage key. Changing any of these strings would orphan existing rows, so
+    /// they are part of the schema contract.
     pub fn as_str(self) -> &'static str {
         match self {
             ImportMode::AddInPlace => "add-in-place",
             ImportMode::Copy => "copy",
+            ImportMode::Move => "move",
+            ImportMode::Managed => "managed",
         }
     }
 
@@ -84,7 +92,19 @@ impl ImportMode {
         match s {
             "add-in-place" => Some(ImportMode::AddInPlace),
             "copy" => Some(ImportMode::Copy),
+            "move" => Some(ImportMode::Move),
+            "managed" => Some(ImportMode::Managed),
             _ => None,
+        }
+    }
+
+    /// Short human-readable description for CLI output and UI labels.
+    pub fn label(self) -> &'static str {
+        match self {
+            ImportMode::AddInPlace => "add in place",
+            ImportMode::Copy => "copy to folder",
+            ImportMode::Move => "move (verified copy, then delete source)",
+            ImportMode::Managed => "app-managed library",
         }
     }
 }
@@ -929,6 +949,27 @@ impl Catalog {
         }
     }
 
+    /// Look a photo up by its content hash, for pre-copy duplicate detection.
+    pub fn photo_by_content_hash(&self, content_hash: &ContentHash) -> Result<Option<PhotoRecord>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT photo_id FROM photos WHERE content_hash = ?1 LIMIT 1",
+                params![content_hash.as_hex()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite)?;
+        match id {
+            Some(s) => {
+                let parsed = PhotoId::parse(&s)
+                    .ok_or_else(|| Error::Catalog(format!("stored photo_id {s:?} is not valid hex")))?;
+                self.photo(&parsed)
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Find photos with duplicate content (same content_hash). Returns groups of photo IDs.
     pub fn find_duplicates(&self) -> Result<Vec<Vec<PhotoId>>> {
         let mut stmt = self
@@ -988,14 +1029,98 @@ impl Catalog {
         self.conn
             .execute(
                 "UPDATE photos SET file_path = ?1, file_name = ?2, online = 1, last_checked_unix = ?3 WHERE photo_id = ?4",
-                params![
-                    new_path.display().to_string(),
-                    file_name,
-                    now_unix(),
-                    id.to_hex()
-                ],
+                params![new_path.display().to_string(), file_name, now_unix(), id.to_hex()],
             )
             .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Atomically update `file_path` and `file_name` for one or more photos (e.g. after a
+    /// batch rename on disk).
+    ///
+    /// Uses a two-phase update inside a single SQLite transaction so overlapping renames
+    /// within the batch (such as shifting `001 -> 002, 002 -> 003` or swapping two names)
+    /// succeed without tripping the `photos_path` unique index, while still rejecting any
+    /// collision with a photo outside the batch.
+    pub fn update_photo_paths(&mut self, updates: &[(PhotoId, PathBuf)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let batch_ids: std::collections::HashSet<String> =
+            updates.iter().map(|(id, _)| id.to_hex()).collect();
+        let mut seen_targets = std::collections::HashSet::with_capacity(updates.len());
+        for (_, new_path) in updates {
+            let text = new_path.display().to_string();
+            if !seen_targets.insert(text.clone()) {
+                return Err(Error::Catalog(format!(
+                    "duplicate target path {text} in batch rename"
+                )));
+            }
+        }
+
+        let now = now_unix();
+        let tx = self.conn.transaction().map_err(map_sqlite)?;
+
+        // Check every target against catalog rows outside this batch.
+        for (id, new_path) in updates {
+            let exists_id: Option<String> = tx
+                .query_row(
+                    "SELECT photo_id FROM photos WHERE photo_id = ?1",
+                    params![id.to_hex()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite)?;
+            if exists_id.is_none() {
+                return Err(Error::NotFound(format!(
+                    "no photo with id {id} in this catalog"
+                )));
+            }
+
+            let conflict: Option<String> = tx
+                .query_row(
+                    "SELECT photo_id FROM photos WHERE file_path = ?1",
+                    params![new_path.display().to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite)?;
+            if let Some(other_id) = conflict {
+                if !batch_ids.contains(&other_id) {
+                    return Err(Error::Catalog(format!(
+                        "path {} is already catalogued under photo {other_id}",
+                        new_path.display()
+                    )));
+                }
+            }
+        }
+
+        // Phase 1: park every updated row at a unique temporary sentinel path so in-batch
+        // swaps/shifts do not collide with the unique index on `file_path`.
+        for (idx, (id, _)) in updates.iter().enumerate() {
+            let sentinel = format!("__latent_rename_tmp__{idx}__{}", id.to_hex());
+            tx.execute(
+                "UPDATE photos SET file_path = ?1 WHERE photo_id = ?2",
+                params![sentinel, id.to_hex()],
+            )
+            .map_err(map_sqlite)?;
+        }
+
+        // Phase 2: write final paths and file names.
+        for (id, new_path) in updates {
+            let path_text = new_path.display().to_string();
+            let file_name = new_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path_text.clone());
+            tx.execute(
+                "UPDATE photos SET file_path = ?1, file_name = ?2, online = 1, last_checked_unix = ?3 WHERE photo_id = ?4",
+                params![path_text, file_name, now, id.to_hex()],
+            )
+            .map_err(map_sqlite)?;
+        }
+
+        tx.commit().map_err(map_sqlite)?;
         Ok(())
     }
 
@@ -1947,6 +2072,93 @@ impl Catalog {
             schema_version: self.schema_version,
             photo_count: self.photo_count()?,
             preview_count: self.preview_count()?,
+        })
+    }
+
+    /// Write a transactionally consistent, self-contained SQLite snapshot of the catalog
+    /// to `dest` using `VACUUM INTO`.
+    ///
+    /// Safe while the catalog is open in WAL mode: the resulting file needs no `-wal` or
+    /// `-shm` sidecars and never overwrites an existing file.
+    pub fn snapshot_to(&self, dest: &Path) -> Result<()> {
+        if dest.exists() {
+            return Err(Error::Io {
+                path: dest.to_path_buf(),
+                detail: "snapshot destination already exists; refusing to overwrite".into(),
+            });
+        }
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+            }
+        }
+        let dest_str = dest.to_str().ok_or_else(|| {
+            Error::InvalidArgument(format!("snapshot path {} is not valid UTF-8", dest.display()))
+        })?;
+        self.conn
+            .execute("VACUUM INTO ?1", params![dest_str])
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Verify a catalog SQLite file on disk read-only (without running migrations or
+    /// modifying the file). Used to validate backups before accepting or restoring them.
+    pub fn verify_file_integrity(path: &Path) -> Result<IntegrityReport> {
+        if !path.is_file() {
+            return Err(Error::io(path, "catalog file does not exist"));
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).map_err(map_sqlite)?;
+
+        let integrity_check: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(map_sqlite)?;
+
+        let mut fk_stmt = conn
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(map_sqlite)?;
+        let fk_rows = fk_stmt.query_map([], |_| Ok(())).map_err(map_sqlite)?;
+        let foreign_key_violations = fk_rows.count();
+
+        let schema_version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite)?;
+
+        let mut mig_stmt = conn
+            .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version ASC")
+            .map_err(map_sqlite)?;
+        let mig_rows = mig_stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(map_sqlite)?;
+        let mut checksum_mismatches = Vec::new();
+        for row in mig_rows {
+            let (version, checksum) = row.map_err(map_sqlite)?;
+            if let Some(m) = schema::MIGRATIONS.iter().find(|m| m.version == version) {
+                if schema::checksum(m.sql) != checksum {
+                    checksum_mismatches.push(version);
+                }
+            }
+        }
+
+        let photo_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))
+            .map_err(map_sqlite)?;
+        let preview_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM previews", [], |r| r.get(0))
+            .map_err(map_sqlite)?;
+
+        Ok(IntegrityReport {
+            integrity_check,
+            foreign_key_violations,
+            checksum_mismatches,
+            schema_version,
+            photo_count: photo_count.max(0) as usize,
+            preview_count: preview_count.max(0) as usize,
         })
     }
 }
@@ -2940,9 +3152,66 @@ mod tests {
 
     #[test]
     fn import_mode_keys_round_trip() {
-        assert_eq!(ImportMode::parse(ImportMode::AddInPlace.as_str()), Some(ImportMode::AddInPlace));
-        assert_eq!(ImportMode::parse(ImportMode::Copy.as_str()), Some(ImportMode::Copy));
-        assert_eq!(ImportMode::parse("move"), None, "unimplemented modes must not parse");
+        for mode in [
+            ImportMode::AddInPlace,
+            ImportMode::Copy,
+            ImportMode::Move,
+            ImportMode::Managed,
+        ] {
+            assert_eq!(ImportMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(ImportMode::parse("unknown-mode"), None);
+    }
+
+    #[test]
+    fn photo_by_content_hash_and_batch_path_updates_handle_swaps() {
+        let mut t = TempCatalog::memory("batch-paths");
+        let h1 = ContentHash::from_hex("11".repeat(32));
+        let h2 = ContentHash::from_hex("22".repeat(32));
+        let ImportDecision::Inserted(id1) = t
+            .catalog
+            .insert_photo(&input(Path::new("/dir/a.dng"), &h1, &meta("A")))
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+        let ImportDecision::Inserted(id2) = t
+            .catalog
+            .insert_photo(&input(Path::new("/dir/b.dng"), &h2, &meta("B")))
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+
+        assert_eq!(
+            t.catalog.photo_by_content_hash(&h1).unwrap().unwrap().photo_id,
+            id1
+        );
+
+        // Swap paths atomically: a.dng <-> b.dng.
+        t.catalog
+            .update_photo_paths(&[
+                (id1, PathBuf::from("/dir/b.dng")),
+                (id2, PathBuf::from("/dir/a.dng")),
+            ])
+            .unwrap();
+        let p1 = t.catalog.photo(&id1).unwrap().unwrap();
+        let p2 = t.catalog.photo(&id2).unwrap().unwrap();
+        assert_eq!(p1.file_path, PathBuf::from("/dir/b.dng"));
+        assert_eq!(p1.file_name, "b.dng");
+        assert_eq!(p2.file_path, PathBuf::from("/dir/a.dng"));
+        assert_eq!(p2.file_name, "a.dng");
+
+        // Reject collision with a third photo outside the batch.
+        let h3 = ContentHash::from_hex("33".repeat(32));
+        t.catalog
+            .insert_photo(&input(Path::new("/dir/c.dng"), &h3, &meta("C")))
+            .unwrap();
+        let err = t
+            .catalog
+            .update_photo_paths(&[(id1, PathBuf::from("/dir/c.dng"))])
+            .unwrap_err();
+        assert!(err.to_string().contains("already catalogued"));
     }
 
     #[test]

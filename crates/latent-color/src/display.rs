@@ -25,9 +25,14 @@ pub struct DisplayProfile {
 
 impl DisplayProfile {
     /// Use a real ICC profile obtained from the operating system for the display in use.
+    ///
+    /// Eagerly validates through Little CMS that the bytes form a readable RGB profile so
+    /// switching monitors can never leave a library holding a corrupt profile.
     pub fn from_display_icc(icc: Vec<u8>) -> Result<Self> {
+        let profile = IccProfile::from_icc(icc, ProfileSource::Display)?;
+        profile.validate_rgb()?;
         Ok(DisplayProfile {
-            inner: Some(IccProfile::from_icc(icc, ProfileSource::Display)?),
+            inner: Some(profile),
         })
     }
 
@@ -49,6 +54,18 @@ impl DisplayProfile {
     /// The underlying profile, or `None` for the built-in sRGB fallback.
     pub fn icc(&self) -> Option<&IccProfile> {
         self.inner.as_ref()
+    }
+
+    /// True when rendering against the built-in sRGB fallback rather than a real display ICC.
+    pub fn is_fallback(&self) -> bool {
+        self.inner.is_none()
+    }
+
+    /// BLAKE3 fingerprint of the active display ICC bytes, or `None` for the sRGB fallback.
+    pub fn fingerprint(&self) -> Option<String> {
+        self.inner
+            .as_ref()
+            .map(|p| latent_core::hash_bytes(p.icc()).as_hex().to_string())
     }
 
     /// Whether a render intent other than relative colorimetric can have any visible
@@ -451,6 +468,92 @@ pub fn render_to_display_with_tone(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_gamut_display_profiles_preserve_out_of_srgb_chroma_and_reject_corrupt_icc() {
+        // Corrupt ICC bytes must be rejected up front instead of deferred to render time.
+        let bogus = vec![0x42u8; 256];
+        assert!(DisplayProfile::from_display_icc(bogus).is_err());
+
+        let srgb = DisplayProfile::srgb_fallback();
+        let p3 = DisplayProfile::from_display_icc(crate::cms::display_p3_profile_bytes().unwrap())
+            .unwrap();
+        let adobe =
+            DisplayProfile::from_display_icc(crate::cms::adobe_rgb_profile_bytes().unwrap())
+                .unwrap();
+
+        assert!(srgb.is_fallback());
+        assert!(!p3.is_fallback());
+        assert!(p3.label().contains("Display P3"), "{}", p3.label());
+        assert!(adobe.label().contains("Adobe RGB"), "{}", adobe.label());
+        assert_ne!(p3.fingerprint(), adobe.fingerprint());
+
+        // A saturated green in ACEScg (AP1) lies outside sRGB's gamut, inside Display P3
+        // and Adobe RGB. Under relative colorimetric, wide-gamut displays must encode a
+        // strictly smaller G code value (because their green primary is more saturated)
+        // than sRGB, while neutral mid-grey stays balanced across all three.
+        let mut patch = ImageRgbF32::new(2, 1);
+        patch.data_mut().copy_from_slice(&[
+            0.02, 0.55, 0.02, // vivid AP1 green
+            0.18, 0.18, 0.18, // neutral 18% grey
+        ]);
+
+        let out_srgb = render_to_display(
+            &patch,
+            &srgb,
+            ExposureMode::Fixed(1.0),
+            0.0,
+            RenderIntent::RelativeColorimetric,
+            DisplayPrecision::High,
+        )
+        .unwrap();
+        let out_p3 = render_to_display(
+            &patch,
+            &p3,
+            ExposureMode::Fixed(1.0),
+            0.0,
+            RenderIntent::RelativeColorimetric,
+            DisplayPrecision::High,
+        )
+        .unwrap();
+        let out_adobe = render_to_display(
+            &patch,
+            &adobe,
+            ExposureMode::Fixed(1.0),
+            0.0,
+            RenderIntent::RelativeColorimetric,
+            DisplayPrecision::High,
+        )
+        .unwrap();
+
+        let g_srgb = out_srgb.image.data()[1];
+        let g_p3 = out_p3.image.data()[1];
+        let g_adobe = out_adobe.image.data()[1];
+        assert_ne!(
+            &out_srgb.image.data()[0..3],
+            &out_p3.image.data()[0..3],
+            "Display P3 must differ from sRGB on saturated colours"
+        );
+        assert_ne!(
+            &out_p3.image.data()[0..3],
+            &out_adobe.image.data()[0..3],
+            "Adobe RGB must differ from Display P3 on saturated colours"
+        );
+        assert!(
+            g_p3 < g_srgb && g_adobe < g_srgb,
+            "wider green primary should need less channel drive: sRGB={g_srgb}, P3={g_p3}, Adobe={g_adobe}"
+        );
+
+        // Neutral grey must stay neutral (R ≈ G ≈ B) on every display profile.
+        for (name, out) in [("sRGB", &out_srgb), ("P3", &out_p3), ("Adobe", &out_adobe)] {
+            let [r, g, b] = [out.image.data()[3], out.image.data()[4], out.image.data()[5]];
+            let spread = r.max(g).max(b) - r.min(g).min(b);
+            assert!(
+                spread <= 2,
+                "{name} neutral grey must remain neutral, got RGB=({r},{g},{b})"
+            );
+        }
+    }
 
     fn gradient(w: u32, h: u32) -> ImageRgbF32 {
         let mut img = ImageRgbF32::new(w, h);

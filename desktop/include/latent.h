@@ -61,6 +61,39 @@ extern "C" {
 #define LATENT_FAILURE_REJECTED 0    /* not catalogued at all */
 #define LATENT_FAILURE_UNDECODABLE 1 /* catalogued, but the pixel data will not decode */
 #define LATENT_FAILURE_PREVIEW 2     /* catalogued and decodable, preview unusable */
+#define LATENT_FAILURE_COLLISION 3   /* destination or sidecar collided; not written */
+
+/* Import modes (P2-8). */
+#define LATENT_IMPORT_ADD_IN_PLACE 0
+#define LATENT_IMPORT_COPY 1
+#define LATENT_IMPORT_MOVE 2
+#define LATENT_IMPORT_MANAGED 3
+
+/* Destination folder organisation (P2-8). */
+#define LATENT_ORG_FLAT 0
+#define LATENT_ORG_PRESERVE_RELATIVE 1
+#define LATENT_ORG_DATE_YMD 2
+#define LATENT_ORG_DATE_YM 3
+#define LATENT_ORG_PROJECT 4
+#define LATENT_ORG_DATE_PROJECT 5
+#define LATENT_ORG_CUSTOM 6
+
+/* Collision handling (never overwrites). */
+#define LATENT_COLLISION_FAIL 0
+#define LATENT_COLLISION_AUTO_SUFFIX 1
+
+/* Planned import actions for live preview. */
+#define LATENT_PLAN_IMPORT 0
+#define LATENT_PLAN_DUPLICATE_PATH 1
+#define LATENT_PLAN_DUPLICATE_CONTENT 2
+#define LATENT_PLAN_COLLISION 3
+#define LATENT_PLAN_FAILURE 4
+
+/* Planned batch-rename actions for live preview. */
+#define LATENT_RENAME_APPLY 0
+#define LATENT_RENAME_UNCHANGED 1
+#define LATENT_RENAME_MISSING 2
+#define LATENT_RENAME_COLLISION 3
 
 typedef struct LatentImportOptions {
     int32_t recursive;
@@ -68,20 +101,94 @@ typedef struct LatentImportOptions {
     int32_t extract_previews;
     int32_t attempt_unknown_extensions;
     int32_t verify_decode;
+    int32_t render_missing_thumbnails;
+    int32_t mode;
+    int32_t folder_organization;
+    int32_t collision_policy;
+    int32_t allow_delete_source;
+    int32_t sequence_start;
+    int32_t sequence_padding;
+    const char *destination;
+    const char *custom_folder_template;
+    const char *rename_template;
+    const char *custom_text;
+    const char *client;
+    const char *project;
+    const char *session;
 } LatentImportOptions;
 
 typedef struct LatentImportCounts {
     int32_t visited;
     int32_t imported;
     int32_t duplicates;
+    int32_t collisions;
     int32_t failures;
     int32_t skipped_not_raw;
     int32_t previews_cached;
     int32_t previews_unavailable;
     int32_t decode_failures;
     int32_t preview_failures;
+    int32_t sidecars_transferred;
+    int32_t sources_deleted;
     double elapsed_seconds;
 } LatentImportCounts;
+
+typedef struct LatentImportPlanCounts {
+    int32_t visited;
+    int32_t skipped_not_raw;
+    int32_t ready;
+    int32_t duplicates;
+    int32_t collisions;
+    int32_t failures;
+    int32_t sidecars;
+    int32_t requires_move_consent;
+} LatentImportPlanCounts;
+
+typedef struct LatentPlannedImportItem {
+    char source_path[LATENT_PATH_MAX];
+    char destination_path[LATENT_PATH_MAX];
+    char detail[LATENT_REASON_MAX];
+    int32_t action;
+    int32_t sidecar_count;
+    int32_t renamed;
+    int32_t auto_suffixed;
+} LatentPlannedImportItem;
+
+typedef struct LatentBatchRenameRequest {
+    const char *template_str;
+    const char *custom_text;
+    const char *client;
+    const char *project;
+    const char *session;
+    int32_t sequence_start;
+    int32_t sequence_padding;
+    int32_t collision_policy;
+} LatentBatchRenameRequest;
+
+typedef struct LatentBatchRenamePlanCounts {
+    int32_t to_rename;
+    int32_t unchanged;
+    int32_t missing;
+    int32_t collisions;
+    int32_t sidecars;
+} LatentBatchRenamePlanCounts;
+
+typedef struct LatentPlannedRenameItem {
+    char photo_id[33];
+    char old_path[LATENT_PATH_MAX];
+    char new_path[LATENT_PATH_MAX];
+    char detail[LATENT_REASON_MAX];
+    int32_t action;
+    int32_t sidecar_count;
+    int32_t auto_suffixed;
+} LatentPlannedRenameItem;
+
+typedef struct LatentBatchRenameCounts {
+    int32_t renamed;
+    int32_t unchanged;
+    int32_t sidecars_renamed;
+    int32_t failures;
+} LatentBatchRenameCounts;
 
 typedef struct LatentFailure {
     char path[LATENT_PATH_MAX];
@@ -202,6 +309,7 @@ int32_t latent_last_error(char *buf, size_t buf_len);
 int32_t latent_default_catalog_path(char *buf, size_t buf_len);
 int32_t latent_default_asset_dir(char *buf, size_t buf_len);
 int32_t latent_default_sessions_root(char *buf, size_t buf_len);
+int32_t latent_default_managed_originals_dir(char *buf, size_t buf_len);
 
 /* Session folder codes. */
 #define LATENT_SESSION_CAPTURE 0
@@ -225,6 +333,8 @@ void *latent_library_import_into_capture(void *handle, const char *directory,
 void latent_library_free(void *handle);
 const char *latent_library_diagnostics(void *handle);
 const char *latent_library_display_profile(void *handle);
+int32_t latent_library_set_display_icc(void *handle, const uint8_t *display_icc,
+                                       size_t display_icc_len);
 
 /* ---- import ---- */
 void *latent_library_import_folder(void *handle, const char *directory,
@@ -234,6 +344,33 @@ const char *latent_import_report_summary(void *report);
 int32_t latent_import_report_failure_count(void *report);
 int32_t latent_import_report_failure(void *report, int32_t index, LatentFailure *out);
 void latent_import_report_free(void *report);
+
+/* ---- import scan & live preview ---- */
+void *latent_library_scan_import(void *handle, const char *directory,
+                                 const LatentImportOptions *options, int32_t compute_hashes);
+void latent_import_scan_free(void *scan);
+void *latent_library_plan_import(void *handle, void *scan, const LatentImportOptions *options);
+const char *latent_import_plan_summary(void *plan);
+int32_t latent_import_plan_counts(void *plan, LatentImportPlanCounts *out);
+int32_t latent_import_plan_item_count(void *plan);
+int32_t latent_import_plan_item_at(void *plan, int32_t index, LatentPlannedImportItem *out);
+void latent_import_plan_free(void *plan);
+
+/* ---- batch rename ---- */
+void *latent_library_preview_batch_rename(void *handle, const char *const *photo_ids, int32_t count,
+                                          const LatentBatchRenameRequest *request);
+const char *latent_batch_rename_plan_summary(void *plan);
+int32_t latent_batch_rename_plan_counts(void *plan, LatentBatchRenamePlanCounts *out);
+int32_t latent_batch_rename_plan_item_count(void *plan);
+int32_t latent_batch_rename_plan_item_at(void *plan, int32_t index, LatentPlannedRenameItem *out);
+void latent_batch_rename_plan_free(void *plan);
+void *latent_library_batch_rename(void *handle, const char *const *photo_ids, int32_t count,
+                                  const LatentBatchRenameRequest *request);
+const char *latent_batch_rename_report_summary(void *report);
+int32_t latent_batch_rename_report_counts(void *report, LatentBatchRenameCounts *out);
+int32_t latent_batch_rename_report_failure_count(void *report);
+int32_t latent_batch_rename_report_failure(void *report, int32_t index, LatentFailure *out);
+void latent_batch_rename_report_free(void *report);
 
 /* ---- photo list ---- */
 void *latent_library_photos(void *handle, int32_t sort);
@@ -339,6 +476,37 @@ int32_t latent_library_clear_cache(void *handle, LatentCacheStats *out_before);
 
 /* ---- availability ---- */
 int32_t latent_library_refresh_availability(void *handle, LatentAvailability *out);
+
+/* ---- backups, integrity & restore (P2-11) ---- */
+typedef struct LatentBackupEntry {
+    char path[LATENT_PATH_MAX];
+    char backup_id[LATENT_TEXT_MAX];
+    char trigger[32];
+    int64_t created_at_unix;
+    int64_t total_bytes;
+    int32_t photo_count;
+    int32_t edit_revision_count;
+    int32_t schema_version;
+} LatentBackupEntry;
+
+typedef struct LatentBackupPolicy {
+    int32_t auto_backup_enabled;
+    int32_t interval_hours;
+    int32_t retention_count;
+} LatentBackupPolicy;
+
+int32_t latent_library_check_health(void *handle, char *buf, size_t buf_len);
+int32_t latent_library_backup_policy(void *handle, LatentBackupPolicy *out);
+int32_t latent_library_set_backup_policy(void *handle, const LatentBackupPolicy *policy);
+int32_t latent_library_create_backup(void *handle, const char *dest_dir, LatentBackupEntry *out);
+int32_t latent_library_maybe_auto_backup(void *handle, LatentBackupEntry *out);
+void *latent_library_list_backups(void *handle, const char *dest_dir);
+int32_t latent_backup_list_count(void *list);
+int32_t latent_backup_list_at(void *list, int32_t index, LatentBackupEntry *out);
+void latent_backup_list_free(void *list);
+int32_t latent_backup_verify(const char *backup_dir, char *summary_buf, size_t summary_len);
+int32_t latent_backup_restore(const char *backup_dir, const char *catalog_path,
+                              const char *asset_dir, char *summary_buf, size_t summary_len);
 
 #ifdef __cplusplus
 } /* extern "C" */

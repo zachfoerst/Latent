@@ -79,6 +79,13 @@ QString defaultSessionsRoot() {
     return QString::fromUtf8(buf);
 }
 
+QString defaultManagedOriginalsDir() {
+    char buf[LATENT_PATH_MAX];
+    buf[0] = '\0';
+    latent_default_managed_originals_dir(buf, sizeof(buf));
+    return QString::fromUtf8(buf);
+}
+
 QString versionString() { return fromCString(latent_version()); }
 
 int abiVersion() { return latent_abi_version(); }
@@ -179,6 +186,21 @@ QString Core::displayProfileLabel() const {
     return fromCString(latent_library_display_profile(m_handle.get()));
 }
 
+bool Core::setDisplayIcc(const QByteArray &displayIcc, QString *error) {
+    const auto *icc = displayIcc.isEmpty()
+                          ? nullptr
+                          : reinterpret_cast<const uint8_t *>(displayIcc.constData());
+    const int rc = latent_library_set_display_icc(m_handle.get(), icc,
+                                                  static_cast<size_t>(displayIcc.size()));
+    if (rc != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
 QVector<PhotoEntry> Core::photos(int sort) const {
     LatentPhotoFilter filter{};
     return photosFiltered(sort, filter);
@@ -253,17 +275,179 @@ bool Core::moveToFolder(const QString &photoId, int folder, QString *error) {
     return true;
 }
 
-bool Core::importFolder(const QString &dir, bool verifyDecode, ImportResult *out, QString *error) {
-    LatentImportOptions opts{};
-    opts.recursive = 1;
-    opts.include_hidden = 0;
-    opts.extract_previews = 1;
-    opts.attempt_unknown_extensions = 0;
-    opts.verify_decode = verifyDecode ? 1 : 0;
+namespace {
+struct EncodedImportOptions {
+    QByteArray destination;
+    QByteArray customFolder;
+    QByteArray renameTemplate;
+    QByteArray customText;
+    QByteArray client;
+    QByteArray project;
+    QByteArray session;
+    LatentImportOptions raw{};
 
+    explicit EncodedImportOptions(const ImportConfig &c) {
+        raw.recursive = c.recursive ? 1 : 0;
+        raw.include_hidden = c.includeHidden ? 1 : 0;
+        raw.extract_previews = c.extractPreviews ? 1 : 0;
+        raw.attempt_unknown_extensions = c.attemptUnknownExtensions ? 1 : 0;
+        raw.verify_decode = c.verifyDecode ? 1 : 0;
+        raw.render_missing_thumbnails = c.renderMissingThumbnails ? 1 : 0;
+        raw.mode = c.mode;
+        raw.folder_organization = c.folderOrganization;
+        raw.collision_policy = c.collisionPolicy;
+        raw.allow_delete_source = c.allowDeleteSource ? 1 : 0;
+        raw.sequence_start = c.sequenceStart;
+        raw.sequence_padding = c.sequencePadding;
+        if (!c.destination.trimmed().isEmpty()) {
+            destination = QFile::encodeName(c.destination.trimmed());
+            raw.destination = destination.constData();
+        }
+        if (!c.customFolderTemplate.trimmed().isEmpty()) {
+            customFolder = c.customFolderTemplate.trimmed().toUtf8();
+            raw.custom_folder_template = customFolder.constData();
+        }
+        if (!c.renameTemplate.trimmed().isEmpty()) {
+            renameTemplate = c.renameTemplate.trimmed().toUtf8();
+            raw.rename_template = renameTemplate.constData();
+        }
+        if (!c.customText.isEmpty()) {
+            customText = c.customText.toUtf8();
+            raw.custom_text = customText.constData();
+        }
+        if (!c.client.isEmpty()) {
+            client = c.client.toUtf8();
+            raw.client = client.constData();
+        }
+        if (!c.project.isEmpty()) {
+            project = c.project.toUtf8();
+            raw.project = project.constData();
+        }
+        if (!c.session.isEmpty()) {
+            session = c.session.toUtf8();
+            raw.session = session.constData();
+        }
+    }
+};
+
+struct EncodedBatchRenameRequest {
+    QByteArray tpl;
+    QByteArray customText;
+    QByteArray client;
+    QByteArray project;
+    QByteArray session;
+    QVector<QByteArray> idBytes;
+    QVector<const char *> idPtrs;
+    LatentBatchRenameRequest raw{};
+
+    EncodedBatchRenameRequest(const QStringList &photoIds, const BatchRenameConfig &c) {
+        tpl = c.templateStr.toUtf8();
+        raw.template_str = tpl.constData();
+        if (!c.customText.isEmpty()) {
+            customText = c.customText.toUtf8();
+            raw.custom_text = customText.constData();
+        }
+        if (!c.client.isEmpty()) {
+            client = c.client.toUtf8();
+            raw.client = client.constData();
+        }
+        if (!c.project.isEmpty()) {
+            project = c.project.toUtf8();
+            raw.project = project.constData();
+        }
+        if (!c.session.isEmpty()) {
+            session = c.session.toUtf8();
+            raw.session = session.constData();
+        }
+        raw.sequence_start = c.sequenceStart;
+        raw.sequence_padding = c.sequencePadding;
+        raw.collision_policy = c.collisionPolicy;
+
+        idBytes.reserve(photoIds.size());
+        idPtrs.reserve(photoIds.size());
+        for (const QString &id : photoIds) {
+            idBytes.append(id.toUtf8());
+        }
+        for (const QByteArray &b : idBytes) {
+            idPtrs.append(b.constData());
+        }
+    }
+};
+}  // namespace
+
+bool Core::scanImport(const QString &dir, const ImportConfig &config, bool computeHashes,
+                      ImportScanHandle *out, QString *error) const {
+    EncodedImportOptions encodedOpts(config);
+    const QByteArray encodedDir = QFile::encodeName(dir);
+    ImportScanHandle scan(latent_library_scan_import(
+        m_handle.get(), encodedDir.constData(), &encodedOpts.raw, computeHashes ? 1 : 0));
+    if (!scan) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (out != nullptr) {
+        *out = std::move(scan);
+    }
+    return true;
+}
+
+bool Core::planImport(void *scanHandle, const ImportConfig &config, ImportPlanResult *out,
+                      QString *error) const {
+    EncodedImportOptions encodedOpts(config);
+    ImportPlanHandle plan(
+        latent_library_plan_import(m_handle.get(), scanHandle, &encodedOpts.raw));
+    if (!plan) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+
+    LatentImportPlanCounts counts{};
+    latent_import_plan_counts(plan.get(), &counts);
+    ImportPlanResult res;
+    res.summary = fromCString(latent_import_plan_summary(plan.get()));
+    res.visited = counts.visited;
+    res.skippedNotRaw = counts.skipped_not_raw;
+    res.ready = counts.ready;
+    res.duplicates = counts.duplicates;
+    res.collisions = counts.collisions;
+    res.failures = counts.failures;
+    res.sidecars = counts.sidecars;
+    res.requiresMoveConsent = counts.requires_move_consent != 0;
+
+    const int itemCount = latent_import_plan_item_count(plan.get());
+    res.items.reserve(qMax(0, itemCount));
+    for (int i = 0; i < itemCount; ++i) {
+        LatentPlannedImportItem item{};
+        if (latent_import_plan_item_at(plan.get(), i, &item) != LATENT_OK) {
+            break;
+        }
+        PlannedImportRow row;
+        row.sourcePath = fromFixed(item.source_path, sizeof(item.source_path));
+        row.destinationPath = fromFixed(item.destination_path, sizeof(item.destination_path));
+        row.detail = fromFixed(item.detail, sizeof(item.detail));
+        row.action = item.action;
+        row.sidecarCount = item.sidecar_count;
+        row.renamed = item.renamed != 0;
+        row.autoSuffixed = item.auto_suffixed != 0;
+        res.items.append(row);
+    }
+
+    if (out != nullptr) {
+        *out = res;
+    }
+    return true;
+}
+
+bool Core::importFolder(const QString &dir, const ImportConfig &config, ImportResult *out,
+                        QString *error) {
+    EncodedImportOptions encodedOpts(config);
     const QByteArray encoded = QFile::encodeName(dir);
     ReportHandle report(
-        latent_library_import_folder(m_handle.get(), encoded.constData(), &opts));
+        latent_library_import_folder(m_handle.get(), encoded.constData(), &encodedOpts.raw));
     if (!report) {
         if (error != nullptr) {
             *error = lastError();
@@ -275,12 +459,16 @@ bool Core::importFolder(const QString &dir, bool verifyDecode, ImportResult *out
     latent_import_report_counts(report.get(), &counts);
     ImportResult result;
     result.summary = fromCString(latent_import_report_summary(report.get()));
+    result.mode = config.mode;
     result.imported = counts.imported;
     result.duplicates = counts.duplicates;
+    result.collisions = counts.collisions;
     result.failures = counts.failures;
     result.skippedNotRaw = counts.skipped_not_raw;
     result.previewsCached = counts.previews_cached;
     result.previewsUnavailable = counts.previews_unavailable;
+    result.sidecarsTransferred = counts.sidecars_transferred;
+    result.sourcesDeleted = counts.sources_deleted;
 
     const int problemCount = latent_import_report_failure_count(report.get());
     for (int i = 0; i < problemCount; ++i) {
@@ -342,6 +530,89 @@ bool Core::importIntoCapture(const QString &dir, bool verifyDecode, ImportResult
 
     if (out != nullptr) {
         *out = result;
+    }
+    return true;
+}
+
+bool Core::previewBatchRename(const QStringList &photoIds, const BatchRenameConfig &config,
+                              BatchRenamePlanResult *out, QString *error) const {
+    EncodedBatchRenameRequest enc(photoIds, config);
+    RenamePlanHandle plan(latent_library_preview_batch_rename(
+        m_handle.get(), enc.idPtrs.constData(), static_cast<int32_t>(enc.idPtrs.size()), &enc.raw));
+    if (!plan) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+
+    LatentBatchRenamePlanCounts counts{};
+    latent_batch_rename_plan_counts(plan.get(), &counts);
+    BatchRenamePlanResult res;
+    res.summary = fromCString(latent_batch_rename_plan_summary(plan.get()));
+    res.toRename = counts.to_rename;
+    res.unchanged = counts.unchanged;
+    res.missing = counts.missing;
+    res.collisions = counts.collisions;
+    res.sidecars = counts.sidecars;
+
+    const int n = latent_batch_rename_plan_item_count(plan.get());
+    res.items.reserve(qMax(0, n));
+    for (int i = 0; i < n; ++i) {
+        LatentPlannedRenameItem item{};
+        if (latent_batch_rename_plan_item_at(plan.get(), i, &item) != LATENT_OK) {
+            break;
+        }
+        PlannedRenameRow row;
+        row.photoId = fromFixed(item.photo_id, sizeof(item.photo_id));
+        row.oldPath = fromFixed(item.old_path, sizeof(item.old_path));
+        row.newPath = fromFixed(item.new_path, sizeof(item.new_path));
+        row.detail = fromFixed(item.detail, sizeof(item.detail));
+        row.action = item.action;
+        row.sidecarCount = item.sidecar_count;
+        row.autoSuffixed = item.auto_suffixed != 0;
+        res.items.append(row);
+    }
+
+    if (out != nullptr) {
+        *out = res;
+    }
+    return true;
+}
+
+bool Core::batchRename(const QStringList &photoIds, const BatchRenameConfig &config,
+                       BatchRenameResult *out, QString *error) {
+    EncodedBatchRenameRequest enc(photoIds, config);
+    RenameReportHandle report(latent_library_batch_rename(
+        m_handle.get(), enc.idPtrs.constData(), static_cast<int32_t>(enc.idPtrs.size()), &enc.raw));
+    if (!report) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+
+    LatentBatchRenameCounts counts{};
+    latent_batch_rename_report_counts(report.get(), &counts);
+    BatchRenameResult res;
+    res.summary = fromCString(latent_batch_rename_report_summary(report.get()));
+    res.renamed = counts.renamed;
+    res.unchanged = counts.unchanged;
+    res.sidecarsRenamed = counts.sidecars_renamed;
+    res.failures = counts.failures;
+
+    const int n = latent_batch_rename_report_failure_count(report.get());
+    for (int i = 0; i < n; ++i) {
+        LatentFailure f{};
+        if (latent_batch_rename_report_failure(report.get(), i, &f) != LATENT_OK) {
+            break;
+        }
+        res.problems.append(qMakePair(fromFixed(f.path, sizeof(f.path)),
+                                      fromFixed(f.reason, sizeof(f.reason))));
+    }
+
+    if (out != nullptr) {
+        *out = res;
     }
     return true;
 }
@@ -809,6 +1080,154 @@ bool Core::refreshAvailability(int *checked, int *online, int *missing, QString 
     }
     if (missing != nullptr) {
         *missing = avail.missing;
+    }
+    return true;
+}
+
+namespace {
+BackupEntry readBackupEntry(const LatentBackupEntry &raw) {
+    BackupEntry e;
+    e.path = fromFixed(raw.path, sizeof(raw.path));
+    e.backupId = fromFixed(raw.backup_id, sizeof(raw.backup_id));
+    e.trigger = fromFixed(raw.trigger, sizeof(raw.trigger));
+    e.createdAtUnix = raw.created_at_unix;
+    e.totalBytes = raw.total_bytes;
+    e.photoCount = raw.photo_count;
+    e.editRevisionCount = raw.edit_revision_count;
+    e.schemaVersion = raw.schema_version;
+    return e;
+}
+}  // namespace
+
+bool Core::checkHealth(QString *summary, QString *error) const {
+    char buf[1024] = {'\0'};
+    const int rc = latent_library_check_health(m_handle.get(), buf, sizeof(buf));
+    if (summary != nullptr) {
+        *summary = fromFixed(buf, sizeof(buf));
+    }
+    if (rc != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool Core::backupPolicy(LatentBackupPolicy *out, QString *error) const {
+    if (latent_library_backup_policy(m_handle.get(), out) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool Core::setBackupPolicy(const LatentBackupPolicy &policy, QString *error) {
+    if (latent_library_set_backup_policy(m_handle.get(), &policy) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool Core::createBackup(const QString &destDir, BackupEntry *out, QString *error) const {
+    const QByteArray destBytes = destDir.isEmpty() ? QByteArray() : QFile::encodeName(destDir);
+    const char *destPtr = destBytes.isEmpty() ? nullptr : destBytes.constData();
+    LatentBackupEntry raw{};
+    if (latent_library_create_backup(m_handle.get(), destPtr, &raw) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (out != nullptr) {
+        *out = readBackupEntry(raw);
+    }
+    return true;
+}
+
+bool Core::maybeAutoBackup(bool *created, BackupEntry *out, QString *error) {
+    LatentBackupEntry raw{};
+    const int rc = latent_library_maybe_auto_backup(m_handle.get(), &raw);
+    if (rc == LATENT_ABSENT) {
+        if (created != nullptr) {
+            *created = false;
+        }
+        return true;
+    }
+    if (rc != LATENT_OK) {
+        if (created != nullptr) {
+            *created = false;
+        }
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    if (created != nullptr) {
+        *created = true;
+    }
+    if (out != nullptr) {
+        *out = readBackupEntry(raw);
+    }
+    return true;
+}
+
+QVector<BackupEntry> Core::listBackups(const QString &destDir) const {
+    QVector<BackupEntry> out;
+    const QByteArray destBytes = destDir.isEmpty() ? QByteArray() : QFile::encodeName(destDir);
+    const char *destPtr = destBytes.isEmpty() ? nullptr : destBytes.constData();
+    BackupListHandle list(latent_library_list_backups(m_handle.get(), destPtr));
+    if (!list) {
+        return out;
+    }
+    const int n = latent_backup_list_count(list.get());
+    out.reserve(qMax(0, n));
+    for (int i = 0; i < n; ++i) {
+        LatentBackupEntry raw{};
+        if (latent_backup_list_at(list.get(), i, &raw) == LATENT_OK) {
+            out.append(readBackupEntry(raw));
+        }
+    }
+    return out;
+}
+
+bool verifyBackupDir(const QString &backupDir, QString *summary, QString *error) {
+    const QByteArray dirBytes = QFile::encodeName(backupDir);
+    char buf[1024] = {'\0'};
+    const int rc = latent_backup_verify(dirBytes.constData(), buf, sizeof(buf));
+    if (summary != nullptr) {
+        *summary = fromFixed(buf, sizeof(buf));
+    }
+    if (rc != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool restoreBackupDir(const QString &backupDir, const QString &catalogPath,
+                      const QString &assetDir, QString *summary, QString *error) {
+    const QByteArray bBytes = QFile::encodeName(backupDir);
+    const QByteArray cBytes = QFile::encodeName(catalogPath);
+    const QByteArray aBytes = QFile::encodeName(assetDir);
+    char buf[1024] = {'\0'};
+    const int rc = latent_backup_restore(bBytes.constData(), cBytes.constData(), aBytes.constData(),
+                                         buf, sizeof(buf));
+    if (summary != nullptr) {
+        *summary = fromFixed(buf, sizeof(buf));
+    }
+    if (rc != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
     }
     return true;
 }

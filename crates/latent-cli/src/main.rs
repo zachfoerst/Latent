@@ -18,8 +18,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use latent_app::{
-    create_session, default_asset_dir, default_catalog_path, default_sessions_root, list_sessions,
-    sqlite_version, ImportOptions, Library, RenderRequest, SortOrder, ENGINE_VERSION,
+    create_session, default_asset_dir, default_backup_dir, default_catalog_path,
+    default_sessions_root, list_backups, list_sessions, restore_backup, sqlite_version,
+    verify_backup, BackupTrigger, BatchRenameRequest, CollisionPolicy, FolderOrganization,
+    ImportMode, ImportOptions, Library, PlannedImportAction, PlannedRenameAction, RenameContext,
+    RenderRequest, SortOrder, ENGINE_VERSION,
 };
 use latent_color::{ExposureMode, RenderIntent};
 use latent_core::image::ImageRgb8;
@@ -32,11 +35,16 @@ USAGE
     latent <command> [options]
 
 CATALOG COMMANDS
-    import <dir>          Import a folder of RAW files (add in place; originals untouched)
+    import <dir>          Import a folder of RAW files (default: add in place; supports
+                          copy, move with verified copy, and app-managed organisation)
+    rename [id|file ...]  Batch-rename catalogued photos and sidecars using a template
+                          (--template <tpl> [--all] [--dry-run])
     list                  List catalogued photos
     info <file>           Print what the decoder reports about one file
     failures              Show recorded import failures
-    integrity             Check the catalog database and its migration history
+    integrity             Check the catalog database, edit store, and migration history
+    backup <subcommand>   Manage consistent catalog + edit-store backups (disposable caches
+                          excluded): create | list | verify <dir> | restore <dir> | auto | policy
     diagnostics           Print engine, decoder, colour-management and catalog details
 
 IMAGE COMMANDS
@@ -113,6 +121,22 @@ RENDER OPTIONS
     --quiet               Suppress the render report
 
 IMPORT OPTIONS
+    --mode <name>         add | copy | move | managed  (default: add)
+    --dest <dir>          Destination root (required for copy/move; optional for managed)
+    --org <layout>        flat | preserve | date-ymd | date-ym | project | date-project |
+                          custom:<template>            (default: date-ymd for managed, flat otherwise)
+    --rename <template>   Filename template using {orig}, {custom}, {date}, {date_iso},
+                          {year}, {month}, {day}, {time}, {client}, {project}, {session},
+                          {camera}, {model}, {make}, {seq}, {seq:N} (extensions preserved)
+    --custom <text>       Custom text for {custom}
+    --client <name>       Client name for {client}
+    --project <name>      Project name for {project}
+    --session <name>      Session name for {session}
+    --seq-start <n>       First sequence number        (default: 1)
+    --seq-pad <n>         Sequence zero-padding digits (default: 4)
+    --on-collision <pol>  fail | auto-suffix           (default: fail; never overwrites)
+    --confirm-delete-source  Required explicit consent for --mode move
+    --dry-run             Preview destinations, duplicates and collisions without writing
     --no-recursive        Do not descend into subdirectories
     --hidden              Include dot-files
     --no-previews         Do not extract embedded previews
@@ -167,10 +191,12 @@ fn main() {
         "fixtures" => cmd_fixtures(&args),
         "import" => cmd_import(&args),
         "session" => cmd_session(&args),
+        "rename" => cmd_rename(&args),
         "list" => cmd_list(&args),
         "info" => cmd_info(&args),
         "failures" => cmd_failures(&args),
         "integrity" => cmd_integrity(&args),
+        "backup" => cmd_backup(&args),
         "render" => cmd_render(&args),
         "thumb" => cmd_thumb(&args),
         "bench" => cmd_bench(&args),
@@ -579,6 +605,7 @@ fn cmd_session(args: &Args) -> Result<(), String> {
                 attempt_unknown_extensions: args.boolean(&["attempt-unknown"]),
                 verify_decode: args.boolean(&["verify", "verify-decode"]),
                 render_missing_thumbnails: !args.boolean(&["no-thumbs"]),
+                ..ImportOptions::default()
             };
             let report = library
                 .import_into_capture(&dir, &options)
@@ -592,9 +619,47 @@ fn cmd_session(args: &Args) -> Result<(), String> {
     }
 }
 
+fn parse_cli_import_mode(s: &str) -> Result<ImportMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "add" | "add-in-place" | "inplace" => Ok(ImportMode::AddInPlace),
+        "copy" => Ok(ImportMode::Copy),
+        "move" => Ok(ImportMode::Move),
+        "managed" => Ok(ImportMode::Managed),
+        other => Err(format!(
+            "unknown import mode {other:?}; expected add, copy, move, or managed"
+        )),
+    }
+}
+
+fn parse_rename_context(args: &Args) -> Result<RenameContext, String> {
+    let seq_start = args.usize_flag(&["seq-start"], 1)? as u32;
+    let seq_pad = args.usize_flag(&["seq-pad"], 4)?;
+    Ok(RenameContext {
+        custom_text: args.flag(&["custom"]).unwrap_or("").to_string(),
+        client: args.flag(&["client"]).unwrap_or("").to_string(),
+        project: args.flag(&["project"]).unwrap_or("").to_string(),
+        session: args.flag(&["session"]).unwrap_or("").to_string(),
+        sequence_start: seq_start,
+        sequence_padding: seq_pad,
+    })
+}
+
 fn cmd_import(args: &Args) -> Result<(), String> {
     let dir = PathBuf::from(args.positional(1)?);
     let mut library = args.open_library()?;
+    let mode = match args.flag(&["mode"]) {
+        Some(m) => parse_cli_import_mode(m)?,
+        None => ImportMode::AddInPlace,
+    };
+    let folder_organization = match args.flag(&["org", "organize"]) {
+        Some(o) => FolderOrganization::parse(o).map_err(|e| e.to_string())?,
+        None if mode == ImportMode::Managed => FolderOrganization::ByDateYmd,
+        None => FolderOrganization::Flat,
+    };
+    let collision_policy = match args.flag(&["on-collision", "collision"]) {
+        Some(p) => CollisionPolicy::parse(p).map_err(|e| e.to_string())?,
+        None => CollisionPolicy::Fail,
+    };
     let options = ImportOptions {
         recursive: !args.boolean(&["no-recursive"]),
         include_hidden: args.boolean(&["hidden", "include-hidden"]),
@@ -602,7 +667,82 @@ fn cmd_import(args: &Args) -> Result<(), String> {
         attempt_unknown_extensions: args.boolean(&["attempt-unknown"]),
         verify_decode: args.boolean(&["verify", "verify-decode"]),
         render_missing_thumbnails: !args.boolean(&["no-thumbs"]),
+        mode,
+        destination: args.flag(&["dest", "destination"]).map(PathBuf::from),
+        folder_organization,
+        rename_template: args.flag(&["rename", "template"]).map(String::from),
+        rename_context: parse_rename_context(args)?,
+        collision_policy,
+        allow_delete_source: args.boolean(&["confirm-delete-source"]),
     };
+
+    let dry_run = args.boolean(&["dry-run", "preview"]);
+    if dry_run {
+        if library.session().is_some() {
+            return Err(
+                "dry-run is not supported with --session; use `latent session import`".into(),
+            );
+        }
+        let plan = library
+            .preview_import(&dir, &options)
+            .map_err(|e| e.to_string())?;
+        println!("Import preview for {} ({})", dir.display(), plan.mode.label());
+        if let Some(ref dest) = plan.destination_root {
+            println!("  destination:  {}", dest.display());
+            println!("  organisation: {}", options.folder_organization.label());
+        }
+        if let Some(ref tpl) = options.rename_template {
+            println!("  rename:       {tpl}");
+        }
+        println!();
+        for item in &plan.items {
+            match &item.action {
+                PlannedImportAction::Import => {
+                    let suffix_note = if item.auto_suffixed { " [auto-suffixed]" } else { "" };
+                    let sc_note = if item.sidecars.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (+{} sidecar(s))", item.sidecars.len())
+                    };
+                    if item.source_path == item.destination_path {
+                        println!("  + {}{sc_note}", item.source_path.display());
+                    } else {
+                        println!(
+                            "  + {} -> {}{suffix_note}{sc_note}",
+                            item.source_path.display(),
+                            item.destination_path.display()
+                        );
+                    }
+                }
+                PlannedImportAction::DuplicatePath { .. } => {
+                    println!("  = {} (already catalogued)", item.source_path.display());
+                }
+                PlannedImportAction::DuplicateContent { existing_path, .. } => {
+                    println!(
+                        "  = {} (identical content at {})",
+                        item.source_path.display(),
+                        existing_path.display()
+                    );
+                }
+                PlannedImportAction::Collision { reason } => {
+                    println!("  ! {} (collision: {reason})", item.source_path.display());
+                }
+                PlannedImportAction::Failure { reason } => {
+                    println!("  ! {} ({reason})", item.source_path.display());
+                }
+            }
+        }
+        println!();
+        println!("{}", plan.summary());
+        if plan.requires_move_consent {
+            println!(
+                "note: pass --confirm-delete-source to execute --mode move (deletes originals only \
+                 after verified copy and catalog commit)."
+            );
+        }
+        println!("Dry run complete. Nothing was written or modified.");
+        return Ok(());
+    }
 
     if library.session().is_some() {
         println!("Importing {} into Session Capture (copy)", dir.display());
@@ -613,9 +753,20 @@ fn cmd_import(args: &Args) -> Result<(), String> {
         return Ok(());
     }
 
-    println!("Importing {} (add in place)", dir.display());
+    println!("Importing {} ({})", dir.display(), mode.label());
     println!("  catalog:  {}", args.catalog().display());
     println!("  previews: {}", args.assets().display());
+    if let Some(ref dest) = options.destination {
+        println!("  dest:     {}", dest.display());
+    } else if mode == ImportMode::Managed {
+        println!("  dest:     {}", latent_app::default_managed_originals_dir().display());
+    }
+    if mode != ImportMode::AddInPlace {
+        println!("  layout:   {}", options.folder_organization.label());
+    }
+    if let Some(ref tpl) = options.rename_template {
+        println!("  rename:   {tpl}");
+    }
     println!();
 
     let started = Instant::now();
@@ -624,8 +775,13 @@ fn cmd_import(args: &Args) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     for p in &report.imported {
+        let sc_note = if p.sidecars.is_empty() {
+            String::new()
+        } else {
+            format!(" (+{} sidecar(s))", p.sidecars.len())
+        };
         println!(
-            "  + {} | {} | {}x{} | {}",
+            "  + {} | {} | {}x{} | {}{sc_note}",
             p.path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -643,6 +799,10 @@ fn cmd_import(args: &Args) -> Result<(), String> {
             "already catalogued"
         };
         println!("  = {} ({kind})", d.path.display());
+    }
+    for c in &report.collisions {
+        println!("  ! {} (collision -> {})", c.source_path.display(), c.destination_path.display());
+        println!("      {}", c.reason);
     }
     for f in &report.failures {
         println!("  ! {}", f.path.display());
@@ -675,7 +835,126 @@ fn cmd_import(args: &Args) -> Result<(), String> {
     println!("wall clock for the import command: {:?}", started.elapsed());
     println!("catalog now holds {} photo(s)", library.photo_count().map_err(|e| e.to_string())?);
     println!();
-    println!("Originals were opened read-only. Nothing was moved, renamed or rewritten.");
+    match mode {
+        ImportMode::AddInPlace => {
+            println!("Originals were opened read-only. Nothing was moved, renamed or rewritten.");
+        }
+        ImportMode::Copy | ImportMode::Managed => {
+            println!(
+                "Copies were verified with BLAKE3 checksums. Source originals were left untouched."
+            );
+        }
+        ImportMode::Move => {
+            println!(
+                "Moved {} verified original(s) after BLAKE3 checksum verification and catalog commit.",
+                report.sources_deleted
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_rename(args: &Args) -> Result<(), String> {
+    let template = args
+        .flag(&["template", "rename"])
+        .ok_or_else(|| "missing --template <pattern> (e.g. --template '{date}_{seq:4}')".to_string())?
+        .to_string();
+    let collision_policy = match args.flag(&["on-collision", "collision"]) {
+        Some(p) => CollisionPolicy::parse(p).map_err(|e| e.to_string())?,
+        None => CollisionPolicy::Fail,
+    };
+    let request = BatchRenameRequest {
+        template,
+        context: parse_rename_context(args)?,
+        collision_policy,
+    };
+
+    let mut library = args.open_library()?;
+    let ids: Vec<latent_core::PhotoId> = if args.boolean(&["all"]) {
+        let sort = match args.flag(&["sort"]) {
+            Some("date-desc") => SortOrder::CaptureDateDesc,
+            Some("date-asc") => SortOrder::CaptureDateAsc,
+            Some("import") => SortOrder::ImportOrderAsc,
+            Some("camera") => SortOrder::CameraAsc,
+            _ => SortOrder::FileNameAsc,
+        };
+        library
+            .photos(sort)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|p| p.photo_id)
+            .collect()
+    } else {
+        if args.positional.len() < 2 {
+            return Err("specify one or more photo ids/paths, or pass --all".into());
+        }
+        let mut out = Vec::new();
+        for arg in &args.positional[1..] {
+            out.push(resolve_photo(&library, arg)?.photo_id);
+        }
+        out
+    };
+
+    if ids.is_empty() {
+        println!("No photos matched.");
+        return Ok(());
+    }
+
+    if args.boolean(&["dry-run", "preview"]) {
+        let plan = library
+            .preview_batch_rename(&ids, &request)
+            .map_err(|e| e.to_string())?;
+        for item in &plan.items {
+            match &item.action {
+                PlannedRenameAction::Rename => {
+                    let sc = if item.sidecars.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (+{} sidecar(s))", item.sidecars.len())
+                    };
+                    println!(
+                        "  ~ {} -> {}{sc}",
+                        item.old_path.display(),
+                        item.new_path.display()
+                    );
+                }
+                PlannedRenameAction::Unchanged => {
+                    println!("  = {} (unchanged)", item.old_path.display());
+                }
+                PlannedRenameAction::Missing => {
+                    println!("  ! {} (missing on disk)", item.old_path.display());
+                }
+                PlannedRenameAction::Collision { reason } => {
+                    println!("  ! {} (collision: {reason})", item.old_path.display());
+                }
+            }
+        }
+        println!();
+        println!("{}", plan.summary());
+        println!("Dry run complete. Nothing was renamed.");
+        return Ok(());
+    }
+
+    let report = library
+        .batch_rename(&ids, &request)
+        .map_err(|e| e.to_string())?;
+    for r in &report.renamed {
+        let sc = if r.sidecars_renamed == 0 {
+            String::new()
+        } else {
+            format!(" (+{} sidecar(s))", r.sidecars_renamed)
+        };
+        println!(
+            "  ~ {} -> {}{sc}",
+            r.old_path.display(),
+            r.new_path.display()
+        );
+    }
+    for f in &report.failures {
+        println!("  ! {} ({})", f.path.display(), f.reason);
+    }
+    println!();
+    println!("{}", report.summary());
     Ok(())
 }
 
@@ -1244,8 +1523,9 @@ fn cmd_failures(args: &Args) -> Result<(), String> {
 
 fn cmd_integrity(args: &Args) -> Result<(), String> {
     let library = args.open_library()?;
-    let report = library.catalog().integrity_check().map_err(|e| e.to_string())?;
-    println!("{}", report.summary());
+    let health = library.check_health().map_err(|e| e.to_string())?;
+    println!("{}", health.catalog.summary());
+    println!("{}", health.edit_store.summary());
     println!();
     println!("Applied migrations:");
     for m in library.catalog().applied_migrations().map_err(|e| e.to_string())? {
@@ -1258,11 +1538,180 @@ fn cmd_integrity(args: &Args) -> Result<(), String> {
         );
     }
     println!();
-    if report.is_healthy() {
-        println!("Catalog is healthy.");
+    if health.is_healthy() {
+        println!("Catalog and edit store are healthy.");
         Ok(())
     } else {
-        Err("catalog integrity check reported problems; see above".to_string())
+        Err("integrity check reported problems; see above".to_string())
+    }
+}
+
+fn cmd_backup(args: &Args) -> Result<(), String> {
+    let sub = args
+        .positional
+        .get(1)
+        .map(String::as_str)
+        .unwrap_or("list");
+    let custom_dest = args.flag(&["dest", "dir"]).map(PathBuf::from);
+
+    match sub {
+        "create" | "now" => {
+            let library = args.open_library()?;
+            let rec = library
+                .create_backup(custom_dest.as_deref(), BackupTrigger::Manual)
+                .map_err(|e| e.to_string())?;
+            println!("Created verified backup: {}", rec.path.display());
+            println!(
+                "  id:        {} ({})",
+                rec.manifest.backup_id, rec.manifest.trigger
+            );
+            println!(
+                "  contents:  {} photo(s), {} edit revision(s) (schema v{})",
+                rec.manifest.photo_count,
+                rec.manifest.edit_revision_count,
+                rec.manifest.schema_version
+            );
+            println!(
+                "  size:      {} bytes (catalog {} B + edit store {} B; preview cache excluded)",
+                rec.total_bytes(),
+                rec.manifest.catalog_bytes,
+                rec.manifest.edit_store_bytes
+            );
+            println!("  catalog:   blake3:{}", rec.manifest.catalog_blake3);
+            println!("  edits:     blake3:{}", rec.manifest.edit_store_blake3);
+            Ok(())
+        }
+        "list" | "ls" => {
+            let root = match custom_dest {
+                Some(p) => p,
+                None => default_backup_dir(&args.catalog()),
+            };
+            let records = list_backups(&root).map_err(|e| e.to_string())?;
+            println!("Backups in {}:", root.display());
+            if records.is_empty() {
+                println!("  (none)");
+                return Ok(());
+            }
+            for r in &records {
+                println!(
+                    "  {:<28} {:<11} {:>5} photo(s)  {:>6} rev(s)  {:>8} KB  {}",
+                    r.manifest.backup_id,
+                    r.manifest.trigger,
+                    r.manifest.photo_count,
+                    r.manifest.edit_revision_count,
+                    (r.total_bytes() + 1023) / 1024,
+                    format_unix(r.manifest.created_at_unix),
+                );
+            }
+            Ok(())
+        }
+        "verify" | "check" => {
+            let target = PathBuf::from(args.positional(2)?);
+            let ver = verify_backup(&target).map_err(|e| e.to_string())?;
+            println!("{}", ver.summary());
+            if let Some(ref cat) = ver.catalog_integrity {
+                println!("  catalog:    {}", cat.summary());
+            }
+            if let Some(ref ed) = ver.edit_store_integrity {
+                println!("  edit store: {}", ed.summary());
+            }
+            if ver.is_healthy() {
+                Ok(())
+            } else {
+                for issue in &ver.issues {
+                    println!("  ! {issue}");
+                }
+                Err("backup verification failed".into())
+            }
+        }
+        "restore" => {
+            let target = PathBuf::from(args.positional(2)?);
+            if !args.boolean(&["confirm-restore", "yes"]) {
+                let ver = verify_backup(&target).map_err(|e| e.to_string())?;
+                println!("{}", ver.summary());
+                if !ver.is_healthy() {
+                    return Err("cannot restore an unhealthy backup".into());
+                }
+                return Err(
+                    "restore replaces the live catalog and edit store (after saving a pre-restore \
+                     safety copy); re-run with --confirm-restore to execute"
+                        .into(),
+                );
+            }
+            let catalog_path = args.catalog();
+            let asset_dir = args.assets();
+            let edit_store_path = latent_app::editing::default_edit_store_path(&catalog_path);
+            let report = restore_backup(&target, &catalog_path, &edit_store_path, &asset_dir)
+                .map_err(|e| e.to_string())?;
+            println!("{}", report.summary());
+            println!("  catalog:    {}", report.restored_health.catalog.summary());
+            println!("  edit store: {}", report.restored_health.edit_store.summary());
+            if report.cleared_wal_files > 0 {
+                println!("  cleared {} stale WAL/SHM sidecar file(s)", report.cleared_wal_files);
+            }
+            Ok(())
+        }
+        "auto" => {
+            let mut library = args.open_library()?;
+            match library.maybe_run_auto_backup().map_err(|e| e.to_string())? {
+                Some(rec) => {
+                    println!("Automatic backup created: {}", rec.path.display());
+                    println!(
+                        "  {} photo(s), {} edit revision(s), {} bytes",
+                        rec.manifest.photo_count,
+                        rec.manifest.edit_revision_count,
+                        rec.total_bytes()
+                    );
+                }
+                None => {
+                    println!("No automatic backup needed (disabled, empty catalog, or recent backup exists).");
+                }
+            }
+            Ok(())
+        }
+        "policy" => {
+            let mut library = args.open_library()?;
+            let mut policy = library.backup_policy().map_err(|e| e.to_string())?;
+            let mut changed = false;
+            if let Some(en) = args.flag(&["enabled", "auto"]) {
+                policy.auto_backup_enabled = matches!(en, "true" | "1" | "on" | "yes");
+                changed = true;
+            }
+            if let Some(h) = args.flag(&["interval-hours", "interval"]) {
+                policy.interval_hours = h
+                    .parse::<u32>()
+                    .map_err(|_| format!("interval-hours must be a positive integer, got {h:?}"))?
+                    .clamp(1, 8760);
+                changed = true;
+            }
+            if let Some(r) = args.flag(&["retention", "keep"]) {
+                policy.retention_count = r
+                    .parse::<u32>()
+                    .map_err(|_| format!("retention must be a positive integer, got {r:?}"))?
+                    .clamp(1, 500);
+                changed = true;
+            }
+            if changed {
+                library
+                    .set_backup_policy(&policy)
+                    .map_err(|e| e.to_string())?;
+                println!("Backup policy saved.");
+            }
+            println!(
+                "auto_backup_enabled: {}\ninterval_hours:      {}\nretention_count:     {}\nbackup_dir:          {}",
+                policy.auto_backup_enabled,
+                policy.interval_hours,
+                policy.retention_count,
+                library
+                    .backup_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "(none)".into())
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown backup subcommand {other:?}; expected create, list, verify, restore, auto, or policy"
+        )),
     }
 }
 

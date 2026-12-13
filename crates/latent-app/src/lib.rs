@@ -12,8 +12,10 @@
 #![deny(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod backup;
 pub mod editing;
 pub mod exporting;
+pub mod importing;
 pub mod metadata;
 pub mod prefs;
 pub mod sessions;
@@ -22,7 +24,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use latent_catalog::{Catalog, ImportDecision, ImportLogEntry, ImportMode, PhotoInput, PhotoRecord};
+use latent_catalog::{Catalog, ImportDecision, ImportLogEntry, PhotoInput, PhotoRecord};
 use latent_color::display::DisplayProfile;
 use latent_color::{ExposureMode, RenderIntent};
 use latent_core::error::{Error, Result};
@@ -35,7 +37,16 @@ use latent_render::{
 // Re-exported so that consumers of the application API (the C ABI, the CLI, later sync) can
 // record the same engine identity, order the grid and configure a decode without depending
 // on the catalog or decoder crates directly.
-pub use latent_catalog::{sqlite_version, ImportLogEntry as CatalogImportLogEntry, SortOrder, ENGINE_VERSION};
+pub use latent_catalog::{
+    sqlite_version, ImportLogEntry as CatalogImportLogEntry, ImportMode, SortOrder, ENGINE_VERSION,
+};
+pub use importing::{
+    default_managed_originals_dir, find_sidecars, looks_like_sidecar, BatchRenamePlan,
+    BatchRenameReport, BatchRenameRequest, CollisionPolicy, FolderOrganization, ImportCandidate,
+    ImportCollision, ImportPlan, ImportScan, PlannedImportAction, PlannedImportItem,
+    PlannedRenameAction, PlannedRenameItem, RenameContext, RenameTemplate, RenamedPhoto,
+    SidecarFile, SidecarStyle, TemplateItem, KNOWN_SIDECAR_EXTENSIONS,
+};
 pub use latent_color::display::DisplayPrecision;
 pub use latent_edit::{Crop, EditParams, Field, EDIT_SCHEMA};
 pub use sessions::{
@@ -48,6 +59,11 @@ pub use latent_meta::{
     XmpCulling,
 };
 pub use latent_render::export::{ExportFormat, TiffDepth};
+pub use backup::{
+    cleanup_incomplete_backups, default_backup_dir, list_backups, prune_auto_backups,
+    restore_backup, verify_backup, BackupManifest, BackupPolicy, BackupRecord, BackupTrigger,
+    BackupVerification, HealthReport, RestoreReport, BACKUP_FORMAT_VERSION,
+};
 pub use exporting::ExportReport;
 pub use prefs::Preferences;
 pub use latent_render::{
@@ -79,8 +95,8 @@ pub fn default_asset_dir() -> PathBuf {
     default_data_dir().join("default.previews")
 }
 
-/// How to walk a folder during import.
-#[derive(Clone, Copy, Debug)]
+/// How to walk a folder and handle originals during import.
+#[derive(Clone, Debug)]
 pub struct ImportOptions {
     /// Descend into subdirectories.
     pub recursive: bool,
@@ -107,6 +123,23 @@ pub struct ImportOptions {
     /// quality and box-downsampling. Costs a preview-quality decode per such file at import
     /// time; without it the grid shows a labelled placeholder instead.
     pub render_missing_thumbnails: bool,
+    /// How originals enter the catalog (`AddInPlace` by default).
+    pub mode: ImportMode,
+    /// Destination root folder for `Copy` / `Move`, or custom managed root for `Managed`.
+    /// Must be `None` (or omitted) for `AddInPlace`.
+    pub destination: Option<PathBuf>,
+    /// Subfolder layout inside `destination` for `Copy`, `Move`, and `Managed`.
+    pub folder_organization: FolderOrganization,
+    /// Optional filename template (e.g. `"{date}_{project}_{seq}"`) for `Copy`, `Move`,
+    /// or `Managed`. Extensions and sidecars are always preserved automatically.
+    pub rename_template: Option<String>,
+    /// Context values substituted into `rename_template` and `folder_organization`.
+    pub rename_context: RenameContext,
+    /// How to handle destination filename collisions (`Fail` by default; never overwrites).
+    pub collision_policy: CollisionPolicy,
+    /// Explicit consent required by [`ImportMode::Move`] before any verified source file
+    /// may be deleted. Ignored by all other modes.
+    pub allow_delete_source: bool,
 }
 
 impl Default for ImportOptions {
@@ -118,6 +151,13 @@ impl Default for ImportOptions {
             attempt_unknown_extensions: false,
             verify_decode: false,
             render_missing_thumbnails: true,
+            mode: ImportMode::AddInPlace,
+            destination: None,
+            folder_organization: FolderOrganization::Flat,
+            rename_template: None,
+            rename_context: RenameContext::default(),
+            collision_policy: CollisionPolicy::Fail,
+            allow_delete_source: false,
         }
     }
 }
@@ -134,13 +174,18 @@ pub struct ImportFailure {
 /// The result of an import run.
 #[derive(Clone, Debug, Default)]
 pub struct ImportReport {
+    /// Import mode that ran.
+    pub mode: ImportMode,
     /// Regular files found by the walk (before the extension filter).
     pub visited: usize,
     /// Files newly added to the catalog.
     pub imported: Vec<ImportedPhoto>,
     /// Files already present, by path or by identical content.
     pub duplicates: Vec<DuplicatePhoto>,
-    /// Files that were attempted and rejected at header level, so no catalog row exists.
+    /// Files skipped because the destination (or a sidecar target) collided.
+    pub collisions: Vec<ImportCollision>,
+    /// Files that were attempted and rejected at header level or transfer time, so no
+    /// catalog row exists.
     pub failures: Vec<ImportFailure>,
     /// Files that were catalogued but whose pixel data could not be decoded. The row is
     /// kept — the file does exist — and the reason is reported here and in the import log.
@@ -154,6 +199,11 @@ pub struct ImportReport {
     pub previews_cached: usize,
     /// Previews the file did not have, or Latent cannot display.
     pub previews_unavailable: usize,
+    /// Associated sidecar files copied or moved alongside imported RAWs.
+    pub sidecars_transferred: usize,
+    /// Source RAW files removed after verified copy + catalog commit (only non-zero in
+    /// [`ImportMode::Move`]).
+    pub sources_deleted: usize,
     /// Wall-clock time for the whole run.
     pub elapsed: Duration,
 }
@@ -163,8 +213,13 @@ pub struct ImportReport {
 pub struct ImportedPhoto {
     /// Stable id assigned.
     pub photo_id: PhotoId,
-    /// The original, untouched, where it already was.
+    /// Catalogued path of the photo (equals `source_path` for `AddInPlace`, or the
+    /// destination path for `Copy`, `Move`, and `Managed`).
     pub path: PathBuf,
+    /// Original source path from which this photo was imported.
+    pub source_path: PathBuf,
+    /// Destination paths of any associated sidecars transferred alongside this photo.
+    pub sidecars: Vec<PathBuf>,
     /// Content hash of its bytes.
     pub content_hash: ContentHash,
     /// Byte size.
@@ -188,9 +243,9 @@ pub struct DuplicatePhoto {
 }
 
 impl ImportReport {
-    /// Total files that produced a catalog row, new or existing.
+    /// Total files that produced a catalog row, collision, duplicate, or failure.
     pub fn accounted(&self) -> usize {
-        self.imported.len() + self.duplicates.len() + self.failures.len()
+        self.imported.len() + self.duplicates.len() + self.collisions.len() + self.failures.len()
     }
 
     /// Files catalogued but known to be undecodable, if verification was on.
@@ -201,21 +256,39 @@ impl ImportReport {
     /// Human-readable summary. Every number here is a count of something that really
     /// happened; nothing is estimated.
     pub fn summary(&self) -> String {
+        let mut extra = String::new();
+        if !self.collisions.is_empty() {
+            extra.push_str(&format!("; {} collision(s)", self.collisions.len()));
+        }
+        if self.sidecars_transferred > 0 {
+            extra.push_str(&format!(
+                "; {} sidecar(s) transferred",
+                self.sidecars_transferred
+            ));
+        }
+        if self.sources_deleted > 0 {
+            extra.push_str(&format!(
+                "; {} verified source(s) moved",
+                self.sources_deleted
+            ));
+        }
+        if !self.decode_failures.is_empty() {
+            extra.push_str(&format!(
+                "; {} catalogued but UNDECODABLE",
+                self.decode_failures.len()
+            ));
+        }
         format!(
-            "scanned {} entries: {} imported, {} already catalogued, {} failed, {} skipped as non-RAW; \
-             {} previews cached, {} unavailable{}; elapsed {:?}",
+            "scanned {} entries ({}): {} imported, {} already catalogued, {} failed, {} skipped as non-RAW; \
+             {} previews cached, {} unavailable{extra}; elapsed {:?}",
             self.visited,
+            self.mode.label(),
             self.imported.len(),
             self.duplicates.len(),
             self.failures.len(),
             self.skipped_not_raw,
             self.previews_cached,
             self.previews_unavailable,
-            if self.decode_failures.is_empty() {
-                String::new()
-            } else {
-                format!("; {} catalogued but UNDECODABLE", self.decode_failures.len())
-            },
             self.elapsed,
         )
     }
@@ -233,6 +306,12 @@ impl ImportReport {
             out.push(ImportOutcome::Duplicate {
                 photo_id: d.photo_id.to_hex(),
                 path: d.path.display().to_string(),
+            });
+        }
+        for c in &self.collisions {
+            out.push(ImportOutcome::Failed {
+                path: c.source_path.display().to_string(),
+                reason: c.reason.clone(),
             });
         }
         for f in self
@@ -604,7 +683,7 @@ impl Library {
             detail: e.to_string(),
         })?;
 
-        let mut capture_opts = *options;
+        let mut capture_opts = options.clone();
         capture_opts.recursive = false;
 
         // Importing the Capture folder itself: just catalogue what is already there.
@@ -649,8 +728,30 @@ impl Library {
 
     /// Replace the display profile, e.g. when the user moves the window to another monitor.
     pub fn set_display_icc(&mut self, icc: Vec<u8>) -> Result<()> {
-        self.display = DisplayProfile::from_display_icc(icc)?;
+        self.set_display_profile(Some(icc))
+    }
+
+    /// Replace the display profile (`Some(icc)` for a real monitor profile, or `None` for
+    /// the labelled sRGB fallback when a monitor provides no ICC profile).
+    ///
+    /// If `Some(icc)` fails validation, the existing display profile is left untouched.
+    pub fn set_display_profile(&mut self, icc: Option<Vec<u8>>) -> Result<()> {
+        let next = match icc {
+            Some(bytes) if !bytes.is_empty() => DisplayProfile::from_display_icc(bytes)?,
+            _ => DisplayProfile::srgb_fallback(),
+        };
+        self.display = next;
         Ok(())
+    }
+
+    /// True when renders currently target the sRGB fallback rather than a real monitor ICC.
+    pub fn display_profile_is_fallback(&self) -> bool {
+        self.display.is_fallback()
+    }
+
+    /// BLAKE3 fingerprint of the active display ICC bytes, or `None` for the sRGB fallback.
+    pub fn display_profile_fingerprint(&self) -> Option<String> {
+        self.display.fingerprint()
     }
 
     /// Engine version recorded with everything this library writes.
@@ -694,8 +795,15 @@ impl Library {
         self.catalog.recent_imports(limit)
     }
 
-    /// Import every RAW file under `dir`. Add-in-place only: originals are read, never
-    /// written, moved or renamed.
+    /// Import every RAW file under `dir` according to `options.mode`.
+    ///
+    /// - [`ImportMode::AddInPlace`] (default): originals are opened read-only and never
+    ///   moved, renamed, or rewritten.
+    /// - [`ImportMode::Copy`] / [`ImportMode::Managed`]: originals and associated sidecars
+    ///   are copied with full BLAKE3 verification into the organised destination without
+    ///   modifying the source or overwriting any existing file.
+    /// - [`ImportMode::Move`]: requires `options.allow_delete_source == true`; deletes each
+    ///   source RAW and its sidecars only after verified copy and catalog commit succeed.
     ///
     /// A per-file failure does not abort the run — it is recorded and reported, because a
     /// single damaged card must not stop the rest of the import (spec section 4).
@@ -703,49 +811,66 @@ impl Library {
         if !dir.is_dir() {
             return Err(Error::io(dir, "not a directory"));
         }
+        importing::validate_import_options(options, /*require_move_consent=*/ true)?;
+
         let started = Instant::now();
-        let mut report = ImportReport::default();
+        let mut report = ImportReport {
+            mode: options.mode,
+            ..Default::default()
+        };
         self.pending_decode_failures.clear();
         self.pending_preview_failures.clear();
 
-        let mut files = Vec::new();
-        collect_files(dir, options, &mut files)?;
-        files.sort();
-        report.visited = files.len();
+        if options.mode == ImportMode::AddInPlace {
+            let mut files = Vec::new();
+            collect_files(dir, options, &mut files)?;
+            files.sort();
+            report.visited = files.len();
 
-        for path in &files {
-            if !options.attempt_unknown_extensions && !looks_like_raw(path) {
-                report.skipped_not_raw += 1;
-                continue;
-            }
-            match self.import_file(path, options) {
-                Ok(outcome) => match outcome {
-                    ImportOutcome::Imported { photo_id, .. } => {
-                        let parsed = PhotoId::parse(&photo_id).expect("id we just produced");
-                        report.imported.push(self.describe_imported(&parsed, path)?);
-                    }
-                    ImportOutcome::Duplicate { photo_id, path: existing } => {
-                        let parsed = PhotoId::parse(&photo_id).expect("id from the catalog");
-                        report.duplicates.push(DuplicatePhoto {
-                            path: path.clone(),
-                            photo_id: parsed,
-                            same_content_different_path: path.as_path() != Path::new(&existing),
-                        });
-                    }
-                    ImportOutcome::Failed { reason, .. } => {
+            for path in &files {
+                if !options.attempt_unknown_extensions && !looks_like_raw(path) {
+                    report.skipped_not_raw += 1;
+                    continue;
+                }
+                match self.import_file(path, options) {
+                    Ok(outcome) => match outcome {
+                        ImportOutcome::Imported { photo_id, .. } => {
+                            let parsed = PhotoId::parse(&photo_id).expect("id we just produced");
+                            report.imported.push(self.describe_imported(
+                                &parsed,
+                                path,
+                                path,
+                                Vec::new(),
+                            )?);
+                        }
+                        ImportOutcome::Duplicate {
+                            photo_id,
+                            path: existing,
+                        } => {
+                            let parsed = PhotoId::parse(&photo_id).expect("id from the catalog");
+                            report.duplicates.push(DuplicatePhoto {
+                                path: path.clone(),
+                                photo_id: parsed,
+                                same_content_different_path: path.as_path() != Path::new(&existing),
+                            });
+                        }
+                        ImportOutcome::Failed { reason, .. } => {
+                            report.failures.push(ImportFailure {
+                                path: path.clone(),
+                                reason,
+                            });
+                        }
+                    },
+                    Err(e) => {
                         report.failures.push(ImportFailure {
                             path: path.clone(),
-                            reason,
+                            reason: e.to_string(),
                         });
                     }
-                },
-                Err(e) => {
-                    report.failures.push(ImportFailure {
-                        path: path.clone(),
-                        reason: e.to_string(),
-                    });
                 }
             }
+        } else {
+            self.execute_transfer_import(dir, options, &mut report)?;
         }
 
         report.decode_failures = std::mem::take(&mut self.pending_decode_failures);
@@ -762,6 +887,272 @@ impl Library {
         Ok(report)
     }
 
+    /// Execute a Copy, Move, or Managed import using the validated plan.
+    fn execute_transfer_import(
+        &mut self,
+        dir: &Path,
+        options: &ImportOptions,
+        report: &mut ImportReport,
+    ) -> Result<()> {
+        let scan = self.scan_import_folder(dir, options, /*compute_hashes=*/ true)?;
+        let plan = self.plan_import_from_scan(&scan, options)?;
+        report.visited = scan.visited;
+        report.skipped_not_raw = scan.skipped_not_raw;
+
+        let mut cand_by_source: std::collections::HashMap<&Path, &ImportCandidate> =
+            std::collections::HashMap::with_capacity(scan.candidates.len());
+        for cand in &scan.candidates {
+            cand_by_source.insert(cand.source_path.as_path(), cand);
+        }
+        let mut imported_by_dest: std::collections::HashMap<PathBuf, PhotoId> =
+            std::collections::HashMap::new();
+
+        for item in plan.items {
+            match item.action {
+                PlannedImportAction::Failure { reason } => {
+                    let _ = self.catalog.log_import_failure(&item.source_path, &reason);
+                    report.failures.push(ImportFailure {
+                        path: item.source_path,
+                        reason,
+                    });
+                }
+                PlannedImportAction::DuplicatePath { existing_photo_id } => {
+                    report.duplicates.push(DuplicatePhoto {
+                        path: item.source_path,
+                        photo_id: existing_photo_id,
+                        same_content_different_path: false,
+                    });
+                }
+                PlannedImportAction::DuplicateContent {
+                    existing_photo_id,
+                    existing_path,
+                } => {
+                    let photo_id = existing_photo_id
+                        .or_else(|| imported_by_dest.get(&existing_path).copied())
+                        .or_else(|| {
+                            self.catalog
+                                .photo_by_path(&existing_path)
+                                .ok()
+                                .flatten()
+                                .map(|r| r.photo_id)
+                        });
+                    if let Some(id) = photo_id {
+                        report.duplicates.push(DuplicatePhoto {
+                            path: item.source_path,
+                            photo_id: id,
+                            same_content_different_path: true,
+                        });
+                    } else {
+                        // Earlier identical file in the same batch failed or collided; skip
+                        // without copying or deleting source.
+                        let reason = format!(
+                            "duplicate content of {} (which was not imported)",
+                            existing_path.display()
+                        );
+                        let _ = self.catalog.log_import_failure(&item.source_path, &reason);
+                        report.failures.push(ImportFailure {
+                            path: item.source_path,
+                            reason,
+                        });
+                    }
+                }
+                PlannedImportAction::Collision { reason } => {
+                    let _ = self.catalog.log_import_failure(&item.source_path, &reason);
+                    report.collisions.push(ImportCollision {
+                        source_path: item.source_path,
+                        destination_path: item.destination_path,
+                        reason,
+                    });
+                }
+                PlannedImportAction::Import => {
+                    let Some(cand) = cand_by_source.get(item.source_path.as_path()) else {
+                        continue;
+                    };
+                    let hash = cand
+                        .content_hash
+                        .as_ref()
+                        .expect("transfer scan always computes hashes");
+
+                    // Step 1: Verified copy of RAW + every sidecar.
+                    let created_sidecars = match importing::transfer_photo_and_sidecars(
+                        &item.source_path,
+                        &item.destination_path,
+                        hash,
+                        cand.file_size,
+                        &item.sidecars,
+                    ) {
+                        Ok(sc) => sc,
+                        Err(e) => {
+                            let reason = e.to_string();
+                            let _ = self.catalog.log_import_failure(&item.source_path, &reason);
+                            report.failures.push(ImportFailure {
+                                path: item.source_path,
+                                reason,
+                            });
+                            continue;
+                        }
+                    };
+
+                    // Step 2: Insert the destination path into the catalog.
+                    let dest_meta = fs::metadata(&item.destination_path);
+                    let dest_mtime = dest_meta
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .or(cand.file_mtime_unix);
+                    let cam_xyz = format_camera_matrix(&cand.file_info.cam_xyz);
+                    let input = PhotoInput {
+                        path: &item.destination_path,
+                        file_size: cand.file_size,
+                        file_mtime_unix: dest_mtime,
+                        import_mode: options.mode,
+                        content_hash: hash,
+                        metadata: &cand.metadata,
+                        data_maximum: cand.file_info.data_maximum,
+                        raw_count: cand.file_info.raw_count,
+                        is_foveon: cand.file_info.is_foveon,
+                        cam_xyz,
+                        engine_version: ENGINE_VERSION,
+                    };
+
+                    match self.catalog.insert_photo(&input) {
+                        Ok(ImportDecision::Inserted(id)) => {
+                            imported_by_dest.insert(item.destination_path.clone(), id);
+                            report.sidecars_transferred += created_sidecars.len();
+
+                            // Step 3 (Move only): delete verified source files ONLY after
+                            // verified copy AND catalog commit both succeeded.
+                            if options.mode == ImportMode::Move && options.allow_delete_source {
+                                match fs::remove_file(&item.source_path) {
+                                    Ok(()) => {
+                                        report.sources_deleted += 1;
+                                        for (sc_src, _) in &item.sidecars {
+                                            if let Err(e) = fs::remove_file(sc_src) {
+                                                let reason = format!(
+                                                    "copied and catalogued, but could not delete \
+                                                     source sidecar {}: {e}",
+                                                    sc_src.display()
+                                                );
+                                                let _ = self
+                                                    .catalog
+                                                    .log_import_failure(sc_src, &reason);
+                                                report.failures.push(ImportFailure {
+                                                    path: sc_src.clone(),
+                                                    reason,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let reason = format!(
+                                            "verified copy succeeded and was catalogued at {}, \
+                                             but source could not be removed: {e}",
+                                            item.destination_path.display()
+                                        );
+                                        let _ = self
+                                            .catalog
+                                            .log_import_failure(&item.source_path, &reason);
+                                        report.failures.push(ImportFailure {
+                                            path: item.source_path.clone(),
+                                            reason,
+                                        });
+                                    }
+                                }
+                            }
+
+                            let _ = self.post_insert_hooks(&id, &item.destination_path, options);
+                            report.imported.push(self.describe_imported(
+                                &id,
+                                &item.destination_path,
+                                &item.source_path,
+                                created_sidecars,
+                            )?);
+                        }
+                        Ok(ImportDecision::DuplicateContent { photo_id, .. }) => {
+                            // Remove the newly copied files so we never leave uncatalogued
+                            // duplicates behind; source stays untouched.
+                            for sc in &created_sidecars {
+                                let _ = fs::remove_file(sc);
+                            }
+                            let _ = fs::remove_file(&item.destination_path);
+                            report.duplicates.push(DuplicatePhoto {
+                                path: item.source_path,
+                                photo_id,
+                                same_content_different_path: true,
+                            });
+                        }
+                        Ok(ImportDecision::DuplicatePath { photo_id }) => {
+                            for sc in &created_sidecars {
+                                let _ = fs::remove_file(sc);
+                            }
+                            let _ = fs::remove_file(&item.destination_path);
+                            report.duplicates.push(DuplicatePhoto {
+                                path: item.source_path,
+                                photo_id,
+                                same_content_different_path: false,
+                            });
+                        }
+                        Err(e) => {
+                            // Catalog insert failed: clean up destination copy and leave
+                            // source completely untouched!
+                            for sc in &created_sidecars {
+                                let _ = fs::remove_file(sc);
+                            }
+                            let _ = fs::remove_file(&item.destination_path);
+                            let reason = e.to_string();
+                            let _ = self.catalog.log_import_failure(&item.source_path, &reason);
+                            report.failures.push(ImportFailure {
+                                path: item.source_path,
+                                reason,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn post_insert_hooks(&mut self, id: &PhotoId, path: &Path, options: &ImportOptions) -> Result<()> {
+        self.ingest_source_metadata(id, path)?;
+        if options.extract_previews {
+            match self.cache_preview(id, path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if options.render_missing_thumbnails {
+                        if let Err(e) = self.cache_render_thumbnail(id, path) {
+                            self.pending_preview_failures.push(ImportFailure {
+                                path: path.to_path_buf(),
+                                reason: format!("could not generate a render thumbnail: {e}"),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.pending_preview_failures.push(ImportFailure {
+                        path: path.to_path_buf(),
+                        reason: e.to_string(),
+                    });
+                }
+            }
+        }
+        if options.verify_decode {
+            if let Err(e) = latent_render::decode_to_working_space(
+                path,
+                &latent_render::DecodeOptions::preview(),
+            ) {
+                let reason = e.to_string();
+                let _ = self.catalog.log_import_failure(path, &reason);
+                self.pending_decode_failures.push(ImportFailure {
+                    path: path.to_path_buf(),
+                    reason,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn count_previews(&self, imported: &[ImportedPhoto]) -> usize {
         imported
             .iter()
@@ -773,7 +1164,13 @@ impl Library {
         self.catalog.preview(id).map(|p| p.is_some()).unwrap_or(false)
     }
 
-    fn describe_imported(&self, id: &PhotoId, path: &Path) -> Result<ImportedPhoto> {
+    fn describe_imported(
+        &self,
+        id: &PhotoId,
+        path: &Path,
+        source_path: &Path,
+        sidecars: Vec<PathBuf>,
+    ) -> Result<ImportedPhoto> {
         let record = self
             .catalog
             .photo(id)?
@@ -782,6 +1179,8 @@ impl Library {
         Ok(ImportedPhoto {
             photo_id: *id,
             path: path.to_path_buf(),
+            source_path: source_path.to_path_buf(),
+            sidecars,
             content_hash: hash,
             file_size: record.file_size,
             camera: record.metadata.camera(),
@@ -789,7 +1188,7 @@ impl Library {
         })
     }
 
-    /// Import a single file. Public because the CLI and the tests drive it directly.
+    /// Import a single file in place. Public because the CLI and the tests drive it directly.
     pub fn import_file(&mut self, path: &Path, options: &ImportOptions) -> Result<ImportOutcome> {
         // Identify before hashing: identification reads a few kilobytes of headers, while
         // hashing reads the whole file. Doing it in this order means a folder full of
@@ -835,46 +1234,7 @@ impl Library {
 
         match self.catalog.insert_photo(&input)? {
             ImportDecision::Inserted(id) => {
-                // Read full EXIF/GPS/IPTC/XMP and any companion .xmp sidecar (P2-10).
-                self.ingest_source_metadata(&id, path)?;
-                if options.extract_previews {
-                    match self.cache_preview(&id, path) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            // No embedded preview. Generate a real Latent render thumbnail
-                            // instead, labelled as such, so the grid shows the photograph
-                            // rather than a placeholder (backlog P2-1). A file whose preview
-                            // exists but cannot be displayed is reported separately.
-                            if options.render_missing_thumbnails {
-                                if let Err(e) = self.cache_render_thumbnail(&id, path) {
-                                    self.pending_preview_failures.push(ImportFailure {
-                                        path: path.to_path_buf(),
-                                        reason: format!("could not generate a render thumbnail: {e}"),
-                                    });
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            self.pending_preview_failures.push(ImportFailure {
-                                path: path.to_path_buf(),
-                                reason: e.to_string(),
-                            });
-                        }
-                    }
-                }
-                if options.verify_decode {
-                    if let Err(e) = latent_render::decode_to_working_space(
-                        path,
-                        &latent_render::DecodeOptions::preview(),
-                    ) {
-                        let reason = e.to_string();
-                        let _ = self.catalog.log_import_failure(path, &reason);
-                        self.pending_decode_failures.push(ImportFailure {
-                            path: path.to_path_buf(),
-                            reason,
-                        });
-                    }
-                }
+                self.post_insert_hooks(&id, path, options)?;
                 Ok(ImportOutcome::Imported {
                     photo_id: id.to_hex(),
                     path: path.display().to_string(),
@@ -1123,7 +1483,8 @@ impl Library {
     /// Everything a diagnostics panel or a bug report needs, without any file paths or
     /// personal metadata beyond what the caller already has.
     pub fn diagnostics(&self) -> Result<String> {
-        let integrity = self.catalog.integrity_check()?;
+        let health = self.check_health()?;
+        let integrity = &health.catalog;
         let prefs = prefs::Preferences::load(self)?;
         let cache = self.catalog.cache_stats()?;
         let (major, minor) = latent_color::lcms_version();
@@ -1140,7 +1501,8 @@ impl Library {
              schema version: {schema}\n\
              preferences: {prefs}\n\
              preview cache: {cache}\n\
-             {integrity}\n",
+             {integrity}\n\
+             {edit_health}\n",
             edit_store = self.edit_store_path.display(),
             engine = ENGINE_VERSION,
             decoder = decoder_summary(),
@@ -1158,6 +1520,7 @@ impl Library {
             prefs = prefs.describe(),
             cache = cache.summary(),
             integrity = integrity.summary(),
+            edit_health = health.edit_store.summary(),
         ))
     }
 
@@ -1204,7 +1567,7 @@ fn thumbnail_dimensions(image: &latent_core::image::ImageRgb8, max_edge: u32) ->
 ///
 /// Symlinks are not followed, so a link pointing outside the folder — or at a network
 /// mount — cannot pull files into an import the user did not choose.
-fn collect_files(dir: &Path, options: &ImportOptions, out: &mut Vec<PathBuf>) -> Result<()> {
+pub(crate) fn collect_files(dir: &Path, options: &ImportOptions, out: &mut Vec<PathBuf>) -> Result<()> {
     let entries = fs::read_dir(dir).map_err(|e| Error::io(dir, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| Error::io(dir, e))?;
@@ -1742,5 +2105,61 @@ mod tests {
     fn the_camera_matrix_formatter_handles_zeros() {
         let m = [[0.0f32; 3]; 4];
         assert_eq!(format_camera_matrix(&m).split(' ').count(), 12);
+    }
+
+    #[test]
+    fn switching_display_profiles_updates_renders_and_rejects_corrupt_icc() {
+        let mut t = TempLibrary::new("display-switch");
+        let photos = t.photos_dir();
+        let path = photos.join("patches.dng");
+        let spec = FixtureSpec {
+            width: 32,
+            height: 24,
+            cfa: Cfa::Grbg,
+            pattern: Pattern::PrimaryPatches { max: 14000 },
+            white_level: 16383,
+            ..Default::default()
+        };
+        latent_dng_fixture::write_dng(&path, &spec).unwrap();
+        let imp = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        let id = imp.imported[0].photo_id;
+
+        assert!(t.library.display_profile_is_fallback());
+        let r_srgb = t.library.render(&id, &RenderRequest::preview()).unwrap();
+
+        // Switch to Display P3.
+        let p3 = latent_color::cms::display_p3_profile_bytes().unwrap();
+        t.library.set_display_profile(Some(p3)).unwrap();
+        assert!(!t.library.display_profile_is_fallback());
+        assert!(t.library.display_profile_label().contains("Display P3"));
+        assert!(t.library.diagnostics().unwrap().contains("Display P3"));
+        let p3_fp = t.library.display_profile_fingerprint().unwrap();
+        let r_p3 = t.library.render(&id, &RenderRequest::preview()).unwrap();
+        assert_ne!(
+            r_srgb.image.data(),
+            r_p3.image.data(),
+            "Display P3 monitor must produce distinct pixel values from sRGB"
+        );
+
+        // Corrupt bytes must fail and preserve the currently active Display P3 profile.
+        assert!(t.library.set_display_profile(Some(vec![0x55; 256])).is_err());
+        assert_eq!(t.library.display_profile_fingerprint().as_deref(), Some(p3_fp.as_str()));
+
+        // Switch to Adobe RGB (1998).
+        let adobe = latent_color::cms::adobe_rgb_profile_bytes().unwrap();
+        t.library.set_display_profile(Some(adobe)).unwrap();
+        assert!(t.library.display_profile_label().contains("Adobe RGB"));
+        let r_adobe = t.library.render(&id, &RenderRequest::preview()).unwrap();
+        assert_ne!(r_p3.image.data(), r_adobe.image.data());
+
+        // Switching to None returns cleanly to the labelled sRGB fallback.
+        t.library.set_display_profile(None).unwrap();
+        assert!(t.library.display_profile_is_fallback());
+        assert!(t.library.display_profile_label().contains("fallback"));
+        let r_back = t.library.render(&id, &RenderRequest::preview()).unwrap();
+        assert_eq!(r_srgb.image.data(), r_back.image.data());
     }
 }

@@ -37,6 +37,24 @@ mod ffi {
             err: *mut c_char,
             err_len: usize,
         ) -> *mut c_void;
+        pub fn latent_cms_display_p3_icc_from_curve(
+            curve16: *const u16,
+            entries: u32,
+            out_len: *mut usize,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> *mut c_void;
+        pub fn latent_cms_adobe_rgb_icc(
+            out_len: *mut usize,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> *mut c_void;
+        pub fn latent_cms_validate_rgb_profile(
+            icc: *const c_void,
+            icc_len: usize,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> i32;
         pub fn latent_cms_acescg_display_referred_icc_from_curve(
             curve16: *const u16,
             entries: u32,
@@ -175,6 +193,26 @@ impl IccProfile {
             description,
             source,
         })
+    }
+
+    /// Verify through Little CMS that these bytes form a readable RGB ICC profile.
+    pub fn validate_rgb(&self) -> Result<()> {
+        let mut err = [0i8; ERR_BUF];
+        let valid = unsafe {
+            ffi::latent_cms_validate_rgb_profile(
+                self.icc.as_ptr().cast::<c_void>(),
+                self.icc.len(),
+                err.as_mut_ptr(),
+                ERR_BUF,
+            )
+        };
+        if valid == 0 {
+            return Err(Error::InvalidArgument(format!(
+                "invalid RGB ICC profile: {}",
+                c_str(&err)
+            )));
+        }
+        Ok(())
     }
 
     /// The raw ICC bytes.
@@ -319,6 +357,66 @@ pub fn srgb_profile_bytes() -> Result<Vec<u8>> {
         let ptr = unsafe { ffi::latent_cms_srgb_icc(&mut len, err.as_mut_ptr(), ERR_BUF) };
         if ptr.is_null() {
             return Err(Error::engine("build sRGB ICC profile for export", c_str(&err)));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
+        unsafe { ffi::latent_cms_free(ptr) };
+        Ok(bytes)
+    }
+    let icc = CACHE.get_or_init(|| build().unwrap_or_default());
+    if icc.is_empty() {
+        return build();
+    }
+    Ok(icc.clone())
+}
+
+/// Bytes of a standard Display P3 ICC profile (D65, P3 primaries, sRGB TRC).
+pub fn display_p3_profile_bytes() -> Result<Vec<u8>> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+    const TRC_ENTRIES: usize = 4096;
+    fn build() -> Result<Vec<u8>> {
+        let curve: Vec<u16> = (0..TRC_ENTRIES)
+            .map(|i| {
+                let device = i as f32 / (TRC_ENTRIES - 1) as f32;
+                let linear = crate::spaces::srgb_eotf(device);
+                (linear * 65535.0).round().clamp(0.0, 65535.0) as u16
+            })
+            .collect();
+        let mut len: usize = 0;
+        let mut err = [0i8; ERR_BUF];
+        let ptr = unsafe {
+            ffi::latent_cms_display_p3_icc_from_curve(
+                curve.as_ptr(),
+                TRC_ENTRIES as u32,
+                &mut len,
+                err.as_mut_ptr(),
+                ERR_BUF,
+            )
+        };
+        if ptr.is_null() {
+            return Err(Error::engine("build Display P3 ICC profile", c_str(&err)));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
+        unsafe { ffi::latent_cms_free(ptr) };
+        Ok(bytes)
+    }
+    let icc = CACHE.get_or_init(|| build().unwrap_or_default());
+    if icc.is_empty() {
+        return build();
+    }
+    Ok(icc.clone())
+}
+
+/// Bytes of a standard Adobe RGB (1998) ICC profile (D65, Adobe RGB primaries, gamma 563/256).
+pub fn adobe_rgb_profile_bytes() -> Result<Vec<u8>> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+    fn build() -> Result<Vec<u8>> {
+        let mut len: usize = 0;
+        let mut err = [0i8; ERR_BUF];
+        let ptr = unsafe { ffi::latent_cms_adobe_rgb_icc(&mut len, err.as_mut_ptr(), ERR_BUF) };
+        if ptr.is_null() {
+            return Err(Error::engine("build Adobe RGB ICC profile", c_str(&err)));
         }
         let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
         unsafe { ffi::latent_cms_free(ptr) };

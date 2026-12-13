@@ -58,9 +58,23 @@ look changes and the remaining open items.
 ### P2-5 Tile-based, GPU-accelerated rendering with bounded caches — done
 Shipped: `latent-gpu` crate with wgpu compute shaders implementing the full ACES 1.3.1 display transform (RRT.a1.0.3 + ODT.Academy.RGBmonitor_100nits_dim.a1.0.3). Tile-based processing (2M pixels per tile) works within GPU buffer limits (128MB) and dispatch workgroup limits (65535). Integrated into `latent-render` via `RenderMode` enum and `--gpu` CLI flag. Automatic fallback to CPU if GPU initialization fails. Performance on 44.3 MP files: CPU 4.2s tone+lcms, GPU 4.5s (currently slower due to tile overhead and CPU-GPU transfer; EditKernel still on CPU). Memory: CPU 1.66GB RSS, GPU 2.78GB RSS. Infrastructure complete; future optimization: move EditKernel to GPU, optimize WGSL shaders, reduce tile overhead.
 
-### P2-6 Per-monitor display profiles
-Spec §5, §8. Re-read the ICC profile when the window moves between displays; calibrated
-wide-gamut display support. Phase 1 reads the main screen once at startup.
+### P2-6 Per-monitor display profiles — done
+Shipped: `DisplayProfile.mm` reads the ICC profile, display ID, localized monitor name, and
+wide-gamut capability (`NSDisplayGamutP3`) for the specific `NSScreen` hosting the window
+(with per-display `CGDisplayCopyColorSpace(displayId)` fallback rather than hardcoding
+`CGMainDisplayID()`), synchronises `NSWindow.colorSpace` to that screen's native colour
+space so Little CMS's monitor-profiled pixels pass to the panel without sRGB clamping or
+double profiling, and observes `NSWindowDidChangeScreenNotification`,
+`NSWindowDidChangeScreenProfileNotification`, and
+`NSApplicationDidChangeScreenParametersNotification` (alongside Qt's `QWindow::screenChanged`).
+Moving the window between monitors or changing a display's calibrated ICC profile live
+debounces and updates `Library::set_display_profile` via `latent_library_set_display_icc`,
+refreshes status/diagnostics/render reports, and automatically re-renders the active photo
+against the new monitor's profile. `DisplayProfile::from_display_icc` eagerly validates
+RGB ICC profiles via Little CMS (leaving the active profile intact on corrupt bytes),
+`latent-color` adds Display P3 and Adobe RGB (1998) profile builders + wide-gamut transform
+tests, and `latent-render`'s GPU path now also runs the Little CMS display-profile transform
+so both CPU and GPU renders honour wide-gamut and per-monitor ICC profiles.
 
 ### P2-7 Performance preferences and diagnostics panel — partially done (phase 2)
 Shipped: preferences persisted in the catalog (memory budget, thumbnail edge and quality,
@@ -70,10 +84,28 @@ exists from phase 1 and now includes preferences and cache state. Remaining: the
 is stored and reported but only enforced once the bounded cache lands (P2-5), and disk-cache
 limits plus background concurrency limits are still missing.
 
-### P2-8 Import modes beyond add-in-place
-Spec §7. Copy to a chosen folder/drive/NAS, move (with explicit consent and a verified copy
-before deleting the source), app-managed organisation, rename templates with live preview,
-duplicate and collision detection, batch renaming after import.
+### P2-8 Import modes beyond add-in-place — done
+Shipped: `ImportMode` now supports `AddInPlace` (default), `Copy`, `Move`, and `Managed`
+(app-managed originals organised by date `YYYY/YYYY-MM-DD` or `YYYY/MM`, project,
+date+project, preserved source subfolders, flat, or custom `{token}` folder templates with
+path-traversal protection). `latent-app::importing` adds validated `{token}` rename templates
+(`{orig}`, `{custom}`, `{date}`, `{date_iso}`, `{year}`, `{month}`, `{day}`, `{time}`,
+`{hour}`, `{minute}`, `{second}`, `{client}`, `{project}`, `{session}`, `{camera}`,
+`{model}`, `{make}`, `{seq}`, `{seq:N}`) with automatic extension preservation, sidecar
+discovery and co-transfer (`.xmp`, `.dop`, `.pp3`, `.cos`, `.aae`, `.thm`, `.arp`, `.on1`,
+`.nksc` in both `stem.ext` and `filename.ext` forms), pre-copy duplicate detection by path
+and BLAKE3 content hash, and non-overwriting collision policies (`Fail` default, `AutoSuffix`
+opt-in). Every copy/move writes to a sibling temporary file, re-reads the destination from
+disk to verify its BLAKE3 hash and byte length, places without overwriting, and commits to
+SQLite; `Move` additionally requires explicit consent (`allow_delete_source = true` /
+`--confirm-delete-source` / UI consent + confirmation) and removes source RAWs and sidecars
+only after verified copy and catalog commit succeed. Post-import batch renaming
+(`preview_batch_rename`, `batch_rename`, `latent rename`) uses two-phase filesystem and
+transactional SQLite updates so overlapping sequence shifts and swaps succeed cleanly while
+preserving `photo_id`, edits, previews, ratings, labels, and keywords. Exposed across
+`latent-cli` (`latent import --mode/--dest/--org/--rename/--dry-run`, `latent rename`),
+`latent-capi` (ABI v3 with cached `ImportScan` live preview), and the Qt desktop shell
+(`ImportDialog` with live preview table, multi-select grid, and `BatchRenameDialog`).
 
 ### P2-9 Culling and library management — done
 Shipped: schema migration v4 adds `rating` (0-5 stars), `color_label` (0-5 colors), `pick_flag` (-1/0/1) to the photos table, plus `keywords` and `photo_keywords` tables for many-to-many tag relationships. The Rust API exposes `set_rating`, `set_color_label`, `set_pick_flag`, `add_keyword`, `remove_keyword`, and `keywords` methods on both `Catalog` and `Library`. The C API adds corresponding functions (`latent_library_set_rating`, etc.) and extends `LatentPhotoSummary` with the new fields. The desktop UI displays stars (★), color labels, and pick/reject indicators in the grid, with keyboard shortcuts: 0-5 for stars, 6-9 for colors, P/X/U for pick/reject/unflag. Phase 4 adds a filter bar with sort dropdown (capture date, file name, import order, camera, rating, label), rating filter (≥N stars), color label filter, and "hide rejected" checkbox. `PhotoFilter` struct and `photos_filtered()` method support combined AND filters with keyword OR matching. Phase 5 adds text search across filename, camera model, and keywords (case-insensitive substring matching). Phase 6 adds smart collections: schema migration v5 adds `collections` table with filter criteria stored as JSON; Rust/C API for CRUD operations on collections; collections can be created, edited, deleted, and their photos retrieved. Phase 7 adds advanced features: duplicate detection (`find_duplicates()` groups photos by content_hash), missing-file relinking (`relink_photo()` updates file_path with conflict detection), and external-drive reconnect handling (already supported via `online`/`offline` status and `refresh_availability()`).
@@ -92,9 +124,19 @@ toggle. Covered by `latent-meta` unit tests and `latent-app`/`latent-capi` integ
 Remaining deliberately deferred: Lightroom catalog migration; writing metadata back into
 originals; mobile editing of IPTC over sync.
 
-### P2-11 Catalog backups and restore
-Spec §7. Automatic consistent backups, integrity checks (the `integrity_check` plumbing exists),
-crash recovery and restore tests.
+### P2-11 Catalog backups and restore — done
+Shipped: consistent catalog + edit-store backups as self-contained directories (`catalog.latent`
+via `VACUUM INTO`, `sync.sqlite`, `manifest.json` with BLAKE3 checksums). Disposable preview
+caches and original RAWs are excluded (spec §7). Crash-safe staging under
+`.latent-backup-tmp-*` publishes only after SQLite integrity checks and checksumming; restore
+refuses unhealthy backups, creates a `pre-restore` safety snapshot, clears stale `-wal`/`-shm`
+sidecars, and verifies restored DBs. Automatic backup policy (enable/interval/retention) is
+persisted in catalog preferences with pruning of oldest auto backups; incomplete staging
+directories are cleaned on open. Exposed via `latent-app` (`backup` module), CLI
+(`latent backup create|list|verify|restore|auto|policy`, `latent integrity`), C ABI, and Qt
+(**File → Catalog Backups & Restore…** with health check, policy controls, verify, and restore).
+Covered by `backup_and_restore` integration tests (round-trip metadata/edits, tamper detection,
+corrupt-DB recovery, auto policy + retention).
 
 ### P2-12 Embedded-preview extraction coverage — done (phase 2 validation)
 Shipped: `latent-dng-fixture` can write a second IFD carrying a synthetic embedded JPEG preview

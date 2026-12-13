@@ -53,6 +53,7 @@ add_executable(Latent MACOSX_BUNDLE
     src/main.cpp
     src/EditPanel.cpp
     src/MetadataPanel.cpp
+    src/ImportDialogs.cpp
     src/LatentCore.cpp
     src/MainWindow.cpp
     src/PhotoListModel.cpp

@@ -807,4 +807,89 @@ impl ServerStore {
     pub fn applied_op_count(&self) -> Result<i64> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM applied_ops", [], |r| r.get(0))?)
     }
+
+    /// Write a transactionally consistent, self-contained SQLite snapshot of the edit store
+    /// to `dest` using `VACUUM INTO`.
+    pub fn snapshot_to(&self, dest: &Path) -> Result<()> {
+        if dest.exists() {
+            return Err(StoreError::Invalid(format!(
+                "edit store snapshot destination {} already exists",
+                dest.display()
+            )));
+        }
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    StoreError::Invalid(format!("cannot create {}: {e}", parent.display()))
+                })?;
+            }
+        }
+        let dest_str = dest.to_str().ok_or_else(|| {
+            StoreError::Invalid(format!("snapshot path {} is not valid UTF-8", dest.display()))
+        })?;
+        self.conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        Ok(())
+    }
+
+    /// Verify SQLite structural and foreign-key integrity on the live edit store.
+    pub fn integrity_check(&self) -> Result<EditStoreIntegrity> {
+        check_edit_store_conn(&self.conn)
+    }
+
+    /// Verify an edit store SQLite file on disk read-only (without modifying it).
+    pub fn verify_file_integrity(path: &Path) -> Result<EditStoreIntegrity> {
+        if !path.is_file() {
+            return Err(StoreError::Invalid(format!(
+                "edit store file {} does not exist",
+                path.display()
+            )));
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        check_edit_store_conn(&conn)
+    }
+}
+
+/// Integrity report for the edit store (`sync.sqlite`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditStoreIntegrity {
+    /// Output of SQLite's `PRAGMA integrity_check` (`"ok"` when healthy).
+    pub integrity_check: String,
+    /// Number of foreign-key violations from `PRAGMA foreign_key_check`.
+    pub foreign_key_violations: usize,
+    /// Number of tracked photo edit rows (`assets`).
+    pub asset_count: usize,
+    /// Number of committed edit history revisions (`history`).
+    pub history_count: usize,
+}
+
+impl EditStoreIntegrity {
+    /// True when the edit store passed all checks.
+    pub fn is_healthy(&self) -> bool {
+        self.integrity_check == "ok" && self.foreign_key_violations == 0
+    }
+
+    /// One-line summary for diagnostics and verification reports.
+    pub fn summary(&self) -> String {
+        format!(
+            "edit_store integrity_check={} | fk violations={} | {} tracked asset(s), {} revision(s)",
+            self.integrity_check, self.foreign_key_violations, self.asset_count, self.history_count
+        )
+    }
+}
+
+fn check_edit_store_conn(conn: &Connection) -> Result<EditStoreIntegrity> {
+    let integrity_check: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let fk_rows = fk_stmt.query_map([], |_| Ok(()))?;
+    let foreign_key_violations = fk_rows.count();
+    let asset_count: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))?;
+    let history_count: i64 = conn.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
+    Ok(EditStoreIntegrity {
+        integrity_check,
+        foreign_key_violations,
+        asset_count: asset_count.max(0) as usize,
+        history_count: history_count.max(0) as usize,
+    })
 }

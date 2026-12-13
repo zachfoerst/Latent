@@ -30,6 +30,21 @@ struct LibraryDeleter {
 struct ReportDeleter {
     void operator()(void *h) const noexcept { latent_import_report_free(h); }
 };
+struct ImportScanDeleter {
+    void operator()(void *h) const noexcept { latent_import_scan_free(h); }
+};
+struct ImportPlanDeleter {
+    void operator()(void *h) const noexcept { latent_import_plan_free(h); }
+};
+struct RenamePlanDeleter {
+    void operator()(void *h) const noexcept { latent_batch_rename_plan_free(h); }
+};
+struct RenameReportDeleter {
+    void operator()(void *h) const noexcept { latent_batch_rename_report_free(h); }
+};
+struct BackupListDeleter {
+    void operator()(void *h) const noexcept { latent_backup_list_free(h); }
+};
 struct ListDeleter {
     void operator()(void *h) const noexcept { latent_photo_list_free(h); }
 };
@@ -43,6 +58,11 @@ struct RenderDeleter {
 
 using LibraryHandle = std::unique_ptr<void, detail::LibraryDeleter>;
 using ReportHandle = std::unique_ptr<void, detail::ReportDeleter>;
+using ImportScanHandle = std::unique_ptr<void, detail::ImportScanDeleter>;
+using ImportPlanHandle = std::unique_ptr<void, detail::ImportPlanDeleter>;
+using RenamePlanHandle = std::unique_ptr<void, detail::RenamePlanDeleter>;
+using RenameReportHandle = std::unique_ptr<void, detail::RenameReportDeleter>;
+using BackupListHandle = std::unique_ptr<void, detail::BackupListDeleter>;
 using ListHandle = std::unique_ptr<void, detail::ListDeleter>;
 using ThumbHandle = std::unique_ptr<void, detail::ThumbDeleter>;
 using RenderHandle = std::unique_ptr<void, detail::RenderDeleter>;
@@ -83,17 +103,125 @@ struct Thumbnail {
     int height = 0;
 };
 
+/// Configuration for an import scan, live preview, or execution (P2-8).
+struct ImportConfig {
+    bool recursive = true;
+    bool includeHidden = false;
+    bool extractPreviews = true;
+    bool attemptUnknownExtensions = false;
+    bool verifyDecode = true;
+    bool renderMissingThumbnails = true;
+    int mode = LATENT_IMPORT_ADD_IN_PLACE;
+    int folderOrganization = LATENT_ORG_FLAT;
+    int collisionPolicy = LATENT_COLLISION_FAIL;
+    bool allowDeleteSource = false;
+    int sequenceStart = 1;
+    int sequencePadding = 4;
+    QString destination;
+    QString customFolderTemplate;
+    QString renameTemplate;
+    QString customText;
+    QString client;
+    QString project;
+    QString session;
+};
+
+/// One item in a live import preview.
+struct PlannedImportRow {
+    QString sourcePath;
+    QString destinationPath;
+    QString detail;
+    int action = LATENT_PLAN_IMPORT;
+    int sidecarCount = 0;
+    bool renamed = false;
+    bool autoSuffixed = false;
+};
+
+/// Result of planning an import against a cached scan.
+struct ImportPlanResult {
+    QString summary;
+    int visited = 0;
+    int skippedNotRaw = 0;
+    int ready = 0;
+    int duplicates = 0;
+    int collisions = 0;
+    int failures = 0;
+    int sidecars = 0;
+    bool requiresMoveConsent = false;
+    QVector<PlannedImportRow> items;
+};
+
 /// Outcome of an import run, flattened for the UI.
 struct ImportResult {
     QString summary;
+    int mode = LATENT_IMPORT_ADD_IN_PLACE;
     int imported = 0;
     int duplicates = 0;
+    int collisions = 0;
     int failures = 0;
     int skippedNotRaw = 0;
     int previewsCached = 0;
     int previewsUnavailable = 0;
+    int sidecarsTransferred = 0;
+    int sourcesDeleted = 0;
     QVector<QPair<QString, QString>> problems;  ///< (path, reason) across all kinds
     QVector<int> problemKinds;                  ///< LATENT_FAILURE_* per problem
+};
+
+/// Configuration for post-import batch renaming.
+struct BatchRenameConfig {
+    QString templateStr;
+    QString customText;
+    QString client;
+    QString project;
+    QString session;
+    int sequenceStart = 1;
+    int sequencePadding = 4;
+    int collisionPolicy = LATENT_COLLISION_FAIL;
+};
+
+/// One item in a batch-rename live preview.
+struct PlannedRenameRow {
+    QString photoId;
+    QString oldPath;
+    QString newPath;
+    QString detail;
+    int action = LATENT_RENAME_APPLY;
+    int sidecarCount = 0;
+    bool autoSuffixed = false;
+};
+
+/// Result of previewing a batch rename.
+struct BatchRenamePlanResult {
+    QString summary;
+    int toRename = 0;
+    int unchanged = 0;
+    int missing = 0;
+    int collisions = 0;
+    int sidecars = 0;
+    QVector<PlannedRenameRow> items;
+};
+
+/// Outcome of executing a batch rename.
+struct BatchRenameResult {
+    QString summary;
+    int renamed = 0;
+    int unchanged = 0;
+    int sidecarsRenamed = 0;
+    int failures = 0;
+    QVector<QPair<QString, QString>> problems;
+};
+
+/// One catalog + edit-store backup entry.
+struct BackupEntry {
+    QString path;
+    QString backupId;
+    QString trigger;
+    qint64 createdAtUnix = 0;
+    qint64 totalBytes = 0;
+    int photoCount = 0;
+    int editRevisionCount = 0;
+    int schemaVersion = 0;
 };
 
 /// Owns the Latent library handle.
@@ -123,13 +251,23 @@ public:
 
     QString diagnostics() const;
     QString displayProfileLabel() const;
+    bool setDisplayIcc(const QByteArray &displayIcc, QString *error);
 
     QVector<PhotoEntry> photos(int sort) const;
     QVector<PhotoEntry> photosFiltered(int sort, const LatentPhotoFilter &filter) const;
     QVector<PhotoEntry> photosInFolder(int folder, int sort) const;
-    bool importFolder(const QString &dir, bool verifyDecode, ImportResult *out, QString *error);
+    bool scanImport(const QString &dir, const ImportConfig &config, bool computeHashes,
+                    ImportScanHandle *out, QString *error) const;
+    bool planImport(void *scanHandle, const ImportConfig &config, ImportPlanResult *out,
+                    QString *error) const;
+    bool importFolder(const QString &dir, const ImportConfig &config, ImportResult *out,
+                      QString *error);
     bool importIntoCapture(const QString &dir, bool verifyDecode, ImportResult *out, QString *error);
     bool moveToFolder(const QString &photoId, int folder, QString *error);
+    bool previewBatchRename(const QStringList &photoIds, const BatchRenameConfig &config,
+                            BatchRenamePlanResult *out, QString *error) const;
+    bool batchRename(const QStringList &photoIds, const BatchRenameConfig &config,
+                     BatchRenameResult *out, QString *error);
     bool thumbnail(const QString &photoId, Thumbnail *out);
     bool render(const QString &photoId, const LatentRenderRequest &request, RenderedImage *out,
                 QString *error);
@@ -195,6 +333,17 @@ public:
     /// Delete every cached preview; reports what was there through `before`.
     bool clearCache(LatentCacheStats *before, QString *error);
 
+    /// Run SQLite + migration integrity checks across both catalog and edit store.
+    bool checkHealth(QString *summary, QString *error) const;
+    bool backupPolicy(LatentBackupPolicy *out, QString *error) const;
+    bool setBackupPolicy(const LatentBackupPolicy &policy, QString *error);
+    bool createBackup(const QString &destDir, BackupEntry *out, QString *error) const;
+    /// `created` is false when no automatic backup was due (not an error).
+    bool maybeAutoBackup(bool *created, BackupEntry *out, QString *error);
+    QVector<BackupEntry> listBackups(const QString &destDir = QString()) const;
+    /// Close the open library handle (needed before restoring a backup over the live files).
+    void close() { m_handle.reset(); }
+
     /// Build the default request the shell uses.
     static LatentRenderRequest defaultRequest(bool previewQuality);
 
@@ -208,6 +357,13 @@ double kelvinLabel(double asShot, double miredOffset);
 QString defaultCatalogPath();
 QString defaultSessionsRoot();
 QString defaultAssetDir();
+QString defaultManagedOriginalsDir();
+
+/// Verify a backup directory's manifest, BLAKE3 checksums, and SQLite/migration integrity.
+bool verifyBackupDir(const QString &backupDir, QString *summary, QString *error);
+/// Restore a verified backup over `catalogPath` (caller must close any open Core first).
+bool restoreBackupDir(const QString &backupDir, const QString &catalogPath,
+                      const QString &assetDir, QString *summary, QString *error);
 
 /// Latent version string from the core.
 QString versionString();

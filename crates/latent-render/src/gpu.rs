@@ -138,12 +138,23 @@ impl GpuRenderContext {
             .process_aces_tiled(&edited, out_w, out_h, gain, reference_white)
             .map_err(|e| Error::gpu(e))?;
 
-        // Encode to sRGB on GPU
-        let srgb_bytes = renderer.encode_srgb_tiled(&display_linear, out_w, out_h).map_err(|e| Error::gpu(e))?;
+        // Encode display-linear AP1 with the sRGB OETF on GPU, then run the real Little
+        // CMS colour transform into the active monitor's ICC profile (matching the CPU
+        // Display8 path so wide-gamut and per-monitor profiles are honoured identically).
+        let ap1_encoded = renderer
+            .encode_srgb_tiled(&display_linear, out_w, out_h)
+            .map_err(|e| Error::gpu(e))?;
 
-        // Convert to ImageRgb8
+        let src_profile = latent_color::cms::working_space_display_referred_profile()?;
+        let xform = latent_color::cms::Transform::new(
+            Some(&src_profile),
+            display.icc(),
+            intent,
+            latent_color::cms::PixelFormat::U8,
+            latent_color::cms::PixelFormat::U8,
+        )?;
         let mut out = ImageRgb8::new(out_w, out_h);
-        out.data_mut().copy_from_slice(&srgb_bytes);
+        xform.apply(&ap1_encoded, out.data_mut(), out_w * out_h)?;
 
         Ok(DisplayOutput {
             image: out,

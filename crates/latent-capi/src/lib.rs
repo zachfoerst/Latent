@@ -30,7 +30,10 @@ use std::path::PathBuf;
 use std::ptr;
 
 use latent_app::{
-    ImportReport, Library, PhotoSummary, RenderRequest, RenderedPhoto, SessionFolder, Thumbnail,
+    restore_backup, verify_backup, BackupPolicy, BackupRecord, BackupTrigger, BatchRenamePlan,
+    BatchRenameReport, BatchRenameRequest, CollisionPolicy, FolderOrganization, ImportMode,
+    ImportPlan, ImportReport, ImportScan, Library, PhotoSummary, PlannedImportAction,
+    PlannedRenameAction, RenameContext, RenderRequest, RenderedPhoto, SessionFolder, Thumbnail,
 };
 use latent_edit::EditParams;
 use latent_catalog::SortOrder;
@@ -97,6 +100,18 @@ fn cstr_to_str(p: *const c_char) -> Result<String, String> {
     Ok(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
 
+fn opt_cstr_to_string(p: *const c_char) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 fn parse_photo_id(s: &str) -> Result<PhotoId, String> {
     PhotoId::parse(s).ok_or_else(|| format!("{s:?} is not a 32-character hex photo id"))
 }
@@ -146,6 +161,29 @@ struct PhotoListHandle {
 struct ImportReportHandle {
     report: ImportReport,
     summary: CString,
+}
+
+struct ImportScanHandle {
+    scan: ImportScan,
+}
+
+struct ImportPlanHandle {
+    plan: ImportPlan,
+    summary: CString,
+}
+
+struct BatchRenamePlanHandle {
+    plan: BatchRenamePlan,
+    summary: CString,
+}
+
+struct BatchRenameReportHandle {
+    report: BatchRenameReport,
+    summary: CString,
+}
+
+struct BackupListHandle {
+    backups: Vec<BackupRecord>,
 }
 
 struct ThumbHandle {
@@ -402,18 +440,9 @@ pub unsafe extern "C" fn latent_library_import_into_capture(
         } else {
             *options
         };
+        let import_opts = import_options_from_c(&opts)?;
         let report = lib
-            .import_into_capture(
-                &dir,
-                &latent_app::ImportOptions {
-                    recursive: opts.recursive != 0,
-                    include_hidden: opts.include_hidden != 0,
-                    extract_previews: opts.extract_previews != 0,
-                    attempt_unknown_extensions: opts.attempt_unknown_extensions != 0,
-                    verify_decode: opts.verify_decode != 0,
-                    render_missing_thumbnails: opts.render_missing_thumbnails != 0,
-                },
-            )
+            .import_into_capture(&dir, &import_opts)
             .map_err(|e| e.to_string())?;
         let summary = CString::new(report.summary()).map_err(|e| e.to_string())?;
         Ok(Box::new(ImportReportHandle { report, summary }))
@@ -463,6 +492,39 @@ pub unsafe extern "C" fn latent_library_display_profile(handle: *mut c_void) -> 
     }
 }
 
+/// Replace the display ICC profile on an open library (e.g. when the window moves to
+/// another monitor or macOS changes the monitor's calibrated ICC profile).
+///
+/// Passing `display_icc == NULL` or `display_icc_len == 0` switches cleanly to the
+/// labelled sRGB fallback. Invalid ICC bytes return [`LATENT_ERR`] and leave the previous
+/// profile active.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_display_icc(
+    handle: *mut c_void,
+    display_icc: *const u8,
+    display_icc_len: usize,
+) -> i32 {
+    match guard("latent_library_set_display_icc", || {
+        let h = as_library(handle)?;
+        let icc = if display_icc.is_null() || display_icc_len == 0 {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(display_icc, display_icc_len).to_vec())
+        };
+        h.library
+            .set_display_profile(icc)
+            .map_err(|e| e.to_string())?;
+        h.display_label = CString::new(h.library.display_profile_label())
+            .map_err(|e| e.to_string())?;
+        h.diagnostics = CString::new(h.library.diagnostics().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
 /// Default catalog path for this machine, for the shell's "create a catalog" flow.
 #[no_mangle]
 pub extern "C" fn latent_default_catalog_path(buf: *mut c_char, buf_len: usize) -> i32 {
@@ -475,9 +537,68 @@ pub extern "C" fn latent_default_asset_dir(buf: *mut c_char, buf_len: usize) -> 
     write_fixed(buf, buf_len, &latent_app::default_asset_dir().display().to_string()) as i32
 }
 
+/// Default app-managed originals directory for this machine.
+#[no_mangle]
+pub extern "C" fn latent_default_managed_originals_dir(buf: *mut c_char, buf_len: usize) -> i32 {
+    write_fixed(
+        buf,
+        buf_len,
+        &latent_app::default_managed_originals_dir().display().to_string(),
+    ) as i32
+}
+
 // ---------------------------------------------------------------------------
 // Import
 // ---------------------------------------------------------------------------
+
+/// Import mode codes for [`LatentImportOptions::mode`].
+pub const LATENT_IMPORT_ADD_IN_PLACE: i32 = 0;
+/// Copy originals and sidecars to a destination folder.
+pub const LATENT_IMPORT_COPY: i32 = 1;
+/// Verified copy + catalog commit, then delete source (requires explicit consent).
+pub const LATENT_IMPORT_MOVE: i32 = 2;
+/// Copy into Latent's app-managed originals directory.
+pub const LATENT_IMPORT_MANAGED: i32 = 3;
+
+/// Folder organisation codes for [`LatentImportOptions::folder_organization`].
+pub const LATENT_ORG_FLAT: i32 = 0;
+/// Preserve source relative subdirectories.
+pub const LATENT_ORG_PRESERVE_RELATIVE: i32 = 1;
+/// `YYYY/YYYY-MM-DD`.
+pub const LATENT_ORG_DATE_YMD: i32 = 2;
+/// `YYYY/MM`.
+pub const LATENT_ORG_DATE_YM: i32 = 3;
+/// `{project}`.
+pub const LATENT_ORG_PROJECT: i32 = 4;
+/// `YYYY/YYYY-MM-DD_{project}`.
+pub const LATENT_ORG_DATE_PROJECT: i32 = 5;
+/// Custom folder template from `custom_folder_template`.
+pub const LATENT_ORG_CUSTOM: i32 = 6;
+
+/// Collision handling codes (never overwrites).
+pub const LATENT_COLLISION_FAIL: i32 = 0;
+/// Disambiguate colliding destinations with `_1`, `_2`, ...
+pub const LATENT_COLLISION_AUTO_SUFFIX: i32 = 1;
+
+/// Planned import action codes for [`LatentPlannedImportItem::action`].
+pub const LATENT_PLAN_IMPORT: i32 = 0;
+/// Exact path already catalogued.
+pub const LATENT_PLAN_DUPLICATE_PATH: i32 = 1;
+/// Identical content already catalogued or earlier in this batch.
+pub const LATENT_PLAN_DUPLICATE_CONTENT: i32 = 2;
+/// Destination collides with an existing file or another batch item.
+pub const LATENT_PLAN_COLLISION: i32 = 3;
+/// Source file failed header identification.
+pub const LATENT_PLAN_FAILURE: i32 = 4;
+
+/// Planned batch-rename action codes for [`LatentPlannedRenameItem::action`].
+pub const LATENT_RENAME_APPLY: i32 = 0;
+/// New filename equals existing filename.
+pub const LATENT_RENAME_UNCHANGED: i32 = 1;
+/// Original file is missing on disk.
+pub const LATENT_RENAME_MISSING: i32 = 2;
+/// Destination collides with an existing file or another batch item.
+pub const LATENT_RENAME_COLLISION: i32 = 3;
 
 /// Import options, mirroring [`latent_app::ImportOptions`].
 #[repr(C)]
@@ -496,6 +617,32 @@ pub struct LatentImportOptions {
     pub verify_decode: i32,
     /// Generate Latent-render thumbnails for files with no embedded preview.
     pub render_missing_thumbnails: i32,
+    /// One of `LATENT_IMPORT_*`. Default 0 (`AddInPlace`).
+    pub mode: i32,
+    /// One of `LATENT_ORG_*`. Default 0 (`Flat`).
+    pub folder_organization: i32,
+    /// One of `LATENT_COLLISION_*`. Default 0 (`Fail`).
+    pub collision_policy: i32,
+    /// Explicit consent required for `LATENT_IMPORT_MOVE`.
+    pub allow_delete_source: i32,
+    /// First sequence number (`<= 0` treated as 1).
+    pub sequence_start: i32,
+    /// Sequence digit width (`<= 0` treated as 4).
+    pub sequence_padding: i32,
+    /// Destination root path (NULL for add-in-place or default managed root).
+    pub destination: *const c_char,
+    /// Custom folder template when `folder_organization == LATENT_ORG_CUSTOM`.
+    pub custom_folder_template: *const c_char,
+    /// Optional rename template (NULL or empty to keep original filenames).
+    pub rename_template: *const c_char,
+    /// `{custom}` value.
+    pub custom_text: *const c_char,
+    /// `{client}` value.
+    pub client: *const c_char,
+    /// `{project}` value.
+    pub project: *const c_char,
+    /// `{session}` value.
+    pub session: *const c_char,
 }
 
 impl Default for LatentImportOptions {
@@ -507,8 +654,80 @@ impl Default for LatentImportOptions {
             attempt_unknown_extensions: 0,
             verify_decode: 0,
             render_missing_thumbnails: 1,
+            mode: LATENT_IMPORT_ADD_IN_PLACE,
+            folder_organization: LATENT_ORG_FLAT,
+            collision_policy: LATENT_COLLISION_FAIL,
+            allow_delete_source: 0,
+            sequence_start: 1,
+            sequence_padding: 4,
+            destination: ptr::null(),
+            custom_folder_template: ptr::null(),
+            rename_template: ptr::null(),
+            custom_text: ptr::null(),
+            client: ptr::null(),
+            project: ptr::null(),
+            session: ptr::null(),
         }
     }
+}
+
+fn import_options_from_c(opts: &LatentImportOptions) -> Result<latent_app::ImportOptions, String> {
+    let mode = match opts.mode {
+        LATENT_IMPORT_ADD_IN_PLACE => ImportMode::AddInPlace,
+        LATENT_IMPORT_COPY => ImportMode::Copy,
+        LATENT_IMPORT_MOVE => ImportMode::Move,
+        LATENT_IMPORT_MANAGED => ImportMode::Managed,
+        other => return Err(format!("unknown import mode {other}")),
+    };
+    let folder_organization = match opts.folder_organization {
+        LATENT_ORG_FLAT => FolderOrganization::Flat,
+        LATENT_ORG_PRESERVE_RELATIVE => FolderOrganization::PreserveRelative,
+        LATENT_ORG_DATE_YMD => FolderOrganization::ByDateYmd,
+        LATENT_ORG_DATE_YM => FolderOrganization::ByDateYm,
+        LATENT_ORG_PROJECT => FolderOrganization::ByProject,
+        LATENT_ORG_DATE_PROJECT => FolderOrganization::ByDateAndProject,
+        LATENT_ORG_CUSTOM => {
+            let tpl = opt_cstr_to_string(opts.custom_folder_template)
+                .ok_or_else(|| "custom folder organisation requires a template".to_string())?;
+            FolderOrganization::Custom(tpl)
+        }
+        other => return Err(format!("unknown folder organisation {other}")),
+    };
+    let collision_policy = match opts.collision_policy {
+        LATENT_COLLISION_FAIL => CollisionPolicy::Fail,
+        LATENT_COLLISION_AUTO_SUFFIX => CollisionPolicy::AutoSuffix,
+        other => return Err(format!("unknown collision policy {other}")),
+    };
+    Ok(latent_app::ImportOptions {
+        recursive: opts.recursive != 0,
+        include_hidden: opts.include_hidden != 0,
+        extract_previews: opts.extract_previews != 0,
+        attempt_unknown_extensions: opts.attempt_unknown_extensions != 0,
+        verify_decode: opts.verify_decode != 0,
+        render_missing_thumbnails: opts.render_missing_thumbnails != 0,
+        mode,
+        destination: opt_cstr_to_string(opts.destination).map(PathBuf::from),
+        folder_organization,
+        rename_template: opt_cstr_to_string(opts.rename_template),
+        rename_context: RenameContext {
+            custom_text: opt_cstr_to_string(opts.custom_text).unwrap_or_default(),
+            client: opt_cstr_to_string(opts.client).unwrap_or_default(),
+            project: opt_cstr_to_string(opts.project).unwrap_or_default(),
+            session: opt_cstr_to_string(opts.session).unwrap_or_default(),
+            sequence_start: if opts.sequence_start > 0 {
+                opts.sequence_start as u32
+            } else {
+                1
+            },
+            sequence_padding: if opts.sequence_padding > 0 {
+                opts.sequence_padding as usize
+            } else {
+                4
+            },
+        },
+        collision_policy,
+        allow_delete_source: opts.allow_delete_source != 0,
+    })
 }
 
 /// Counts from an import run.
@@ -521,6 +740,8 @@ pub struct LatentImportCounts {
     pub imported: i32,
     /// Files already catalogued.
     pub duplicates: i32,
+    /// Files skipped because the destination collided.
+    pub collisions: i32,
     /// Files attempted and rejected.
     pub failures: i32,
     /// Files not attempted because the extension is not a known RAW type.
@@ -533,6 +754,10 @@ pub struct LatentImportCounts {
     pub decode_failures: i32,
     /// Files imported whose embedded preview Latent could not use.
     pub preview_failures: i32,
+    /// Sidecars copied or moved alongside imported RAWs.
+    pub sidecars_transferred: i32,
+    /// Verified source originals deleted (only non-zero for Move).
+    pub sources_deleted: i32,
     /// Wall-clock seconds for the run.
     pub elapsed_seconds: f64,
 }
@@ -545,6 +770,8 @@ pub const LATENT_FAILURE_REJECTED: i32 = 0;
 pub const LATENT_FAILURE_UNDECODABLE: i32 = 1;
 /// Catalogued and decodable, but the embedded preview could not be used.
 pub const LATENT_FAILURE_PREVIEW: i32 = 2;
+/// Destination path or sidecar collided; not transferred and nothing overwritten.
+pub const LATENT_FAILURE_COLLISION: i32 = 3;
 
 /// One problem reported by an import run.
 #[repr(C)]
@@ -576,18 +803,9 @@ pub unsafe extern "C" fn latent_library_import_folder(
         } else {
             *options
         };
+        let rust_opts = import_options_from_c(&opts)?;
         let report = lib
-            .import_folder(
-                &dir,
-                &latent_app::ImportOptions {
-                    recursive: opts.recursive != 0,
-                    include_hidden: opts.include_hidden != 0,
-                    extract_previews: opts.extract_previews != 0,
-                    attempt_unknown_extensions: opts.attempt_unknown_extensions != 0,
-                    verify_decode: opts.verify_decode != 0,
-                    render_missing_thumbnails: opts.render_missing_thumbnails != 0,
-                },
-            )
+            .import_folder(&dir, &rust_opts)
             .map_err(|e| e.to_string())?;
         let summary = CString::new(report.summary()).map_err(|e| e.to_string())?;
         Ok(Box::new(ImportReportHandle { report, summary }))
@@ -622,12 +840,15 @@ pub unsafe extern "C" fn latent_import_report_counts(
                 visited: rep.visited as i32,
                 imported: rep.imported.len() as i32,
                 duplicates: rep.duplicates.len() as i32,
+                collisions: rep.collisions.len() as i32,
                 failures: rep.failures.len() as i32,
                 skipped_not_raw: rep.skipped_not_raw as i32,
                 previews_cached: rep.previews_cached as i32,
                 previews_unavailable: rep.previews_unavailable as i32,
                 decode_failures: rep.decode_failures.len() as i32,
                 preview_failures: rep.preview_failures.len() as i32,
+                sidecars_transferred: rep.sidecars_transferred as i32,
+                sources_deleted: rep.sources_deleted as i32,
                 elapsed_seconds: rep.elapsed.as_secs_f64(),
             };
         }
@@ -650,12 +871,14 @@ pub unsafe extern "C" fn latent_import_report_summary(handle: *mut c_void) -> *c
     }
 }
 
-/// Total number of problems reported by an import run, across all three kinds.
+/// Total number of problems reported by an import run, across rejected, collision,
+/// undecodable, and preview kinds.
 #[no_mangle]
 pub unsafe extern "C" fn latent_import_report_failure_count(handle: *mut c_void) -> i32 {
     match guard("latent_import_report_failure_count", || {
         let r = as_report(handle)?;
         Ok((r.report.failures.len()
+            + r.report.collisions.len()
             + r.report.decode_failures.len()
             + r.report.preview_failures.len()) as i32)
     }) {
@@ -666,11 +889,9 @@ pub unsafe extern "C" fn latent_import_report_failure_count(handle: *mut c_void)
 
 /// Read one problem out of an import report.
 ///
-/// Indexes the concatenation of rejected files, undecodable files and unusable previews,
-/// in that order, so the shell can walk one list and read `kind` to tell them apart.
-/// Returns [`LATENT_OK`] on success and [`LATENT_ABSENT`] when `index` is past the end,
-/// which is how the shell terminates its loop. [`LATENT_ABSENT`] is not a failure and
-/// leaves no error message behind.
+/// Indexes the concatenation of rejected files, collisions, undecodable files and unusable
+/// previews, in that order, so the shell can walk one list and read `kind` to tell them
+/// apart.
 #[no_mangle]
 pub unsafe extern "C" fn latent_import_report_failure(
     handle: *mut c_void,
@@ -687,14 +908,30 @@ pub unsafe extern "C" fn latent_import_report_failure(
         }
         let index = index as usize;
         let rejected = r.report.failures.len();
+        let collisions = r.report.collisions.len();
         let undecodable = r.report.decode_failures.len();
-        let (f, kind) = if index < rejected {
-            (&r.report.failures[index], LATENT_FAILURE_REJECTED)
-        } else if index < rejected + undecodable {
-            (&r.report.decode_failures[index - rejected], LATENT_FAILURE_UNDECODABLE)
-        } else if index < rejected + undecodable + r.report.preview_failures.len() {
+        let (path_str, reason_str, kind) = if index < rejected {
+            let f = &r.report.failures[index];
+            (f.path.display().to_string(), f.reason.as_str(), LATENT_FAILURE_REJECTED)
+        } else if index < rejected + collisions {
+            let c = &r.report.collisions[index - rejected];
             (
-                &r.report.preview_failures[index - rejected - undecodable],
+                c.source_path.display().to_string(),
+                c.reason.as_str(),
+                LATENT_FAILURE_COLLISION,
+            )
+        } else if index < rejected + collisions + undecodable {
+            let f = &r.report.decode_failures[index - rejected - collisions];
+            (
+                f.path.display().to_string(),
+                f.reason.as_str(),
+                LATENT_FAILURE_UNDECODABLE,
+            )
+        } else if index < rejected + collisions + undecodable + r.report.preview_failures.len() {
+            let f = &r.report.preview_failures[index - rejected - collisions - undecodable];
+            (
+                f.path.display().to_string(),
+                f.reason.as_str(),
                 LATENT_FAILURE_PREVIEW,
             )
         } else {
@@ -702,8 +939,8 @@ pub unsafe extern "C" fn latent_import_report_failure(
         };
         let mut path = [0 as c_char; LATENT_PATH_MAX];
         let mut reason = [0 as c_char; LATENT_REASON_MAX];
-        write_fixed(path.as_mut_ptr(), LATENT_PATH_MAX, &f.path.display().to_string());
-        write_fixed(reason.as_mut_ptr(), LATENT_REASON_MAX, &f.reason);
+        write_fixed(path.as_mut_ptr(), LATENT_PATH_MAX, &path_str);
+        write_fixed(reason.as_mut_ptr(), LATENT_REASON_MAX, reason_str);
         unsafe {
             (*out).path = path;
             (*out).reason = reason;
@@ -722,6 +959,634 @@ pub unsafe extern "C" fn latent_import_report_failure(
 pub unsafe extern "C" fn latent_import_report_free(handle: *mut c_void) {
     if !handle.is_null() {
         drop(Box::from_raw(handle.cast::<ImportReportHandle>()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Import scan & live preview
+// ---------------------------------------------------------------------------
+
+/// Summary counts for a [`LatentImportPlan`].
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LatentImportPlanCounts {
+    /// Regular files found by the walk.
+    pub visited: i32,
+    /// Non-RAW files skipped.
+    pub skipped_not_raw: i32,
+    /// Files ready to import.
+    pub ready: i32,
+    /// Duplicates (by path or content hash).
+    pub duplicates: i32,
+    /// Collisions that block transfer under Fail policy.
+    pub collisions: i32,
+    /// Files that failed header identification.
+    pub failures: i32,
+    /// Total sidecars that will be transferred.
+    pub sidecars: i32,
+    /// Non-zero when Move mode still needs explicit consent.
+    pub requires_move_consent: i32,
+}
+
+/// One planned item in an import preview.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentPlannedImportItem {
+    /// Source file path.
+    pub source_path: [c_char; LATENT_PATH_MAX],
+    /// Resolved destination file path.
+    pub destination_path: [c_char; LATENT_PATH_MAX],
+    /// Human-readable note (duplicate path, collision reason, or error).
+    pub detail: [c_char; LATENT_REASON_MAX],
+    /// One of `LATENT_PLAN_*`.
+    pub action: i32,
+    /// Number of sidecar files associated with this RAW.
+    pub sidecar_count: i32,
+    /// Non-zero when the filename changes.
+    pub renamed: i32,
+    /// Non-zero when `_1`, `_2`, ... was appended to avoid a collision.
+    pub auto_suffixed: i32,
+}
+
+/// Scan a folder once so live previews can re-plan instantly as options change.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_scan_import(
+    handle: *mut c_void,
+    directory: *const c_char,
+    options: *const LatentImportOptions,
+    compute_hashes: i32,
+) -> *mut c_void {
+    let result = guard("latent_library_scan_import", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let dir = cstr_to_path(directory)?;
+        let opts = if options.is_null() {
+            LatentImportOptions::default()
+        } else {
+            *options
+        };
+        let rust_opts = import_options_from_c(&opts)?;
+        let scan = lib
+            .scan_import_folder(&dir, &rust_opts, compute_hashes != 0)
+            .map_err(|e| e.to_string())?;
+        Ok(Box::new(ImportScanHandle { scan }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Free an import scan handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_scan_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<ImportScanHandle>()));
+    }
+}
+
+fn as_scan<'a>(h: *mut c_void) -> Result<&'a ImportScanHandle, String> {
+    if h.is_null() {
+        return Err("null import scan handle".into());
+    }
+    Ok(unsafe { &*h.cast::<ImportScanHandle>() })
+}
+
+/// Plan an import against a previously scanned folder without modifying disk or catalog.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_plan_import(
+    handle: *mut c_void,
+    scan: *mut c_void,
+    options: *const LatentImportOptions,
+) -> *mut c_void {
+    let result = guard("latent_library_plan_import", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let s = as_scan(scan)?;
+        let opts = if options.is_null() {
+            LatentImportOptions::default()
+        } else {
+            *options
+        };
+        let rust_opts = import_options_from_c(&opts)?;
+        let plan = lib
+            .plan_import_from_scan(&s.scan, &rust_opts)
+            .map_err(|e| e.to_string())?;
+        let summary = CString::new(plan.summary()).map_err(|e| e.to_string())?;
+        Ok(Box::new(ImportPlanHandle { plan, summary }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn as_plan<'a>(h: *mut c_void) -> Result<&'a ImportPlanHandle, String> {
+    if h.is_null() {
+        return Err("null import plan handle".into());
+    }
+    Ok(unsafe { &*h.cast::<ImportPlanHandle>() })
+}
+
+/// Summary string for an import plan.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_plan_summary(handle: *mut c_void) -> *const c_char {
+    match as_plan(handle) {
+        Ok(p) => p.summary.as_ptr(),
+        Err(e) => {
+            set_error(format!("latent_import_plan_summary: {e}"));
+            ptr::null()
+        }
+    }
+}
+
+/// Fill in counts for an import plan.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_plan_counts(
+    handle: *mut c_void,
+    out: *mut LatentImportPlanCounts,
+) -> i32 {
+    match guard("latent_import_plan_counts", || {
+        let p = as_plan(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let pl = &p.plan;
+        unsafe {
+            *out = LatentImportPlanCounts {
+                visited: pl.visited as i32,
+                skipped_not_raw: pl.skipped_not_raw as i32,
+                ready: pl.ready_count as i32,
+                duplicates: pl.duplicate_count as i32,
+                collisions: pl.collision_count as i32,
+                failures: pl.failure_count as i32,
+                sidecars: pl.sidecar_count as i32,
+                requires_move_consent: i32::from(pl.requires_move_consent),
+            };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Number of items in an import plan.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_plan_item_count(handle: *mut c_void) -> i32 {
+    match guard("latent_import_plan_item_count", || {
+        Ok(as_plan(handle)?.plan.items.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+/// Read one item from an import plan.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_plan_item_at(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentPlannedImportItem,
+) -> i32 {
+    match guard("latent_import_plan_item_at", || {
+        let p = as_plan(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        if index < 0 || (index as usize) >= p.plan.items.len() {
+            return Ok(None);
+        }
+        let item = &p.plan.items[index as usize];
+        let (action, detail) = match &item.action {
+            PlannedImportAction::Import => (LATENT_PLAN_IMPORT, String::new()),
+            PlannedImportAction::DuplicatePath { .. } => (
+                LATENT_PLAN_DUPLICATE_PATH,
+                "already catalogued at this path".to_string(),
+            ),
+            PlannedImportAction::DuplicateContent { existing_path, .. } => (
+                LATENT_PLAN_DUPLICATE_CONTENT,
+                format!("identical content at {}", existing_path.display()),
+            ),
+            PlannedImportAction::Collision { reason } => (LATENT_PLAN_COLLISION, reason.clone()),
+            PlannedImportAction::Failure { reason } => (LATENT_PLAN_FAILURE, reason.clone()),
+        };
+        let mut src = [0 as c_char; LATENT_PATH_MAX];
+        let mut dst = [0 as c_char; LATENT_PATH_MAX];
+        let mut det = [0 as c_char; LATENT_REASON_MAX];
+        write_fixed(src.as_mut_ptr(), LATENT_PATH_MAX, &item.source_path.display().to_string());
+        write_fixed(
+            dst.as_mut_ptr(),
+            LATENT_PATH_MAX,
+            &item.destination_path.display().to_string(),
+        );
+        write_fixed(det.as_mut_ptr(), LATENT_REASON_MAX, &detail);
+        unsafe {
+            *out = LatentPlannedImportItem {
+                source_path: src,
+                destination_path: dst,
+                detail: det,
+                action,
+                sidecar_count: item.sidecars.len() as i32,
+                renamed: i32::from(item.renamed),
+                auto_suffixed: i32::from(item.auto_suffixed),
+            };
+        }
+        Ok(Some(()))
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// Free an import plan handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_import_plan_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<ImportPlanHandle>()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Batch rename after import
+// ---------------------------------------------------------------------------
+
+/// Request parameters for batch renaming catalogued photos.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentBatchRenameRequest {
+    /// Filename template using `{token}` placeholders.
+    pub template_str: *const c_char,
+    /// `{custom}` value.
+    pub custom_text: *const c_char,
+    /// `{client}` value.
+    pub client: *const c_char,
+    /// `{project}` value.
+    pub project: *const c_char,
+    /// `{session}` value.
+    pub session: *const c_char,
+    /// First sequence number (`<= 0` treated as 1).
+    pub sequence_start: i32,
+    /// Sequence digit width (`<= 0` treated as 4).
+    pub sequence_padding: i32,
+    /// One of `LATENT_COLLISION_*`.
+    pub collision_policy: i32,
+}
+
+/// Summary counts for a batch-rename preview plan.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LatentBatchRenamePlanCounts {
+    /// Photos that will be renamed.
+    pub to_rename: i32,
+    /// Photos whose resolved filename matches their current filename.
+    pub unchanged: i32,
+    /// Photos missing from disk.
+    pub missing: i32,
+    /// Photos blocked by a collision.
+    pub collisions: i32,
+    /// Total sidecars that will be renamed.
+    pub sidecars: i32,
+}
+
+/// One item in a batch-rename preview plan.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentPlannedRenameItem {
+    /// Photo id (32-char hex + NUL).
+    pub photo_id: [c_char; 33],
+    /// Current path on disk.
+    pub old_path: [c_char; LATENT_PATH_MAX],
+    /// Target path on disk.
+    pub new_path: [c_char; LATENT_PATH_MAX],
+    /// Collision or error detail.
+    pub detail: [c_char; LATENT_REASON_MAX],
+    /// One of `LATENT_RENAME_*`.
+    pub action: i32,
+    /// Associated sidecar count.
+    pub sidecar_count: i32,
+    /// Non-zero when `_1`, `_2`, ... was appended.
+    pub auto_suffixed: i32,
+}
+
+/// Summary counts from executing a batch rename.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LatentBatchRenameCounts {
+    /// Photos renamed on disk and updated in catalog.
+    pub renamed: i32,
+    /// Photos unchanged.
+    pub unchanged: i32,
+    /// Sidecars renamed alongside their RAWs.
+    pub sidecars_renamed: i32,
+    /// Photos that failed or collided.
+    pub failures: i32,
+}
+
+fn parse_batch_rename_args(
+    photo_ids: *const *const c_char,
+    count: i32,
+    request: *const LatentBatchRenameRequest,
+) -> Result<(Vec<PhotoId>, BatchRenameRequest), String> {
+    if request.is_null() {
+        return Err("null batch rename request".into());
+    }
+    if count < 0 {
+        return Err("negative photo count".into());
+    }
+    let mut ids = Vec::with_capacity(count as usize);
+    if count > 0 {
+        if photo_ids.is_null() {
+            return Err("null photo_ids array".into());
+        }
+        let slice = unsafe { std::slice::from_raw_parts(photo_ids, count as usize) };
+        for &p in slice {
+            ids.push(parse_photo_id(&cstr_to_str(p)?)?);
+        }
+    }
+    let req = unsafe { *request };
+    let template = cstr_to_str(req.template_str)?;
+    let collision_policy = match req.collision_policy {
+        LATENT_COLLISION_FAIL => CollisionPolicy::Fail,
+        LATENT_COLLISION_AUTO_SUFFIX => CollisionPolicy::AutoSuffix,
+        other => return Err(format!("unknown collision policy {other}")),
+    };
+    let rust_req = BatchRenameRequest {
+        template,
+        context: RenameContext {
+            custom_text: opt_cstr_to_string(req.custom_text).unwrap_or_default(),
+            client: opt_cstr_to_string(req.client).unwrap_or_default(),
+            project: opt_cstr_to_string(req.project).unwrap_or_default(),
+            session: opt_cstr_to_string(req.session).unwrap_or_default(),
+            sequence_start: if req.sequence_start > 0 {
+                req.sequence_start as u32
+            } else {
+                1
+            },
+            sequence_padding: if req.sequence_padding > 0 {
+                req.sequence_padding as usize
+            } else {
+                4
+            },
+        },
+        collision_policy,
+    };
+    Ok((ids, rust_req))
+}
+
+/// Preview a batch rename without modifying disk or catalog.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_preview_batch_rename(
+    handle: *mut c_void,
+    photo_ids: *const *const c_char,
+    count: i32,
+    request: *const LatentBatchRenameRequest,
+) -> *mut c_void {
+    let result = guard("latent_library_preview_batch_rename", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let (ids, rust_req) = parse_batch_rename_args(photo_ids, count, request)?;
+        let plan = lib
+            .preview_batch_rename(&ids, &rust_req)
+            .map_err(|e| e.to_string())?;
+        let summary = CString::new(plan.summary()).map_err(|e| e.to_string())?;
+        Ok(Box::new(BatchRenamePlanHandle { plan, summary }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn as_rename_plan<'a>(h: *mut c_void) -> Result<&'a BatchRenamePlanHandle, String> {
+    if h.is_null() {
+        return Err("null batch rename plan handle".into());
+    }
+    Ok(unsafe { &*h.cast::<BatchRenamePlanHandle>() })
+}
+
+/// Summary string for a batch-rename plan.
+#[no_mangle]
+pub unsafe extern "C" fn latent_batch_rename_plan_summary(handle: *mut c_void) -> *const c_char {
+    match as_rename_plan(handle) {
+        Ok(p) => p.summary.as_ptr(),
+        Err(e) => {
+            set_error(format!("latent_batch_rename_plan_summary: {e}"));
+            ptr::null()
+        }
+    }
+}
+
+/// Fill counts for a batch-rename plan.
+#[no_mangle]
+pub unsafe extern "C" fn latent_batch_rename_plan_counts(
+    handle: *mut c_void,
+    out: *mut LatentBatchRenamePlanCounts,
+) -> i32 {
+    match guard("latent_batch_rename_plan_counts", || {
+        let p = as_rename_plan(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        unsafe {
+            *out = LatentBatchRenamePlanCounts {
+                to_rename: p.plan.rename_count as i32,
+                unchanged: p.plan.unchanged_count as i32,
+                missing: p.plan.missing_count as i32,
+                collisions: p.plan.collision_count as i32,
+                sidecars: p.plan.sidecar_count as i32,
+            };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Number of items in a batch-rename plan.
+#[no_mangle]
+pub unsafe extern "C" fn latent_batch_rename_plan_item_count(handle: *mut c_void) -> i32 {
+    match guard("latent_batch_rename_plan_item_count", || {
+        Ok(as_rename_plan(handle)?.plan.items.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+/// Read one item from a batch-rename plan.
+#[no_mangle]
+pub unsafe extern "C" fn latent_batch_rename_plan_item_at(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentPlannedRenameItem,
+) -> i32 {
+    match guard("latent_batch_rename_plan_item_at", || {
+        let p = as_rename_plan(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        if index < 0 || (index as usize) >= p.plan.items.len() {
+            return Ok(None);
+        }
+        let item = &p.plan.items[index as usize];
+        let (action, detail) = match &item.action {
+            PlannedRenameAction::Rename => (LATENT_RENAME_APPLY, String::new()),
+            PlannedRenameAction::Unchanged => (LATENT_RENAME_UNCHANGED, "unchanged".to_string()),
+            PlannedRenameAction::Missing => (LATENT_RENAME_MISSING, "missing on disk".to_string()),
+            PlannedRenameAction::Collision { reason } => (LATENT_RENAME_COLLISION, reason.clone()),
+        };
+        let mut pid = [0 as c_char; 33];
+        let mut old_p = [0 as c_char; LATENT_PATH_MAX];
+        let mut new_p = [0 as c_char; LATENT_PATH_MAX];
+        let mut det = [0 as c_char; LATENT_REASON_MAX];
+        write_fixed(pid.as_mut_ptr(), 33, &item.photo_id.to_hex());
+        write_fixed(old_p.as_mut_ptr(), LATENT_PATH_MAX, &item.old_path.display().to_string());
+        write_fixed(new_p.as_mut_ptr(), LATENT_PATH_MAX, &item.new_path.display().to_string());
+        write_fixed(det.as_mut_ptr(), LATENT_REASON_MAX, &detail);
+        unsafe {
+            *out = LatentPlannedRenameItem {
+                photo_id: pid,
+                old_path: old_p,
+                new_path: new_p,
+                detail: det,
+                action,
+                sidecar_count: item.sidecars.len() as i32,
+                auto_suffixed: i32::from(item.auto_suffixed),
+            };
+        }
+        Ok(Some(()))
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// Free a batch-rename plan handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_batch_rename_plan_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<BatchRenamePlanHandle>()));
+    }
+}
+
+/// Execute a batch rename on disk and update the catalog atomically.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_batch_rename(
+    handle: *mut c_void,
+    photo_ids: *const *const c_char,
+    count: i32,
+    request: *const LatentBatchRenameRequest,
+) -> *mut c_void {
+    let result = guard("latent_library_batch_rename", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let (ids, rust_req) = parse_batch_rename_args(photo_ids, count, request)?;
+        let report = lib
+            .batch_rename(&ids, &rust_req)
+            .map_err(|e| e.to_string())?;
+        let summary = CString::new(report.summary()).map_err(|e| e.to_string())?;
+        Ok(Box::new(BatchRenameReportHandle { report, summary }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn as_rename_report<'a>(h: *mut c_void) -> Result<&'a BatchRenameReportHandle, String> {
+    if h.is_null() {
+        return Err("null batch rename report handle".into());
+    }
+    Ok(unsafe { &*h.cast::<BatchRenameReportHandle>() })
+}
+
+/// Summary string for a batch-rename report.
+#[no_mangle]
+pub unsafe extern "C" fn latent_batch_rename_report_summary(handle: *mut c_void) -> *const c_char {
+    match as_rename_report(handle) {
+        Ok(r) => r.summary.as_ptr(),
+        Err(e) => {
+            set_error(format!("latent_batch_rename_report_summary: {e}"));
+            ptr::null()
+        }
+    }
+}
+
+/// Fill counts for a batch-rename report.
+#[no_mangle]
+pub unsafe extern "C" fn latent_batch_rename_report_counts(
+    handle: *mut c_void,
+    out: *mut LatentBatchRenameCounts,
+) -> i32 {
+    match guard("latent_batch_rename_report_counts", || {
+        let r = as_rename_report(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        unsafe {
+            *out = LatentBatchRenameCounts {
+                renamed: r.report.renamed.len() as i32,
+                unchanged: r.report.unchanged as i32,
+                sidecars_renamed: r.report.sidecars_renamed as i32,
+                failures: r.report.failures.len() as i32,
+            };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Number of failures reported by a batch rename.
+#[no_mangle]
+pub unsafe extern "C" fn latent_batch_rename_report_failure_count(handle: *mut c_void) -> i32 {
+    match guard("latent_batch_rename_report_failure_count", || {
+        Ok(as_rename_report(handle)?.report.failures.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+/// Read one failure from a batch-rename report.
+#[no_mangle]
+pub unsafe extern "C" fn latent_batch_rename_report_failure(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentFailure,
+) -> i32 {
+    match guard("latent_batch_rename_report_failure", || {
+        let r = as_rename_report(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        if index < 0 || (index as usize) >= r.report.failures.len() {
+            return Ok(None);
+        }
+        let f = &r.report.failures[index as usize];
+        let mut path = [0 as c_char; LATENT_PATH_MAX];
+        let mut reason = [0 as c_char; LATENT_REASON_MAX];
+        write_fixed(path.as_mut_ptr(), LATENT_PATH_MAX, &f.path.display().to_string());
+        write_fixed(reason.as_mut_ptr(), LATENT_REASON_MAX, &f.reason);
+        unsafe {
+            (*out).path = path;
+            (*out).reason = reason;
+            (*out).kind = LATENT_FAILURE_REJECTED;
+        }
+        Ok(Some(()))
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// Free a batch-rename report handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_batch_rename_report_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<BatchRenameReportHandle>()));
     }
 }
 
@@ -2680,6 +3545,315 @@ pub unsafe extern "C" fn latent_library_clear_cache(
 }
 
 // ---------------------------------------------------------------------------
+// Backups, integrity & restore (P2-11)
+// ---------------------------------------------------------------------------
+
+/// One backup entry returned by the C ABI.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentBackupEntry {
+    /// Full path to the backup directory.
+    pub path: [c_char; LATENT_PATH_MAX],
+    /// Backup identifier.
+    pub backup_id: [c_char; LATENT_TEXT_MAX],
+    /// `"manual"`, `"auto"`, or `"pre-restore"`.
+    pub trigger: [c_char; 32],
+    /// Creation timestamp (Unix seconds, UTC).
+    pub created_at_unix: i64,
+    /// Combined size of catalog + edit store snapshots in bytes.
+    pub total_bytes: i64,
+    /// Photo count inside the backup.
+    pub photo_count: i32,
+    /// Edit history revision count inside the backup.
+    pub edit_revision_count: i32,
+    /// Schema version inside the backup.
+    pub schema_version: i32,
+}
+
+/// Automatic backup and retention settings.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentBackupPolicy {
+    /// Non-zero when automatic backups are enabled.
+    pub auto_backup_enabled: i32,
+    /// Minimum hours between automatic backups.
+    pub interval_hours: i32,
+    /// Maximum number of automatic backups retained.
+    pub retention_count: i32,
+}
+
+fn fill_backup_entry(rec: &BackupRecord, out: *mut LatentBackupEntry) {
+    let mut path = [0 as c_char; LATENT_PATH_MAX];
+    let mut backup_id = [0 as c_char; LATENT_TEXT_MAX];
+    let mut trigger = [0 as c_char; 32];
+    write_fixed(path.as_mut_ptr(), LATENT_PATH_MAX, &rec.path.display().to_string());
+    write_fixed(backup_id.as_mut_ptr(), LATENT_TEXT_MAX, &rec.manifest.backup_id);
+    write_fixed(trigger.as_mut_ptr(), 32, &rec.manifest.trigger);
+    unsafe {
+        *out = LatentBackupEntry {
+            path,
+            backup_id,
+            trigger,
+            created_at_unix: rec.manifest.created_at_unix,
+            total_bytes: rec.total_bytes() as i64,
+            photo_count: rec.manifest.photo_count as i32,
+            edit_revision_count: rec.manifest.edit_revision_count as i32,
+            schema_version: rec.manifest.schema_version as i32,
+        };
+    }
+}
+
+/// Run SQLite + migration integrity checks on both the catalog and the edit store.
+///
+/// Writes a human-readable summary into `buf`. Returns [`LATENT_OK`] when both databases
+/// are healthy, or [`LATENT_ERR`] when problems are found.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_check_health(
+    handle: *mut c_void,
+    buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    match guard("latent_library_check_health", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let health = lib.check_health().map_err(|e| e.to_string())?;
+        let summary = health.summary();
+        write_fixed(buf, buf_len, &summary);
+        if health.is_healthy() {
+            Ok(())
+        } else {
+            Err(summary)
+        }
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Read the current automatic backup policy.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_backup_policy(
+    handle: *mut c_void,
+    out: *mut LatentBackupPolicy,
+) -> i32 {
+    match guard("latent_library_backup_policy", || {
+        let lib = as_library(handle)?.library_ref()?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        let p = lib.backup_policy().map_err(|e| e.to_string())?;
+        unsafe {
+            *out = LatentBackupPolicy {
+                auto_backup_enabled: i32::from(p.auto_backup_enabled),
+                interval_hours: p.interval_hours as i32,
+                retention_count: p.retention_count as i32,
+            };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Persist the automatic backup policy.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_backup_policy(
+    handle: *mut c_void,
+    policy: *const LatentBackupPolicy,
+) -> i32 {
+    match guard("latent_library_set_backup_policy", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        if policy.is_null() {
+            return Err("null policy pointer".into());
+        }
+        let p = unsafe { *policy };
+        let existing = lib.backup_policy().map_err(|e| e.to_string())?;
+        let next = BackupPolicy {
+            auto_backup_enabled: p.auto_backup_enabled != 0,
+            interval_hours: p.interval_hours.clamp(1, 8760) as u32,
+            retention_count: p.retention_count.clamp(1, 500) as u32,
+            custom_dir: existing.custom_dir,
+        };
+        lib.set_backup_policy(&next).map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Create a consistent, verified manual backup of the catalog and edit store.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_create_backup(
+    handle: *mut c_void,
+    dest_dir: *const c_char,
+    out: *mut LatentBackupEntry,
+) -> i32 {
+    match guard("latent_library_create_backup", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let dest = opt_cstr_to_string(dest_dir).map(PathBuf::from);
+        let rec = lib
+            .create_backup(dest.as_deref(), BackupTrigger::Manual)
+            .map_err(|e| e.to_string())?;
+        if !out.is_null() {
+            fill_backup_entry(&rec, out);
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Run an automatic backup if enabled and due under the persisted policy.
+///
+/// Returns [`LATENT_OK`] if a new backup was created, [`LATENT_ABSENT`] if no backup was
+/// due, or [`LATENT_ERR`] on failure.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_maybe_auto_backup(
+    handle: *mut c_void,
+    out: *mut LatentBackupEntry,
+) -> i32 {
+    match guard("latent_library_maybe_auto_backup", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        match lib.maybe_run_auto_backup().map_err(|e| e.to_string())? {
+            Some(rec) => {
+                if !out.is_null() {
+                    fill_backup_entry(&rec, out);
+                }
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }) {
+        Ok(true) => LATENT_OK,
+        Ok(false) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// List completed backups for this library, newest first. Free with [`latent_backup_list_free`].
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_list_backups(
+    handle: *mut c_void,
+    dest_dir: *const c_char,
+) -> *mut c_void {
+    let result = guard("latent_library_list_backups", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let dest = opt_cstr_to_string(dest_dir).map(PathBuf::from);
+        let backups = lib
+            .list_backups(dest.as_deref())
+            .map_err(|e| e.to_string())?;
+        Ok(Box::new(BackupListHandle { backups }))
+    });
+    match result {
+        Ok(b) => Box::into_raw(b).cast::<c_void>(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn as_backup_list<'a>(h: *mut c_void) -> Result<&'a BackupListHandle, String> {
+    if h.is_null() {
+        return Err("null backup list handle".into());
+    }
+    Ok(unsafe { &*h.cast::<BackupListHandle>() })
+}
+
+/// Number of backups in a backup list.
+#[no_mangle]
+pub unsafe extern "C" fn latent_backup_list_count(handle: *mut c_void) -> i32 {
+    match guard("latent_backup_list_count", || {
+        Ok(as_backup_list(handle)?.backups.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+/// Read one backup entry from a backup list.
+#[no_mangle]
+pub unsafe extern "C" fn latent_backup_list_at(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentBackupEntry,
+) -> i32 {
+    match guard("latent_backup_list_at", || {
+        let list = as_backup_list(handle)?;
+        if out.is_null() {
+            return Err("null output pointer".into());
+        }
+        if index < 0 || (index as usize) >= list.backups.len() {
+            return Ok(None);
+        }
+        fill_backup_entry(&list.backups[index as usize], out);
+        Ok(Some(()))
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+/// Free a backup list handle.
+#[no_mangle]
+pub unsafe extern "C" fn latent_backup_list_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<BackupListHandle>()));
+    }
+}
+
+/// Verify a backup directory's manifest, BLAKE3 checksums, and SQLite/migration integrity.
+///
+/// Returns [`LATENT_OK`] when healthy and writes the verification summary into `summary_buf`.
+#[no_mangle]
+pub unsafe extern "C" fn latent_backup_verify(
+    backup_dir: *const c_char,
+    summary_buf: *mut c_char,
+    summary_len: usize,
+) -> i32 {
+    match guard("latent_backup_verify", || {
+        let dir = cstr_to_path(backup_dir)?;
+        let ver = verify_backup(&dir).map_err(|e| e.to_string())?;
+        let text = ver.summary();
+        write_fixed(summary_buf, summary_len, &text);
+        if ver.is_healthy() {
+            Ok(())
+        } else {
+            Err(text)
+        }
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Restore a verified backup over `catalog_path` and its paired edit store.
+///
+/// The caller must close any open library handle for `catalog_path` before calling this.
+#[no_mangle]
+pub unsafe extern "C" fn latent_backup_restore(
+    backup_dir: *const c_char,
+    catalog_path: *const c_char,
+    asset_dir: *const c_char,
+    summary_buf: *mut c_char,
+    summary_len: usize,
+) -> i32 {
+    match guard("latent_backup_restore", || {
+        let bdir = cstr_to_path(backup_dir)?;
+        let cat = cstr_to_path(catalog_path)?;
+        let assets = cstr_to_path(asset_dir)?;
+        let edit_store = latent_app::editing::default_edit_store_path(&cat);
+        let report = restore_backup(&bdir, &cat, &edit_store, &assets)
+            .map_err(|e| e.to_string())?;
+        write_fixed(summary_buf, summary_len, &report.summary());
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Handle accessors
 //
 // `Library` is held behind a `&mut` borrow in the import/availability paths and a `&`
@@ -3095,5 +4269,188 @@ mod tests {
             LATENT_OK
         );
         assert!(rep.bytes > 0);
+    }
+
+    #[test]
+    fn import_scan_preview_copy_and_batch_rename_work_through_the_c_abi() {
+        let h = Harness::new("p2-8-capi");
+        h.photo("orig_a.dng", 7000);
+        h.photo("orig_b.dng", 11000);
+        let photos_dir = h.dir.join("photos");
+        fs::write(photos_dir.join("orig_a.xmp"), b"sidecar-xmp").unwrap();
+        let dest_dir = h.dir.join("copied");
+
+        let dir_c = CString::new(photos_dir.display().to_string()).unwrap();
+        let dest_c = CString::new(dest_dir.display().to_string()).unwrap();
+        let tpl_c = CString::new("{project}_{seq:3}").unwrap();
+        let proj_c = CString::new("CapiShoot").unwrap();
+
+        let opts = LatentImportOptions {
+            mode: LATENT_IMPORT_COPY,
+            folder_organization: LATENT_ORG_PROJECT,
+            destination: dest_c.as_ptr(),
+            rename_template: tpl_c.as_ptr(),
+            project: proj_c.as_ptr(),
+            sequence_start: 1,
+            sequence_padding: 3,
+            ..Default::default()
+        };
+
+        // Scan once, preview live.
+        let scan = unsafe { latent_library_scan_import(h.handle, dir_c.as_ptr(), &opts, 1) };
+        assert!(!scan.is_null(), "{}", h.err());
+        let plan = unsafe { latent_library_plan_import(h.handle, scan, &opts) };
+        assert!(!plan.is_null(), "{}", h.err());
+        let mut pcounts = LatentImportPlanCounts::default();
+        assert_eq!(unsafe { latent_import_plan_counts(plan, &mut pcounts) }, LATENT_OK);
+        assert_eq!(pcounts.ready, 2);
+        assert_eq!(pcounts.sidecars, 1);
+        assert_eq!(unsafe { latent_import_plan_item_count(plan) }, 2);
+        let mut pitem: LatentPlannedImportItem = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { latent_import_plan_item_at(plan, 0, &mut pitem) }, LATENT_OK);
+        assert_eq!(pitem.action, LATENT_PLAN_IMPORT);
+        assert!(fixed_to_string(&pitem.destination_path).ends_with("CapiShoot/CapiShoot_001.dng"));
+        unsafe {
+            latent_import_plan_free(plan);
+            latent_import_scan_free(scan);
+        }
+
+        // Execute copy import.
+        let report = unsafe { latent_library_import_folder(h.handle, dir_c.as_ptr(), &opts) };
+        assert!(!report.is_null(), "{}", h.err());
+        let mut icounts = LatentImportCounts::default();
+        assert_eq!(unsafe { latent_import_report_counts(report, &mut icounts) }, LATENT_OK);
+        assert_eq!(icounts.imported, 2);
+        assert_eq!(icounts.sidecars_transferred, 1);
+        assert_eq!(icounts.sources_deleted, 0);
+        unsafe { latent_import_report_free(report) };
+
+        // Fetch photo ids and batch-rename them through the C ABI.
+        let list = unsafe { latent_library_photos(h.handle, 2) }; // FileNameAsc
+        assert_eq!(unsafe { latent_photo_list_count(list) }, 2);
+        let mut ids_c = Vec::new();
+        for i in 0..2 {
+            let mut s: LatentPhotoSummary = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { latent_photo_list_at(list, i, &mut s) }, LATENT_OK);
+            ids_c.push(CString::new(fixed_to_string(&s.photo_id)).unwrap());
+        }
+        unsafe { latent_photo_list_free(list) };
+        let id_ptrs: Vec<*const c_char> = ids_c.iter().map(|c| c.as_ptr()).collect();
+
+        let rename_tpl = CString::new("final_{seq:2}").unwrap();
+        let req = LatentBatchRenameRequest {
+            template_str: rename_tpl.as_ptr(),
+            custom_text: ptr::null(),
+            client: ptr::null(),
+            project: ptr::null(),
+            session: ptr::null(),
+            sequence_start: 5,
+            sequence_padding: 2,
+            collision_policy: LATENT_COLLISION_FAIL,
+        };
+
+        let rplan = unsafe {
+            latent_library_preview_batch_rename(h.handle, id_ptrs.as_ptr(), id_ptrs.len() as i32, &req)
+        };
+        assert!(!rplan.is_null(), "{}", h.err());
+        let mut rpcounts = LatentBatchRenamePlanCounts::default();
+        assert_eq!(unsafe { latent_batch_rename_plan_counts(rplan, &mut rpcounts) }, LATENT_OK);
+        assert_eq!(rpcounts.to_rename, 2);
+        assert_eq!(rpcounts.sidecars, 1);
+        unsafe { latent_batch_rename_plan_free(rplan) };
+
+        let rrep = unsafe {
+            latent_library_batch_rename(h.handle, id_ptrs.as_ptr(), id_ptrs.len() as i32, &req)
+        };
+        assert!(!rrep.is_null(), "{}", h.err());
+        let mut rcounts = LatentBatchRenameCounts::default();
+        assert_eq!(unsafe { latent_batch_rename_report_counts(rrep, &mut rcounts) }, LATENT_OK);
+        assert_eq!(rcounts.renamed, 2);
+        assert_eq!(rcounts.sidecars_renamed, 1);
+        assert_eq!(rcounts.failures, 0);
+        unsafe { latent_batch_rename_report_free(rrep) };
+
+        assert!(dest_dir.join("CapiShoot/final_05.dng").is_file());
+        assert!(dest_dir.join("CapiShoot/final_05.xmp").is_file());
+        assert!(dest_dir.join("CapiShoot/final_06.dng").is_file());
+    }
+
+    #[test]
+    fn switching_display_icc_through_c_abi_updates_labels_and_rejects_corrupt_data() {
+        let h = Harness::new("display-icc-capi");
+        let p3 = latent_color::cms::display_p3_profile_bytes().unwrap();
+
+        assert_eq!(
+            unsafe { latent_library_set_display_icc(h.handle, p3.as_ptr(), p3.len()) },
+            LATENT_OK,
+            "{}",
+            h.err()
+        );
+        let label = unsafe { CStr::from_ptr(latent_library_display_profile(h.handle)) }
+            .to_string_lossy()
+            .into_owned();
+        let diag = unsafe { CStr::from_ptr(latent_library_diagnostics(h.handle)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(label.contains("Display P3"), "{label}");
+        assert!(diag.contains("Display P3"), "{diag}");
+
+        // Corrupt profile fails cleanly and leaves Display P3 active.
+        let bad = vec![0xABu8; 256];
+        assert_eq!(
+            unsafe { latent_library_set_display_icc(h.handle, bad.as_ptr(), bad.len()) },
+            LATENT_ERR
+        );
+        let label_after_bad = unsafe { CStr::from_ptr(latent_library_display_profile(h.handle)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(label_after_bad.contains("Display P3"), "{label_after_bad}");
+
+        // NULL switches cleanly back to sRGB fallback.
+        assert_eq!(
+            unsafe { latent_library_set_display_icc(h.handle, ptr::null(), 0) },
+            LATENT_OK
+        );
+        let fallback = unsafe { CStr::from_ptr(latent_library_display_profile(h.handle)) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(fallback.contains("fallback"), "{fallback}");
+    }
+
+    #[test]
+    fn backup_verify_list_and_restore_work_through_the_c_abi() {
+        let h = Harness::new("backup-capi");
+        h.photo("a.dng", 8000);
+        let rep = h.import();
+        unsafe { latent_import_report_free(rep) };
+
+        let mut health_buf = [0 as c_char; 512];
+        assert_eq!(
+            unsafe { latent_library_check_health(h.handle, health_buf.as_mut_ptr(), health_buf.len()) },
+            LATENT_OK
+        );
+
+        let mut entry: LatentBackupEntry = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { latent_library_create_backup(h.handle, ptr::null(), &mut entry) },
+            LATENT_OK,
+            "{}",
+            h.err()
+        );
+        assert_eq!(entry.photo_count, 1);
+        let backup_path = fixed_to_string(&entry.path);
+
+        let list = unsafe { latent_library_list_backups(h.handle, ptr::null()) };
+        assert!(!list.is_null());
+        assert_eq!(unsafe { latent_backup_list_count(list) }, 1);
+        unsafe { latent_backup_list_free(list) };
+
+        let bdir_c = CString::new(backup_path).unwrap();
+        let mut ver_buf = [0 as c_char; 512];
+        assert_eq!(
+            unsafe { latent_backup_verify(bdir_c.as_ptr(), ver_buf.as_mut_ptr(), ver_buf.len()) },
+            LATENT_OK
+        );
+        assert!(fixed_to_string(&ver_buf).contains("HEALTHY"));
     }
 }

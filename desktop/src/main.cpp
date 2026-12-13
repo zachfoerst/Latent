@@ -73,20 +73,15 @@ int main(int argc, char *argv[]) {
     const QString assetDir =
         parser.isSet(assetsOpt) ? parser.value(assetsOpt) : latent::defaultAssetDir();
 
-    // Ask macOS for the real display profile. If that fails the core falls back to sRGB and
-    // every report and status line says so — the shell never presents a fallback as if it
-    // had been calibrated against the panel.
-    const QByteArray displayIcc = latent::macosDisplayIcc();
-    const QString iccNote = displayIcc.isEmpty()
-                                ? QStringLiteral("no display profile could be read from macOS; "
-                                                 "rendering against the built-in sRGB fallback")
-                                : QStringLiteral("display profile read from macOS: %1")
-                                      .arg(latent::macosDisplayIccDescription());
+    // Ask macOS for the initial display profile. Once the window is shown, MainWindow
+    // inspects the specific monitor hosting the window and re-reads the ICC profile
+    // automatically whenever the window moves between displays or a profile changes.
+    const latent::DisplayProfileInfo initialDisplay = latent::macosMainDisplayProfile();
 
     QDir().mkpath(QFileInfo(catalogPath).absolutePath());
     QDir().mkpath(assetDir);
 
-    latent::MainWindow window(catalogPath, assetDir, displayIcc, iccNote);
+    latent::MainWindow window(catalogPath, assetDir, initialDisplay);
     window.resize(1440, 900);
     window.show();
     return QApplication::exec();

@@ -855,6 +855,8 @@ dependencies = [
  "latent-raw",
  "latent-render",
  "latent-sync",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

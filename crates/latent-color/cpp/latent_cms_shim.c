@@ -279,6 +279,125 @@ void *latent_cms_srgb_icc(size_t *out_len, char *err, size_t err_len) {
     return buf;
 }
 
+/* Validate that `icc` is a readable RGB ICC profile usable as a display/output target.
+ * Returns 1 if valid, 0 if invalid (writing a human-readable reason into `err`). */
+int latent_cms_validate_rgb_profile(const void *icc, size_t icc_len, char *err, size_t err_len) {
+    cmsHPROFILE prof;
+    cmsColorSpaceSignature cs;
+    set_err(err, err_len, "");
+    if (icc == NULL || icc_len < 128) {
+        set_err(err, err_len, "ICC profile is shorter than the 128-byte ICC header");
+        return 0;
+    }
+    prof = cmsOpenProfileFromMem(icc, (cmsUInt32Number)icc_len);
+    if (prof == NULL) {
+        set_err(err, err_len, "ICC profile could not be opened by Little CMS");
+        return 0;
+    }
+    cs = cmsGetColorSpace(prof);
+    cmsCloseProfile(prof);
+    if (cs != cmsSigRgbData) {
+        set_err(err, err_len, "ICC profile is not an RGB colour space");
+        return 0;
+    }
+    return 1;
+}
+
+static void set_profile_description(cmsHPROFILE prof, const char *desc) {
+    cmsMLU *mlu = cmsMLUalloc(NULL, 1);
+    if (mlu == NULL) return;
+    cmsMLUsetASCII(mlu, "en", "US", desc);
+    cmsWriteTag(prof, cmsSigProfileDescriptionTag, mlu);
+    cmsMLUfree(mlu);
+}
+
+static void *serialise_profile(cmsHPROFILE prof, size_t *out_len, const char *label,
+                               char *err, size_t err_len) {
+    cmsUInt32Number needed = 0;
+    void *buf;
+    if (out_len != NULL) *out_len = 0;
+    if (prof == NULL) {
+        set_err(err, err_len, label);
+        return NULL;
+    }
+    if (!cmsSaveProfileToMem(prof, NULL, &needed) || needed == 0) {
+        cmsCloseProfile(prof);
+        set_err(err, err_len, "lcms2 could not size the RGB profile");
+        return NULL;
+    }
+    buf = malloc(needed);
+    if (buf == NULL) {
+        cmsCloseProfile(prof);
+        set_err(err, err_len, "out of memory sizing the RGB profile buffer");
+        return NULL;
+    }
+    if (!cmsSaveProfileToMem(prof, buf, &needed)) {
+        free(buf);
+        cmsCloseProfile(prof);
+        set_err(err, err_len, "lcms2 could not serialise the RGB profile");
+        return NULL;
+    }
+    cmsCloseProfile(prof);
+    if (out_len != NULL) *out_len = (size_t)needed;
+    return buf;
+}
+
+/* Build a standard Display P3 ICC profile (D65, P3 primaries, tabulated sRGB TRC). */
+void *latent_cms_display_p3_icc_from_curve(const uint16_t *curve16, uint32_t entries,
+                                           size_t *out_len, char *err, size_t err_len) {
+    cmsCIExyY wp = {0.3127, 0.3290, 1.0};
+    cmsCIExyYTRIPLE prim = {
+        {0.6800, 0.3200, 1.0},
+        {0.2650, 0.6900, 1.0},
+        {0.1500, 0.0600, 1.0},
+    };
+    cmsToneCurve *trc;
+    cmsToneCurve *trcs[3];
+    cmsHPROFILE prof;
+
+    if (out_len != NULL) *out_len = 0;
+    if (curve16 == NULL || entries < 2) {
+        set_err(err, err_len, "Display P3 transfer curve needs at least two entries");
+        return NULL;
+    }
+    trc = cmsBuildTabulatedToneCurve16(NULL, entries, curve16);
+    if (trc == NULL) {
+        set_err(err, err_len, "lcms2 could not build the Display P3 transfer curve");
+        return NULL;
+    }
+    trcs[0] = trcs[1] = trcs[2] = trc;
+    prof = cmsCreateRGBProfile(&wp, &prim, trcs);
+    cmsFreeToneCurve(trc);
+    if (prof != NULL) set_profile_description(prof, "Display P3");
+    return serialise_profile(prof, out_len, "lcms2 could not build the Display P3 profile", err,
+                             err_len);
+}
+
+/* Build a standard Adobe RGB (1998) ICC profile (D65, Adobe RGB primaries, gamma 563/256). */
+void *latent_cms_adobe_rgb_icc(size_t *out_len, char *err, size_t err_len) {
+    cmsCIExyY wp = {0.3127, 0.3290, 1.0};
+    cmsCIExyYTRIPLE prim = {
+        {0.6400, 0.3300, 1.0},
+        {0.2100, 0.7100, 1.0},
+        {0.1500, 0.0600, 1.0},
+    };
+    cmsToneCurve *trc = cmsBuildGamma(NULL, 563.0 / 256.0);
+    cmsToneCurve *trcs[3];
+    cmsHPROFILE prof;
+
+    if (out_len != NULL) *out_len = 0;
+    if (trc == NULL) {
+        set_err(err, err_len, "lcms2 could not build the Adobe RGB gamma curve");
+        return NULL;
+    }
+    trcs[0] = trcs[1] = trcs[2] = trc;
+    prof = cmsCreateRGBProfile(&wp, &prim, trcs);
+    cmsFreeToneCurve(trc);
+    if (prof != NULL) set_profile_description(prof, "Adobe RGB (1998)");
+    return serialise_profile(prof, out_len, "lcms2 could not build the Adobe RGB profile", err,
+                             err_len);
+}
+
 /* Human-readable description of an ICC profile, for diagnostics and the UI status bar.
  *
  * Writes a NUL-terminated UTF-8 string into `buf`. Returns the number of characters
