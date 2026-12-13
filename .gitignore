@@ -25,3 +25,10 @@ compile_commands.json
 /ios/build/
 /ios/Latent.xcodeproj/
 /ios/DerivedData/
+
+# Flutter cross-platform mobile build products
+/mobile/build/
+/mobile/.dart_tool/
+/mobile/ios/LatentCore/
+/mobile/ios/Flutter/ephemeral/
+/mobile/android/app/src/main/jniLibs/

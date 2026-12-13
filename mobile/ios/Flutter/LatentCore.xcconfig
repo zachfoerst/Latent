@@ -1,0 +1,4 @@
+OTHER_LDFLAGS[sdk=iphoneos*] = $(inherited) -Wl,-force_load,$(PROJECT_DIR)/LatentCore/iphoneos/liblatent_mobile.a
+OTHER_LDFLAGS[sdk=iphonesimulator*] = $(inherited) -Wl,-force_load,$(PROJECT_DIR)/LatentCore/iphonesimulator/liblatent_mobile.a
+EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64
+STRIP_STYLE = debugging

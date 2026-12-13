@@ -66,9 +66,10 @@ impl Mac {
                 preview_height: 1707,
                 source_width: 6000,
                 source_height: 4000,
-                session_id: String::new(),
-                session_name: String::new(),
-                folder: String::new(),
+                session_id: "street-session".into(),
+                session_name: "Street".into(),
+                folder: "capture".into(),
+                ..Default::default()
             })
             .unwrap();
         data
@@ -401,4 +402,103 @@ fn protocol_version_mismatch_is_reported() {
     .unwrap();
     let r: Response = serde_json::from_slice(&ch.recv().unwrap()).unwrap();
     assert!(matches!(r, Response::Error { ref code, .. } if code == "protocol_mismatch"), "{r:?}");
+}
+
+#[test]
+fn culling_metadata_syncs_two_way_merges_and_preserves_conflicts() {
+    let mac = Mac::start("culling");
+    mac.share(A, 128);
+    let mut phone = Phone::new("culling-phone");
+    pair(&mac, &mut phone);
+    phone.sync(&mac).unwrap();
+
+    // Independent changes: phone sets 4 stars + pick, Mac sets Green label (4) + keywords.
+    phone.store.set_local_culling(A, Some(4), None, Some(1)).unwrap();
+    mac.store()
+        .apply_local_culling(A, None, Some(4), None, Some(&["street".into(), "tokyo".into()]))
+        .unwrap();
+
+    let r = phone.sync(&mac).unwrap();
+    assert_eq!(r.new_conflicts, 0);
+    let mac_c = mac.store().culling_state(A).unwrap();
+    assert_eq!((mac_c.rating, mac_c.color_label, mac_c.pick_flag), (4, 4, 1));
+    let phone_a = phone.store.assets().unwrap().remove(0);
+    assert_eq!((phone_a.rating, phone_a.color_label, phone_a.pick_flag), (4, 4, 1));
+    assert_eq!(phone_a.keywords, vec!["street".to_string(), "tokyo".to_string()]);
+    assert_eq!(phone_a.session_id, "street-session");
+    assert_eq!(phone_a.session_name, "Street");
+    assert_eq!(phone_a.folder, "capture");
+
+    // Same-field concurrent culling edits: Mac sets 5 stars, phone sets 2 stars -> conflict.
+    mac.store().apply_local_culling(A, Some(5), None, None, None).unwrap();
+    phone.store.set_local_culling(A, Some(2), None, None).unwrap();
+    let r = phone.sync(&mac).unwrap();
+    assert_eq!(r.new_conflicts, 1);
+    assert_eq!(mac.store().culling_state(A).unwrap().rating, 5);
+    let conflicts = phone.store.conflicts().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].field, "culling.rating");
+
+    // Resolve keeping iPhone's 2 stars.
+    phone.store.resolve_conflict(conflicts[0].conflict_id, true).unwrap();
+    phone.sync(&mac).unwrap();
+    assert_eq!(mac.store().culling_state(A).unwrap().rating, 2);
+    assert_eq!(phone.store.local_culling(A).unwrap().rating, 2);
+    assert!(phone.store.conflicts().unwrap().is_empty());
+}
+
+#[test]
+fn phone_undo_and_redo_persist_across_restarts_and_sync_to_mac() {
+    let mac = Mac::start("phone-undo");
+    mac.share(A, 128);
+    // Mac already has an edit before the phone starts.
+    mac.store().apply_local_edit(A, &[(Field::Exposure, json!(0.5))]).unwrap();
+
+    let mut phone = Phone::new("phone-undo-client");
+    pair(&mac, &mut phone);
+    phone.sync(&mac).unwrap();
+
+    // Baseline is Mac's 0.5 EV; nothing to undo yet.
+    let h = phone.store.history_state(A).unwrap();
+    assert!(!h.can_undo && !h.can_redo);
+
+    phone.edit(A, |p| p.exposure = 1.25);
+    phone.edit(A, |p| p.contrast = 30.0);
+    let h = phone.store.history_state(A).unwrap();
+    assert_eq!((h.can_undo, h.can_redo, h.cursor, h.len), (true, false, 2, 2));
+
+    // Undo one step -> back to exposure=1.25, contrast=0.
+    let p = phone.store.undo(A).unwrap().unwrap();
+    assert_eq!((p.exposure, p.contrast), (1.25, 0.0));
+    let h = phone.store.history_state(A).unwrap();
+    assert_eq!((h.can_undo, h.can_redo, h.cursor, h.len), (true, true, 1, 2));
+
+    // Survive app kill / reopen.
+    let mut phone = phone.reopen();
+    let h = phone.store.history_state(A).unwrap();
+    assert_eq!((h.can_undo, h.can_redo, h.cursor, h.len), (true, true, 1, 2));
+
+    // Undo to baseline -> back to Mac's 0.5 EV.
+    let p = phone.store.undo(A).unwrap().unwrap();
+    assert_eq!((p.exposure, p.contrast), (0.5, 0.0));
+    assert_eq!(phone.store.undo(A).unwrap(), None);
+
+    // Redo twice -> back to exposure=1.25, contrast=30.0.
+    let p = phone.store.redo(A).unwrap().unwrap();
+    assert_eq!((p.exposure, p.contrast), (1.25, 0.0));
+    let p = phone.store.redo(A).unwrap().unwrap();
+    assert_eq!((p.exposure, p.contrast), (1.25, 30.0));
+    assert_eq!(phone.store.redo(A).unwrap(), None);
+
+    // Sync sends the current state cleanly to the Mac.
+    phone.sync(&mac).unwrap();
+    let (mac_p, _) = mac.store().edit_state(A).unwrap();
+    assert_eq!((mac_p.exposure, mac_p.contrast), (1.25, 30.0));
+
+    // Undo after sync queues a new op and updates the Mac.
+    let p = phone.store.undo(A).unwrap().unwrap();
+    assert_eq!((p.exposure, p.contrast), (1.25, 0.0));
+    phone.sync(&mac).unwrap();
+    let (mac_p, _) = mac.store().edit_state(A).unwrap();
+    assert_eq!((mac_p.exposure, mac_p.contrast), (1.25, 0.0));
 }

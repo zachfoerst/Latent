@@ -35,9 +35,7 @@ fn share(s: &mut ServerStore, path: &std::path::Path) {
         preview_height: 3,
         source_width: 8,
         source_height: 6,
-        session_id: String::new(),
-        session_name: String::new(),
-        folder: String::new(),
+        ..Default::default()
     })
     .unwrap();
 }

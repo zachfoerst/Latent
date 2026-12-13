@@ -1,4 +1,97 @@
 import Foundation
+import SwiftUI
+import CoreGraphics
+import UIKit
+
+/// Output colour space passed to `latent_m_render`.
+enum OutputColorSpace: Int32, CaseIterable, Identifiable, Sendable {
+    case srgb = 0
+    case displayP3 = 1
+
+    var id: Int32 { rawValue }
+
+    var label: String {
+        switch self {
+        case .srgb: return "sRGB"
+        case .displayP3: return "Display P3"
+        }
+    }
+
+    var cgColorSpace: CGColorSpace {
+        switch self {
+        case .srgb:
+            return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        case .displayP3:
+            return CGColorSpace(name: CGColorSpace.displayP3)
+                ?? CGColorSpace(name: CGColorSpace.sRGB)
+                ?? CGColorSpaceCreateDeviceRGB()
+        }
+    }
+
+    /// Best colour space for the current device display (Display P3 on wide-gamut iPhones).
+    static var preferredDisplay: OutputColorSpace {
+        UITraitCollection.current.displayGamut == .P3 ? .displayP3 : .srgb
+    }
+}
+
+/// Catalog color labels (matches desktop schema migration v4).
+enum ColorLabel: Int, CaseIterable, Identifiable, Sendable {
+    case none = 0
+    case red = 1
+    case orange = 2
+    case yellow = 3
+    case green = 4
+    case blue = 5
+
+    var id: Int { rawValue }
+
+    var name: String {
+        switch self {
+        case .none: return "None"
+        case .red: return "Red"
+        case .orange: return "Orange"
+        case .yellow: return "Yellow"
+        case .green: return "Green"
+        case .blue: return "Blue"
+        }
+    }
+
+    var swiftUIColor: Color {
+        switch self {
+        case .none: return .clear
+        case .red: return .red
+        case .orange: return .orange
+        case .yellow: return .yellow
+        case .green: return .green
+        case .blue: return .blue
+        }
+    }
+}
+
+/// Catalog pick/reject flag (matches desktop schema migration v4).
+enum PickFlag: Int, CaseIterable, Identifiable, Sendable {
+    case rejected = -1
+    case unflagged = 0
+    case picked = 1
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .rejected: return "Rejected"
+        case .unflagged: return "Unflagged"
+        case .picked: return "Picked"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .rejected: return "xmark.circle.fill"
+        case .unflagged: return "circle"
+        case .picked: return "checkmark.circle.fill"
+        }
+    }
+}
 
 /// `latent-edit/v1`. Field meanings, ranges and units are defined once, in
 /// crates/latent-edit/src/params.rs; the core clamps and quantises whatever we send.
@@ -41,6 +134,15 @@ struct EditParams: Codable, Equatable, Sendable {
     var before: EditParams { var p = EditParams(); p.crop = crop; return p }
 }
 
+struct HistoryState: Codable, Equatable, Sendable {
+    let can_undo: Bool
+    let can_redo: Bool
+    let cursor: Int
+    let len: Int
+
+    static let empty = HistoryState(can_undo: false, can_redo: false, cursor: 0, len: 0)
+}
+
 struct Asset: Codable, Identifiable, Equatable, Hashable, Sendable {
     let asset_id: String
     let file_name: String
@@ -58,6 +160,11 @@ struct Asset: Codable, Identifiable, Equatable, Hashable, Sendable {
     let session_id: String
     let session_name: String
     let folder: String
+    let rating: Int
+    let color_label: Int
+    let pick_flag: Int
+    let keywords: [String]
+
     var id: String { asset_id }
     var isReady: Bool { preview_state == "ready" }
     var editParams: EditParams {
@@ -82,7 +189,14 @@ struct Asset: Codable, Identifiable, Equatable, Hashable, Sendable {
         session_id = try c.decodeIfPresent(String.self, forKey: .session_id) ?? ""
         session_name = try c.decodeIfPresent(String.self, forKey: .session_name) ?? ""
         folder = try c.decodeIfPresent(String.self, forKey: .folder) ?? ""
+        rating = try c.decodeIfPresent(Int.self, forKey: .rating) ?? 0
+        color_label = try c.decodeIfPresent(Int.self, forKey: .color_label) ?? 0
+        pick_flag = try c.decodeIfPresent(Int.self, forKey: .pick_flag) ?? 0
+        keywords = try c.decodeIfPresent([String].self, forKey: .keywords) ?? []
     }
+
+    var colorLabelEnum: ColorLabel { ColorLabel(rawValue: color_label) ?? .none }
+    var pickFlagEnum: PickFlag { PickFlag(rawValue: pick_flag) ?? .unflagged }
 
     /// Display name for the session this asset belongs to (or "Library" when unscoped).
     var sessionDisplayName: String {
@@ -124,6 +238,32 @@ struct Conflict: Codable, Identifiable, Equatable, Sendable {
     let mac_origin: String
     let state: String
     var id: Int64 { conflict_id }
+
+    var displayField: String {
+        switch field {
+        case "culling.rating": return "Rating"
+        case "culling.color_label": return "Color label"
+        case "culling.pick_flag": return "Pick flag"
+        default: return field.capitalized
+        }
+    }
+
+    func formatValue(_ v: JSONValue) -> String {
+        if case .number(let d) = v {
+            let n = Int(d.rounded())
+            switch field {
+            case "culling.rating":
+                return n > 0 ? String(repeating: "★", count: min(5, max(0, n))) : "Unrated"
+            case "culling.color_label":
+                return (ColorLabel(rawValue: n) ?? .none).name
+            case "culling.pick_flag":
+                return (PickFlag(rawValue: n) ?? .unflagged).label
+            default:
+                break
+            }
+        }
+        return v.description
+    }
 }
 
 /// Minimal JSON value for displaying conflict values.
@@ -194,6 +334,7 @@ struct PreviewMetadata: Codable, Equatable, Sendable {
     let source_width: Int
     let source_height: Int
     let working_space: String
+    let working_space_version: String?
     let reference_white: Double
     let camera: String
     let lens: String
@@ -201,6 +342,9 @@ struct PreviewMetadata: Codable, Equatable, Sendable {
     let shutter_seconds: Double
     let aperture: Double
     let focal_length_mm: Double
+    let capture_time_unix: Int64?
     let mantissa_bits: Int
+    let as_shot_kelvin: Double?
+    let produced_by: String?
     let source_file_name: String
 }

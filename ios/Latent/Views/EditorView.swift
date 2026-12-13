@@ -6,20 +6,28 @@ struct EditorView: View {
     let core: Core
 
     enum Tool: String, CaseIterable, Identifiable {
-        case light = "Light", color = "Color", crop = "Crop"
+        case light = "Light", color = "Color", crop = "Crop", cull = "Cull"
         var id: String { rawValue }
     }
 
     @StateObject private var renderer: LiveRenderer
     @State private var params: EditParams
     @State private var committed: EditParams
+    @State private var history: HistoryState = .empty
     @State private var tool: Tool = .light
     @State private var showBefore = false
+    @State private var splitView = false
+    @State private var splitRatio: CGFloat = 0.5
     @State private var canvas: CGSize = .zero
-    @State private var exportURL: URL?
-    @State private var exportError: String?
-    @State private var exporting = false
+    @State private var showExport = false
+    @State private var showInfo = false
     @State private var meta: PreviewMetadata?
+
+    // Zoom & pan state (active when not cropping or split-viewing).
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var steadyZoom: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var steadyPan: CGSize = .zero
 
     init(asset: Asset, core: Core) {
         self.asset = asset
@@ -28,6 +36,11 @@ struct EditorView: View {
         let p = (try? core.params(asset: asset.asset_id)) ?? asset.editParams
         _params = State(initialValue: p)
         _committed = State(initialValue: p)
+    }
+
+    /// Always read live asset state from `AppModel` so culling & sync updates reflect immediately.
+    private var liveAsset: Asset {
+        model.assets.first(where: { $0.asset_id == asset.asset_id }) ?? asset
     }
 
     private var conflicts: [Conflict] { model.conflicts.filter { $0.asset_id == asset.asset_id } }
@@ -39,32 +52,47 @@ struct EditorView: View {
             controls
         }
         .background(Color.black)
-        .navigationTitle(asset.file_name)
+        .navigationTitle(liveAsset.file_name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button { performUndo() } label: { Image(systemName: "arrow.uturn.backward") }
+                    .disabled(!history.can_undo)
+                    .accessibilityLabel("Undo")
+
+                Button { performRedo() } label: { Image(systemName: "arrow.uturn.forward") }
+                    .disabled(!history.can_redo)
+                    .accessibilityLabel("Redo")
+
+                Button { showInfo = true } label: { Image(systemName: "info.circle") }
+                    .accessibilityLabel("Photo info")
+
                 Menu {
-                    Button("Reset all adjustments", role: .destructive) { params = .neutral; commit() }
-                    Divider()
-                    Button { Task { await export() } } label: {
+                    Button { showExport = true } label: {
                         Label("Export JPEG (preview resolution)", systemImage: "square.and.arrow.up")
                     }
+                    Divider()
+                    Button("Reset all adjustments", role: .destructive) { params = .neutral; commit() }
                 } label: { Image(systemName: "ellipsis.circle") }
             }
         }
-        .sheet(item: Binding(get: { exportURL.map(ExportItem.init) }, set: { if $0 == nil { exportURL = nil } })) { item in
-            ExportSheet(url: item.url, meta: meta)
+        .sheet(isPresented: $showExport) {
+            ExportSheet(core: core, asset: liveAsset, params: params, meta: meta)
         }
-        .alert("Export failed", isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
-            Button("OK") { exportError = nil }
-        } message: { Text(exportError ?? "") }
-        .onAppear { meta = try? core.previewMetadata(asset: asset.asset_id) }
-        .onChange(of: asset.params) { _, _ in
+        .sheet(isPresented: $showInfo) {
+            PhotoInfoSheet(asset: liveAsset, meta: meta, displayColorSpace: model.displayColorSpace)
+        }
+        .onAppear {
+            meta = try? core.previewMetadata(asset: asset.asset_id)
+            refreshHistory()
+        }
+        .onChange(of: liveAsset.params) { _, _ in
             // A sync brought new server values for fields we are not editing.
             if let fresh = try? core.params(asset: asset.asset_id), fresh != committed {
                 committed = fresh
                 params = fresh
+                refreshHistory()
                 requestRender()
             }
         }
@@ -77,16 +105,36 @@ struct EditorView: View {
         return tool == .crop ? base.uncropped : base
     }
 
+    private var splitBeforeParams: EditParams? {
+        guard splitView && tool != .crop && !showBefore else { return nil }
+        return params.before
+    }
+
+    private var statusBadgeText: String {
+        if showBefore { return "Before" }
+        if splitView && tool != .crop { return "Before / After" }
+        let dims = meta.map { "\($0.width)×\($0.height)" } ?? ""
+        return "Preview \(dims) · \(model.displayColorSpace.label)"
+    }
+
     private var canvasView: some View {
         GeometryReader { geo in
             ZStack {
                 if let img = renderer.image {
-                    Image(decorative: img, scale: UIScreen.main.scale)
-                        .resizable()
-                        .scaledToFit()
-                        .overlay {
-                            if tool == .crop {
-                                GeometryReader { g in CropOverlay(crop: $params.crop, aspect: nil, onCommit: commit).frame(width: g.size.width, height: g.size.height) }
+                    imageLayer(img)
+                        .scaleEffect(canZoom ? zoomScale : 1.0)
+                        .offset(canZoom ? panOffset : .zero)
+                        .gesture(canZoom ? zoomGesture : nil)
+                        .simultaneousGesture(canZoom && zoomScale > 1.01 ? panGesture : nil)
+                        .onTapGesture(count: 2) {
+                            guard canZoom else { return }
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                if zoomScale > 1.05 {
+                                    resetZoom()
+                                } else {
+                                    zoomScale = 2.5
+                                    steadyZoom = 2.5
+                                }
                             }
                         }
                 } else if let e = renderer.error {
@@ -96,16 +144,42 @@ struct EditorView: View {
                 }
                 VStack {
                     Spacer()
-                    HStack {
-                        Text(showBefore ? "Before" : "Preview \(meta.map { "\($0.width)×\($0.height)" } ?? "")")
+                    HStack(spacing: 8) {
+                        Text(statusBadgeText)
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 8).padding(.vertical, 4)
                             .background(.black.opacity(0.55), in: Capsule())
                             .foregroundStyle(.white)
+                        if zoomScale > 1.05 && canZoom {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) { resetZoom() }
+                            } label: {
+                                Text(String(format: "%.1f×", zoomScale))
+                                    .font(.caption2.weight(.medium).monospacedDigit())
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(.black.opacity(0.55), in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                        }
                         Spacer()
+                        if tool != .crop {
+                            Button {
+                                splitView.toggle()
+                                if splitView { resetZoom() }
+                                requestRender()
+                            } label: {
+                                Image(systemName: "square.split.2x1")
+                                    .padding(8)
+                                    .background(splitView ? Color.accentColor : Color.black.opacity(0.55), in: Circle())
+                                    .foregroundStyle(.white)
+                            }
+                            .accessibilityLabel("Toggle before and after split view")
+                        }
                         Button {} label: {
                             Image(systemName: "rectangle.lefthalf.inset.filled")
-                                .padding(8).background(.black.opacity(0.55), in: Circle()).foregroundStyle(.white)
+                                .padding(8)
+                                .background(showBefore ? Color.accentColor : Color.black.opacity(0.55), in: Circle())
+                                .foregroundStyle(.white)
                         }
                         .accessibilityLabel("Hold to show before")
                         .simultaneousGesture(DragGesture(minimumDistance: 0)
@@ -116,20 +190,92 @@ struct EditorView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .onAppear { canvas = geo.size; requestRender() }
             .onChange(of: geo.size) { _, s in canvas = s; requestRender() }
         }
         .padding(.vertical, 8)
     }
 
+    @ViewBuilder
+    private func imageLayer(_ img: CGImage) -> some View {
+        Image(decorative: img, scale: UIScreen.main.scale)
+            .resizable()
+            .scaledToFit()
+            .overlay {
+                if tool == .crop {
+                    GeometryReader { g in
+                        CropOverlay(crop: $params.crop, aspect: nil, onCommit: commit)
+                            .frame(width: g.size.width, height: g.size.height)
+                    }
+                } else if splitView, !showBefore, let beforeImg = renderer.beforeImage {
+                    GeometryReader { g in
+                        SplitCompareOverlay(beforeImage: beforeImg, ratio: $splitRatio)
+                            .frame(width: g.size.width, height: g.size.height)
+                    }
+                }
+            }
+    }
+
+    private var canZoom: Bool { tool != .crop && !splitView }
+
+    private var zoomGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { v in
+                zoomScale = min(max(1.0, steadyZoom * v), 5.0)
+                if zoomScale <= 1.01 {
+                    panOffset = .zero
+                    steadyPan = .zero
+                }
+            }
+            .onEnded { _ in
+                steadyZoom = zoomScale
+                if zoomScale <= 1.05 { resetZoom() }
+            }
+    }
+
+    private var panGesture: some Gesture {
+        DragGesture()
+            .onChanged { v in
+                panOffset = CGSize(width: steadyPan.width + v.translation.width, height: steadyPan.height + v.translation.height)
+            }
+            .onEnded { _ in
+                steadyPan = panOffset
+            }
+    }
+
+    private func resetZoom() {
+        zoomScale = 1.0
+        steadyZoom = 1.0
+        panOffset = .zero
+        steadyPan = .zero
+    }
+
     private func requestRender() {
         let scale = UIScreen.main.scale
         let w = Int(max(canvas.width, 100) * scale)
         let h = Int(max(canvas.height, 100) * scale)
-        renderer.request(displayParams, maxWidth: w, maxHeight: h)
+        renderer.request(
+            displayParams,
+            beforeParams: splitBeforeParams,
+            maxWidth: w,
+            maxHeight: h,
+            colorSpace: model.displayColorSpace
+        )
     }
 
     // MARK: controls
+
+    private var temperatureFormattedValue: String {
+        if let asShot = meta?.as_shot_kelvin, asShot > 0 {
+            let k = Core.kelvinLabel(asShot: asShot, temperature: params.temperature)
+            if k > 0 {
+                let rounded = Int((k / 10.0).rounded()) * 10
+                return "\(rounded) K"
+            }
+        }
+        return String(format: "%+.0f mired", params.temperature)
+    }
 
     private var controls: some View {
         VStack(spacing: 10) {
@@ -137,27 +283,39 @@ struct EditorView: View {
                 ForEach(Tool.allCases) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
-            .onChange(of: tool) { _, _ in requestRender() }
+            .onChange(of: tool) { _, newTool in
+                if newTool == .crop { resetZoom() }
+                requestRender()
+            }
 
             switch tool {
             case .light:
-                ParamSlider(label: "Exposure", value: $params.exposure, range: -5...5, format: "%+.2f EV", step: 0.01,
+                ParamSlider(label: "Exposure", value: $params.exposure, range: -5...5, valueText: String(format: "%+.2f EV", params.exposure), step: 0.01,
                             onChange: requestRender, onCommit: commit)
-                ParamSlider(label: "Contrast", value: $params.contrast, range: -100...100, format: "%+.0f", step: 1,
+                ParamSlider(label: "Contrast", value: $params.contrast, range: -100...100, valueText: String(format: "%+.0f", params.contrast), step: 1,
                             onChange: requestRender, onCommit: commit)
             case .color:
-                ParamSlider(label: "Temperature", value: $params.temperature, range: -100...100, format: "%+.0f", step: 1,
+                ParamSlider(label: "Temperature", value: $params.temperature, range: -100...100, valueText: temperatureFormattedValue, step: 1,
                             onChange: requestRender, onCommit: commit)
-                ParamSlider(label: "Tint", value: $params.tint, range: -100...100, format: "%+.0f", step: 1,
+                if let asShot = meta?.as_shot_kelvin, asShot > 0 {
+                    HStack {
+                        Text("As shot ≈ \(Int((asShot / 10.0).rounded()) * 10) K · stored as relative mireds")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                }
+                ParamSlider(label: "Tint", value: $params.tint, range: -100...100, valueText: String(format: "%+.0f", params.tint), step: 1,
                             onChange: requestRender, onCommit: commit)
-                ParamSlider(label: "Saturation", value: $params.saturation, range: -100...100, format: "%+.0f", step: 1,
+                ParamSlider(label: "Saturation", value: $params.saturation, range: -100...100, valueText: String(format: "%+.0f", params.saturation), step: 1,
                             onChange: requestRender, onCommit: commit)
             case .crop:
-                CropControls(crop: $params.crop, sourceAspect: Double(asset.source_width) / Double(max(asset.source_height, 1)),
+                CropControls(crop: $params.crop, sourceAspect: Double(liveAsset.source_width) / Double(max(liveAsset.source_height, 1)),
                              onCommit: commit)
+            case .cull:
+                CullControls(asset: liveAsset)
             }
             HStack {
-                Text(params == committed ? "Saved on this iPhone" : "Editing…")
+                Text(params == committed ? "Saved on this iPhone · Rev \(liveAsset.server_revision)" : "Editing…")
                 Spacer()
                 Text(String(format: "%.0f ms", renderer.lastMillis)).monospacedDigit()
             }
@@ -168,35 +326,190 @@ struct EditorView: View {
         .environment(\.colorScheme, .dark)
     }
 
+    private func refreshHistory() {
+        history = model.historyState(asset: asset.asset_id)
+    }
+
     private func commit() {
         requestRender()
         guard params != committed else { return }
         committed = params
         model.commit(asset: asset.asset_id, params: params)
+        refreshHistory()
     }
 
-    // MARK: export
+    private func performUndo() {
+        if let next = model.undo(asset: asset.asset_id) {
+            committed = next
+            params = next
+            refreshHistory()
+            requestRender()
+        }
+    }
 
-    private func export() async {
-        guard !exporting else { return }
-        exporting = true
-        defer { exporting = false }
-        let p = params
-        let a = asset
-        do {
-            let url = try await Task.detached(priority: .userInitiated) { [core] in
-                try Exporter.exportJPEG(core: core, asset: a, params: p)
-            }.value
-            exportURL = url
-        } catch {
-            exportError = error.localizedDescription
+    private func performRedo() {
+        if let next = model.redo(asset: asset.asset_id) {
+            committed = next
+            params = next
+            refreshHistory()
+            requestRender()
         }
     }
 }
 
-private struct ExportItem: Identifiable {
-    let url: URL
-    var id: String { url.path }
+/// Interactive draggable vertical Before/After divider rendered directly over the After image.
+private struct SplitCompareOverlay: View {
+    let beforeImage: CGImage
+    @Binding var ratio: CGFloat
+
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width
+            let h = g.size.height
+            let splitX = min(max(0.05, ratio), 0.95) * w
+
+            ZStack(alignment: .topLeading) {
+                Image(decorative: beforeImage, scale: UIScreen.main.scale)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: w, height: h)
+                    .mask(alignment: .leading) {
+                        Rectangle().frame(width: splitX, height: h)
+                    }
+                    .allowsHitTesting(false)
+
+                HStack {
+                    Text("Before")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(.black.opacity(0.6), in: Capsule())
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Text("After")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(.black.opacity(0.6), in: Capsule())
+                        .foregroundStyle(.white)
+                }
+                .padding(8)
+                .allowsHitTesting(false)
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.9))
+                    .frame(width: 2, height: h)
+                    .position(x: splitX, y: h / 2)
+                    .shadow(radius: 2)
+                    .allowsHitTesting(false)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 30, height: 30)
+                    .overlay {
+                        Image(systemName: "arrow.left.and.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.black)
+                    }
+                    .shadow(radius: 3)
+                    .frame(width: 56, height: 56)
+                    .contentShape(Rectangle())
+                    .position(x: splitX, y: h / 2)
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { v in
+                                guard w > 0 else { return }
+                                ratio = min(max(0.05, v.location.x / w), 0.95)
+                            }
+                    )
+            }
+        }
+    }
+}
+
+/// Rating, Pick/Reject flag, Color Label, and Keywords controls inside the editor.
+private struct CullControls: View {
+    @EnvironmentObject var model: AppModel
+    let asset: Asset
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("Rating").font(.subheadline)
+                Spacer()
+                HStack(spacing: 6) {
+                    ForEach(1...5, id: \.self) { star in
+                        Button {
+                            let next = (asset.rating == star) ? 0 : star
+                            model.setCulling(asset: asset.asset_id, rating: next)
+                        } label: {
+                            Image(systemName: star <= asset.rating ? "star.fill" : "star")
+                                .font(.title3)
+                                .foregroundStyle(star <= asset.rating ? .yellow : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(star) stars")
+                    }
+                }
+            }
+
+            HStack {
+                Text("Flag").font(.subheadline)
+                Spacer()
+                Picker("Flag", selection: Binding(
+                    get: { asset.pick_flag },
+                    set: { model.setCulling(asset: asset.asset_id, pickFlag: $0) }
+                )) {
+                    Text("Reject").tag(-1)
+                    Text("None").tag(0)
+                    Text("Pick").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 220)
+            }
+
+            HStack {
+                Text("Label").font(.subheadline)
+                Spacer()
+                HStack(spacing: 10) {
+                    ForEach(ColorLabel.allCases) { cl in
+                        Button {
+                            model.setCulling(asset: asset.asset_id, colorLabel: cl.rawValue)
+                        } label: {
+                            if cl == .none {
+                                Image(systemName: "slash.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(asset.color_label == 0 ? .white : .secondary)
+                            } else {
+                                Circle()
+                                    .fill(cl.swiftUIColor)
+                                    .frame(width: 22, height: 22)
+                                    .overlay {
+                                        if asset.color_label == cl.rawValue {
+                                            Circle().strokeBorder(.white, lineWidth: 2.5)
+                                        }
+                                    }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(cl.name)
+                    }
+                }
+            }
+
+            if !asset.keywords.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(asset.keywords, id: \.self) { kw in
+                            Text(kw)
+                                .font(.caption2)
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(Color.white.opacity(0.12), in: Capsule())
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
 }
 
 /// A labelled slider. Live changes re-render; releasing commits (persist + queue sync).
@@ -204,7 +517,7 @@ struct ParamSlider: View {
     let label: String
     @Binding var value: Double
     let range: ClosedRange<Double>
-    let format: String
+    let valueText: String
     let step: Double
     let onChange: () -> Void
     let onCommit: () -> Void
@@ -214,7 +527,7 @@ struct ParamSlider: View {
             HStack {
                 Text(label).font(.subheadline)
                 Spacer()
-                Text(String(format: format, value)).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                Text(valueText).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { value = 0; onCommit() }
@@ -233,9 +546,9 @@ struct ConflictBanner: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("\(conflict.field.capitalized) was changed on the Mac and on this iPhone", systemImage: "exclamationmark.triangle.fill")
+            Label("\(conflict.displayField) was changed on the Mac and on this iPhone", systemImage: "exclamationmark.triangle.fill")
                 .font(.footnote.weight(.semibold))
-            Text("Mac: \(conflict.mac_value.description)   iPhone: \(conflict.device_value.description)")
+            Text("Mac: \(conflict.formatValue(conflict.mac_value))   iPhone: \(conflict.formatValue(conflict.device_value))")
                 .font(.footnote.monospacedDigit())
             HStack {
                 Button("Keep Mac") { model.resolve(conflict, keepDevice: false) }

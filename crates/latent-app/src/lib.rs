@@ -1396,31 +1396,71 @@ impl Library {
     /// Set the star rating for a photo (0-5, where 0 means unrated).
     pub fn set_rating(&mut self, id: &PhotoId, rating: u8) -> Result<()> {
         self.catalog.set_rating(id, rating)?;
+        let _ = self.edit_store.apply_local_culling(&id.to_hex(), Some(rating), None, None, None);
         self.maybe_auto_write_xmp(id)
     }
 
     /// Set the color label for a photo (0 = none, 1-5 = red/orange/yellow/green/blue).
     pub fn set_color_label(&mut self, id: &PhotoId, label: u8) -> Result<()> {
         self.catalog.set_color_label(id, label)?;
+        let _ = self.edit_store.apply_local_culling(&id.to_hex(), None, Some(label), None, None);
         self.maybe_auto_write_xmp(id)
     }
 
     /// Set the pick flag for a photo (-1 = reject, 0 = unflagged, 1 = pick).
     pub fn set_pick_flag(&mut self, id: &PhotoId, flag: i8) -> Result<()> {
         self.catalog.set_pick_flag(id, flag)?;
+        let _ = self.edit_store.apply_local_culling(&id.to_hex(), None, None, Some(flag), None);
         self.maybe_auto_write_xmp(id)
     }
 
     /// Add a keyword to a photo. Creates the keyword if it doesn't exist.
     pub fn add_keyword(&mut self, id: &PhotoId, keyword: &str) -> Result<()> {
         self.catalog.add_keyword(id, keyword)?;
+        if let Ok(kws) = self.catalog.keywords(id) {
+            let _ = self.edit_store.apply_local_culling(&id.to_hex(), None, None, None, Some(&kws));
+        }
         self.maybe_auto_write_xmp(id)
     }
 
     /// Remove a keyword from a photo.
     pub fn remove_keyword(&mut self, id: &PhotoId, keyword: &str) -> Result<()> {
         self.catalog.remove_keyword(id, keyword)?;
+        if let Ok(kws) = self.catalog.keywords(id) {
+            let _ = self.edit_store.apply_local_culling(&id.to_hex(), None, None, None, Some(&kws));
+        }
         self.maybe_auto_write_xmp(id)
+    }
+
+    /// Pull any culling metadata changes received from paired mobile devices in `sync.sqlite`
+    /// back into the desktop catalog. Returns the number of photos updated.
+    pub fn sync_culling_from_edit_store(&mut self) -> Result<usize> {
+        let assets = self.edit_store.assets().map_err(editing::store_err)?;
+        let mut updated = 0;
+        for a in assets {
+            if !a.shared {
+                continue;
+            }
+            let Some(pid) = PhotoId::parse(&a.asset_id) else { continue };
+            let Some(rec) = self.catalog.photo(&pid)? else { continue };
+            let mut changed = false;
+            if rec.rating != a.rating {
+                self.catalog.set_rating(&pid, a.rating)?;
+                changed = true;
+            }
+            if rec.color_label != a.color_label {
+                self.catalog.set_color_label(&pid, a.color_label)?;
+                changed = true;
+            }
+            if rec.pick_flag != a.pick_flag {
+                self.catalog.set_pick_flag(&pid, a.pick_flag)?;
+                changed = true;
+            }
+            if changed {
+                updated += 1;
+            }
+        }
+        Ok(updated)
     }
 
     /// Get all keywords for a photo.

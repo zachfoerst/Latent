@@ -32,4 +32,10 @@ xcodebuild -create-xcframework \
     -library "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/$PROFILE/liblatent_mobile.a" -headers "$PWD/ios/LatentCore/include" \
     -output "$OUT/LatentCore.xcframework"
 echo "== $OUT/LatentCore.xcframework"
+if [ -d "$PWD/mobile/ios" ]; then
+    mkdir -p "$PWD/mobile/ios/LatentCore/iphoneos" "$PWD/mobile/ios/LatentCore/iphonesimulator"
+    cp "$CARGO_TARGET_DIR/aarch64-apple-ios/$PROFILE/liblatent_mobile.a" "$PWD/mobile/ios/LatentCore/iphoneos/liblatent_mobile.a"
+    cp "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/$PROFILE/liblatent_mobile.a" "$PWD/mobile/ios/LatentCore/iphonesimulator/liblatent_mobile.a"
+    echo "== Synced static libs to mobile/ios/LatentCore/"
+fi
 ls -la "$CARGO_TARGET_DIR"/aarch64-apple-ios*/"$PROFILE"/liblatent_mobile.a

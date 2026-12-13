@@ -21,7 +21,7 @@
 //!
 //! Independent fields merge (phone exposure + Mac crop both survive).
 
-use crate::protocol::{AssetRecord, ConflictInfo, Op, OpResult};
+use crate::protocol::{AssetRecord, ConflictInfo, CullingField, CullingState, Op, OpResult};
 use latent_edit::{EditParams, Field};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -96,7 +96,11 @@ CREATE TABLE IF NOT EXISTS assets (
     change_seq INTEGER NOT NULL,
     session_id TEXT NOT NULL DEFAULT '',
     session_name TEXT NOT NULL DEFAULT '',
-    folder TEXT NOT NULL DEFAULT ''
+    folder TEXT NOT NULL DEFAULT '',
+    rating INTEGER NOT NULL DEFAULT 0,
+    color_label INTEGER NOT NULL DEFAULT 0,
+    pick_flag INTEGER NOT NULL DEFAULT 0,
+    keywords TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS field_versions (
     asset_id TEXT NOT NULL,
@@ -167,7 +171,7 @@ pub struct PairingRequest {
 }
 
 /// Inputs to share an asset.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct NewAsset {
     /// Id.
     pub asset_id: String,
@@ -191,6 +195,14 @@ pub struct NewAsset {
     pub source_width: u32,
     /// Source size.
     pub source_height: u32,
+    /// Star rating (0..=5).
+    pub rating: u8,
+    /// Color label (0..=5).
+    pub color_label: u8,
+    /// Pick flag (-1..=1).
+    pub pick_flag: i8,
+    /// Catalog keywords.
+    pub keywords: Vec<String>,
     /// Session catalog key (empty if not from a Session).
     pub session_id: String,
     /// Session display name.
@@ -229,6 +241,7 @@ impl NewAsset {
             session_id: String::new(),
             session_name: String::new(),
             folder: String::new(),
+            ..Default::default()
         }
     }
 }
@@ -283,11 +296,28 @@ impl ServerStore {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        Self::ensure_culling_columns(&conn)?;
         conn.execute_batch(desktop::DESKTOP_SCHEMA)?;
         migrate_session_columns(&conn)?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('schema','latent-sync-server/1')", [])?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('change_seq','0')", [])?;
         Ok(ServerStore { conn })
+    }
+
+    fn ensure_culling_columns(conn: &Connection) -> Result<()> {
+        let mut st = conn.prepare("PRAGMA table_info(assets)")?;
+        let cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(1))?.collect::<std::result::Result<_, _>>()?;
+        for (name, ddl) in [
+            ("rating", "ALTER TABLE assets ADD COLUMN rating INTEGER NOT NULL DEFAULT 0"),
+            ("color_label", "ALTER TABLE assets ADD COLUMN color_label INTEGER NOT NULL DEFAULT 0"),
+            ("pick_flag", "ALTER TABLE assets ADD COLUMN pick_flag INTEGER NOT NULL DEFAULT 0"),
+            ("keywords", "ALTER TABLE assets ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'"),
+        ] {
+            if !cols.iter().any(|c| c == name) {
+                conn.execute(ddl, [])?;
+            }
+        }
+        Ok(())
     }
 
     fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -437,20 +467,27 @@ impl ServerStore {
     pub fn share_asset(&mut self, a: &NewAsset) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = Self::next_seq(&tx)?;
+        let culling = CullingState { rating: a.rating, color_label: a.color_label, pick_flag: a.pick_flag }.sanitised();
+        let kw_json = serde_json::to_string(&a.keywords).unwrap_or_else(|_| "[]".into());
         tx.execute(
             "INSERT INTO assets(asset_id, shared, file_name, camera, capture_time, preview_path, preview_hash, preview_size,
                  preview_width, preview_height, source_width, source_height, revision, params, change_seq,
-                 session_id, session_name, folder)
-             VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13,?14,?15,?16)
+                 rating, color_label, pick_flag, keywords, session_id, session_name, folder)
+             VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13,?14,?15,?16,?17,?18,?19,?20)
              ON CONFLICT(asset_id) DO UPDATE SET shared=1, file_name=excluded.file_name, camera=excluded.camera,
                  capture_time=excluded.capture_time, preview_path=excluded.preview_path, preview_hash=excluded.preview_hash,
                  preview_size=excluded.preview_size, preview_width=excluded.preview_width, preview_height=excluded.preview_height,
                  source_width=excluded.source_width, source_height=excluded.source_height, change_seq=excluded.change_seq,
-                 session_id=excluded.session_id, session_name=excluded.session_name, folder=excluded.folder",
+                 keywords=excluded.keywords, session_id=excluded.session_id,
+                 session_name=excluded.session_name, folder=excluded.folder,
+                 rating=CASE WHEN assets.revision = 0 AND assets.rating = 0 THEN excluded.rating ELSE assets.rating END,
+                 color_label=CASE WHEN assets.revision = 0 AND assets.color_label = 0 THEN excluded.color_label ELSE assets.color_label END,
+                 pick_flag=CASE WHEN assets.revision = 0 AND assets.pick_flag = 0 THEN excluded.pick_flag ELSE assets.pick_flag END",
             params![
                 a.asset_id, a.file_name, a.camera, a.capture_time_unix, a.preview_path.to_string_lossy(), a.preview_hash,
                 a.preview_size as i64, a.preview_width, a.preview_height, a.source_width, a.source_height,
-                EditParams::default().to_json(), seq, a.session_id, a.session_name, a.folder
+                EditParams::default().to_json(), seq,
+                culling.rating as i64, culling.color_label as i64, culling.pick_flag as i64, kw_json, a.session_id, a.session_name, a.folder
             ],
         )?;
         tx.commit()?;
@@ -470,6 +507,8 @@ impl ServerStore {
     }
 
     fn record(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRecord> {
+        let kw_str: String = r.get(17)?;
+        let keywords: Vec<String> = serde_json::from_str(&kw_str).unwrap_or_default();
         Ok(AssetRecord {
             asset_id: r.get(0)?,
             shared: r.get::<_, i64>(1)? != 0,
@@ -485,13 +524,18 @@ impl ServerStore {
             revision: r.get(11)?,
             params: r.get(12)?,
             change_seq: r.get(13)?,
-            session_id: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
-            session_name: r.get::<_, Option<String>>(15)?.unwrap_or_default(),
-            folder: r.get::<_, Option<String>>(16)?.unwrap_or_default(),
+            rating: (r.get::<_, i64>(14)?).clamp(0, 5) as u8,
+            color_label: (r.get::<_, i64>(15)?).clamp(0, 5) as u8,
+            pick_flag: (r.get::<_, i64>(16)?).clamp(-1, 1) as i8,
+            keywords,
+            session_id: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
+            session_name: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
+            folder: r.get::<_, Option<String>>(20)?.unwrap_or_default(),
+
         })
     }
 
-    const RECORD_COLS: &'static str = "asset_id, shared, file_name, camera, capture_time, preview_hash, preview_size, preview_width, preview_height, source_width, source_height, revision, params, change_seq, session_id, session_name, folder";
+    const RECORD_COLS: &'static str = "asset_id, shared, file_name, camera, capture_time, preview_hash, preview_size, preview_width, preview_height, source_width, source_height, revision, params, change_seq, rating, color_label, pick_flag, keywords, session_id, session_name, folder";
 
     /// One asset.
     pub fn asset(&self, asset_id: &str) -> Result<Option<AssetRecord>> {
@@ -548,6 +592,84 @@ impl ServerStore {
         let mut st = self.conn.prepare("SELECT revision, params, origin FROM history WHERE asset_id=?1 ORDER BY revision")?;
         let rows = st.query_map([asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Current culling state of an asset.
+    pub fn culling_state(&self, asset_id: &str) -> Result<CullingState> {
+        Self::load_culling(&self.conn, asset_id)
+    }
+
+    fn load_culling(tx: &Connection, asset_id: &str) -> Result<CullingState> {
+        let (r, c, p): (i64, i64, i64) = tx
+            .query_row("SELECT rating, color_label, pick_flag FROM assets WHERE asset_id=?1", [asset_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?
+            .ok_or_else(|| StoreError::Invalid(format!("unknown asset {asset_id}")))?;
+        Ok(CullingState {
+            rating: r.clamp(0, 5) as u8,
+            color_label: c.clamp(0, 5) as u8,
+            pick_flag: p.clamp(-1, 1) as i8,
+        })
+    }
+
+    /// Apply culling metadata changes made on the Mac. Returns the new revision (or current
+    /// revision if nothing changed).
+    pub fn apply_local_culling(
+        &mut self,
+        asset_id: &str,
+        rating: Option<u8>,
+        color_label: Option<u8>,
+        pick_flag: Option<i8>,
+        keywords: Option<&[String]>,
+    ) -> Result<i64> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (_, rev) = Self::load(&tx, asset_id)?;
+        let current = Self::load_culling(&tx, asset_id)?;
+        let next = CullingState {
+            rating: rating.unwrap_or(current.rating),
+            color_label: color_label.unwrap_or(current.color_label),
+            pick_flag: pick_flag.unwrap_or(current.pick_flag),
+        }
+        .sanitised();
+        let changed = current.diff(next);
+        let kw_changed = if let Some(kws) = keywords {
+            let cur_kw: String = tx.query_row("SELECT keywords FROM assets WHERE asset_id=?1", [asset_id], |r| r.get(0))?;
+            let next_kw = serde_json::to_string(kws).unwrap_or_else(|_| "[]".into());
+            if cur_kw != next_kw {
+                tx.execute("UPDATE assets SET keywords=?2 WHERE asset_id=?1", params![asset_id, next_kw])?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed.is_empty() && !kw_changed {
+            return Ok(rev);
+        }
+        let new_rev = if changed.is_empty() {
+            let seq = Self::next_seq(&tx)?;
+            tx.execute("UPDATE assets SET change_seq=?2 WHERE asset_id=?1", params![asset_id, seq])?;
+            rev
+        } else {
+            let new_rev = rev + 1;
+            let seq = Self::next_seq(&tx)?;
+            tx.execute(
+                "UPDATE assets SET rating=?2, color_label=?3, pick_flag=?4, revision=?5, change_seq=?6 WHERE asset_id=?1",
+                params![asset_id, next.rating as i64, next.color_label as i64, next.pick_flag as i64, new_rev, seq],
+            )?;
+            for cf in &changed {
+                tx.execute(
+                    "INSERT INTO field_versions(asset_id, field, revision, origin) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(asset_id, field) DO UPDATE SET revision=excluded.revision, origin=excluded.origin",
+                    params![asset_id, cf.name(), new_rev, DESKTOP_ORIGIN],
+                )?;
+            }
+            new_rev
+        };
+        tx.commit()?;
+        Ok(new_rev)
     }
 
     /// Apply an edit made on the Mac (authoritative; no conflict check because the Mac edits
@@ -622,7 +744,9 @@ impl ServerStore {
             "SELECT EXISTS(SELECT 1 FROM assets WHERE asset_id=?1 AND shared=1)",
             [&op.asset_id], |r| r.get(0),
         )?;
-        let state = if shared { Self::load(&tx, &op.asset_id) } else {
+        let state = if shared {
+            Self::load(&tx, &op.asset_id).and_then(|(p, rev)| Ok((p, rev, Self::load_culling(&tx, &op.asset_id)?)))
+        } else {
             Err(StoreError::Invalid("asset is unavailable".into()))
         };
         let result = match state {
@@ -634,9 +758,10 @@ impl ServerStore {
                 params: EditParams::default().to_json(),
                 conflicts: vec![],
                 error: Some(msg),
+                culling: None,
             },
             Err(e) => return Err(e),
-            Ok((mut params, rev)) => Self::merge(&tx, device_id, op, &mut params, rev)?,
+            Ok((mut params, rev, mut culling)) => Self::merge(&tx, device_id, op, &mut params, &mut culling, rev)?,
         };
         tx.execute(
             "INSERT INTO applied_ops(op_id, device_id, asset_id, result) VALUES (?1,?2,?3,?4)",
@@ -646,8 +771,16 @@ impl ServerStore {
         Ok(result)
     }
 
-    fn merge(tx: &Connection, device_id: &str, op: &Op, params: &mut EditParams, rev: i64) -> Result<OpResult> {
-        let mut applied = vec![];
+    fn merge(
+        tx: &Connection,
+        device_id: &str,
+        op: &Op,
+        params: &mut EditParams,
+        culling: &mut CullingState,
+        rev: i64,
+    ) -> Result<OpResult> {
+        let mut applied_edits = vec![];
+        let mut applied_culling = vec![];
         let mut conflicts = vec![];
         let mut error = None;
         // Conflict resolutions first: the op's changes (if any) express the chosen value.
@@ -659,10 +792,6 @@ impl ServerStore {
             )?;
         }
         for (name, value) in &op.changes {
-            let Some(field) = Field::parse(name) else {
-                error = Some(format!("unknown field `{name}` ignored"));
-                continue;
-            };
             let fv: Option<(i64, String)> = tx
                 .query_row(
                     "SELECT revision, origin FROM field_versions WHERE asset_id=?1 AND field=?2",
@@ -670,56 +799,129 @@ impl ServerStore {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let current = params.get_field(field);
-            let mut probe = *params;
-            let incoming = match probe.set_field(field, value) {
-                Ok(v) => v,
-                Err(e) => {
-                    error = Some(e.to_string());
-                    continue;
-                }
-            };
-            if incoming == current {
-                continue; // same value: nothing to do, never a conflict
-            }
             let concurrent = match &fv {
                 Some((frev, origin)) => *frev > op.base_revision && origin != device_id,
                 None => false,
             };
-            if concurrent && !op.resolves.is_empty() && Self::resolves_field(tx, &op.resolves, &op.asset_id, name)? {
-                // An explicit resolution choosing this device's value wins.
-                *params = probe;
-                applied.push(field);
-            } else if concurrent {
-                let (frev, origin) = fv.unwrap();
-                let seq = Self::next_seq(tx)?;
-                tx.execute(
-                    "INSERT INTO conflicts(asset_id, field, op_id, device_id, incoming_value, base_revision, server_value,
-                         server_revision, server_origin, state, change_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'open',?10)",
-                    params![op.asset_id, name, op.op_id, device_id, incoming.to_string(), op.base_revision, current.to_string(), frev, origin, seq],
-                )?;
-                conflicts.push(ConflictInfo {
-                    conflict_id: tx.last_insert_rowid(),
-                    asset_id: op.asset_id.clone(),
-                    field: name.clone(),
-                    server_value: current,
-                    server_origin: origin,
-                    incoming_value: incoming,
-                    op_id: op.op_id.clone(),
-                    state: "open".into(),
-                });
+
+            if let Some(field) = Field::parse(name) {
+                let current = params.get_field(field);
+                let mut probe = *params;
+                let incoming = match probe.set_field(field, value) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error = Some(e.to_string());
+                        continue;
+                    }
+                };
+                if incoming == current {
+                    continue; // same value: nothing to do, never a conflict
+                }
+                if concurrent && !op.resolves.is_empty() && Self::resolves_field(tx, &op.resolves, &op.asset_id, name)? {
+                    *params = probe;
+                    applied_edits.push(field);
+                } else if concurrent {
+                    let (frev, origin) = fv.unwrap();
+                    let seq = Self::next_seq(tx)?;
+                    tx.execute(
+                        "INSERT INTO conflicts(asset_id, field, op_id, device_id, incoming_value, base_revision, server_value,
+                             server_revision, server_origin, state, change_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'open',?10)",
+                        params![op.asset_id, name, op.op_id, device_id, incoming.to_string(), op.base_revision, current.to_string(), frev, origin, seq],
+                    )?;
+                    conflicts.push(ConflictInfo {
+                        conflict_id: tx.last_insert_rowid(),
+                        asset_id: op.asset_id.clone(),
+                        field: name.clone(),
+                        server_value: current,
+                        server_origin: origin,
+                        incoming_value: incoming,
+                        op_id: op.op_id.clone(),
+                        state: "open".into(),
+                    });
+                } else {
+                    *params = probe;
+                    applied_edits.push(field);
+                }
+            } else if let Some(cfield) = CullingField::parse(name) {
+                let current = culling.get_field(cfield);
+                let mut probe = *culling;
+                let incoming = match probe.set_field(cfield, value) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error = Some(e);
+                        continue;
+                    }
+                };
+                if incoming == current {
+                    continue;
+                }
+                if concurrent && !op.resolves.is_empty() && Self::resolves_field(tx, &op.resolves, &op.asset_id, name)? {
+                    *culling = probe;
+                    applied_culling.push(cfield);
+                } else if concurrent {
+                    let (frev, origin) = fv.unwrap();
+                    let seq = Self::next_seq(tx)?;
+                    tx.execute(
+                        "INSERT INTO conflicts(asset_id, field, op_id, device_id, incoming_value, base_revision, server_value,
+                             server_revision, server_origin, state, change_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'open',?10)",
+                        params![op.asset_id, name, op.op_id, device_id, incoming.to_string(), op.base_revision, current.to_string(), frev, origin, seq],
+                    )?;
+                    conflicts.push(ConflictInfo {
+                        conflict_id: tx.last_insert_rowid(),
+                        asset_id: op.asset_id.clone(),
+                        field: name.clone(),
+                        server_value: current,
+                        server_origin: origin,
+                        incoming_value: incoming,
+                        op_id: op.op_id.clone(),
+                        state: "open".into(),
+                    });
+                } else {
+                    *culling = probe;
+                    applied_culling.push(cfield);
+                }
             } else {
-                *params = probe;
-                applied.push(field);
+                error = Some(format!("unknown field `{name}` ignored"));
+                continue;
             }
         }
-        let revision = if applied.is_empty() {
+        let any_applied = !applied_edits.is_empty() || !applied_culling.is_empty();
+        let revision = if !any_applied {
             rev
-        } else {
+        } else if !applied_edits.is_empty() {
             desktop::adopt_current(tx, &op.asset_id)?;
-            Self::commit_revision(tx, &op.asset_id, rev, params, &applied, device_id, Some(&op.op_id))?
+            let new_rev = Self::commit_revision(tx, &op.asset_id, rev, params, &applied_edits, device_id, Some(&op.op_id))?;
+            if !applied_culling.is_empty() {
+                tx.execute(
+                    "UPDATE assets SET rating=?2, color_label=?3, pick_flag=?4 WHERE asset_id=?1",
+                    params![op.asset_id, culling.rating as i64, culling.color_label as i64, culling.pick_flag as i64],
+                )?;
+                for cf in &applied_culling {
+                    tx.execute(
+                        "INSERT INTO field_versions(asset_id, field, revision, origin) VALUES (?1,?2,?3,?4)
+                         ON CONFLICT(asset_id, field) DO UPDATE SET revision=excluded.revision, origin=excluded.origin",
+                        params![op.asset_id, cf.name(), new_rev, device_id],
+                    )?;
+                }
+            }
+            new_rev
+        } else {
+            let new_rev = rev + 1;
+            let seq = Self::next_seq(tx)?;
+            tx.execute(
+                "UPDATE assets SET rating=?2, color_label=?3, pick_flag=?4, revision=?5, change_seq=?6 WHERE asset_id=?1",
+                params![op.asset_id, culling.rating as i64, culling.color_label as i64, culling.pick_flag as i64, new_rev, seq],
+            )?;
+            for cf in &applied_culling {
+                tx.execute(
+                    "INSERT INTO field_versions(asset_id, field, revision, origin) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(asset_id, field) DO UPDATE SET revision=excluded.revision, origin=excluded.origin",
+                    params![op.asset_id, cf.name(), new_rev, device_id],
+                )?;
+            }
+            new_rev
         };
-        let status = match (applied.is_empty(), conflicts.is_empty()) {
+        let status = match (!any_applied, conflicts.is_empty()) {
             (true, true) => "noop",
             (false, true) => "applied",
             (false, false) => "partial",
@@ -733,6 +935,7 @@ impl ServerStore {
             params: params.to_json(),
             conflicts,
             error,
+            culling: Some(*culling),
         })
     }
 
@@ -790,8 +993,15 @@ impl ServerStore {
             .find(|c| c.conflict_id == conflict_id)
             .ok_or_else(|| StoreError::Invalid(format!("no open conflict {conflict_id}")))?;
         if take_incoming {
-            let f = Field::parse(&c.field).ok_or_else(|| StoreError::Invalid("bad field".into()))?;
-            self.apply_local_edit(&c.asset_id, &[(f, c.incoming_value.clone())])?;
+            if let Some(f) = Field::parse(&c.field) {
+                self.apply_local_edit(&c.asset_id, &[(f, c.incoming_value.clone())])?;
+            } else if let Some(cf) = CullingField::parse(&c.field) {
+                let mut cur = self.culling_state(&c.asset_id)?;
+                cur.set_field(cf, &c.incoming_value).map_err(StoreError::Invalid)?;
+                self.apply_local_culling(&c.asset_id, Some(cur.rating), Some(cur.color_label), Some(cur.pick_flag), None)?;
+            } else {
+                return Err(StoreError::Invalid("bad field".into()));
+            }
         }
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = Self::next_seq(&tx)?;

@@ -63,6 +63,16 @@ impl OutputSpace {
         let cat = bradford_cat(ACES_D60_XYZ, D65_XYZ).expect("whites");
         to_xyz_out.inverse().expect("invertible").mul(&cat).mul(&acescg_to_xyz()).to_f32()
     }
+
+    /// Linear output RGB (D65) → linear AP1 (D60), exact inverse of [`Self::from_ap1`].
+    pub fn to_ap1(self) -> Mat3f {
+        let to_xyz_out = match self {
+            OutputSpace::Srgb => srgb_to_xyz(),
+            OutputSpace::DisplayP3 => rgb_to_xyz_from_primaries(P3_PRIMARIES, D65_XYZ).expect("P3"),
+        };
+        let cat = bradford_cat(D65_XYZ, ACES_D60_XYZ).expect("whites");
+        acescg_to_xyz().inverse().expect("invertible").mul(&cat).mul(&to_xyz_out).to_f32()
+    }
 }
 
 /// A borrowed scene-linear ACEScg image.
@@ -316,6 +326,101 @@ fn encode(lut: &[f32], v: f32) -> u8 {
     (e * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
+/// Inverse sRGB EOTF (display-encoded 0..1 → linear light 0..1).
+fn srgb_eotf(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Invert the achromatic ACES 1.3.1 RRT/ODT display transform (display-linear AP1 luminance
+/// 0..1 → scene-linear AP1 luminance) into a fast 1024-entry LUT.
+fn inverse_aces_lut() -> &'static Vec<f32> {
+    static LUT: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        const N: usize = 1024;
+        let tone = DisplayTransform::default();
+        let mut table = Vec::with_capacity(N + 1);
+        let mut scratch = Vec::with_capacity(3);
+        for i in 0..=N {
+            let target = (i as f32 / N as f32).min(0.9985);
+            if target <= 0.0 {
+                table.push(0.0);
+                continue;
+            }
+            let (mut lo, mut hi) = (0.0f32, 20.0f32);
+            for _ in 0..26 {
+                let mid = 0.5 * (lo + hi);
+                let mut px = [mid, mid, mid];
+                scratch.clear();
+                scratch.extend_from_slice(&px);
+                tone.apply_slice(&scratch, &mut px);
+                if px[1] < target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            table.push(0.5 * (lo + hi));
+        }
+        table
+    })
+}
+
+fn inverse_aces_luma(y_disp: f32) -> f32 {
+    if !(y_disp > 0.0) {
+        return 0.0;
+    }
+    let lut = inverse_aces_lut();
+    let n = lut.len() - 1;
+    let t = y_disp.clamp(0.0, 1.0) * n as f32;
+    let i = (t as usize).min(n - 1);
+    let f = t - i as f32;
+    lut[i] + (lut[i + 1] - lut[i]) * f
+}
+
+/// Convert a display-referred 8-bit RGBA image (sRGB or Display P3, e.g. from the phone's
+/// photo library) into scene-linear ACEScg (`width * height * 3` f32) with `reference_white = 1.0`,
+/// using the exact inverse output matrix and inverse ACES 1.3.1 luminance curve so neutral
+/// edits reproduce the imported photo faithfully while supporting full non-destructive adjustments.
+pub fn display_rgba_to_acescg(rgba: &[u8], width: u32, height: u32, space: OutputSpace) -> Vec<f32> {
+    let n = width as usize * height as usize;
+    assert_eq!(rgba.len(), n * 4, "rgba buffer size mismatch");
+    let to_ap1 = space.to_ap1();
+    let luma = acescg_luma();
+    let _ = inverse_aces_lut(); // warm OnceLock before parallel work
+    let mut out = vec![0f32; n * 3];
+    let rows: Vec<&mut [f32]> = out.chunks_mut(width as usize * 3).collect();
+    let w = width as usize;
+    parallel_rows(rows, |y, row| {
+        let src_row = &rgba[y * w * 4..(y + 1) * w * 4];
+        for (px, o) in src_row.chunks_exact(4).zip(row.chunks_exact_mut(3)) {
+            let lin = [
+                srgb_eotf(px[0] as f32 / 255.0),
+                srgb_eotf(px[1] as f32 / 255.0),
+                srgb_eotf(px[2] as f32 / 255.0),
+            ];
+            let ap1 = to_ap1.transform(lin);
+            let y_disp = luma[0] * ap1[0] + luma[1] * ap1[1] + luma[2] * ap1[2];
+            if y_disp > 1e-6 {
+                let y_scene = inverse_aces_luma(y_disp);
+                let scale = y_scene / y_disp;
+                o[0] = (ap1[0] * scale).max(0.0);
+                o[1] = (ap1[1] * scale).max(0.0);
+                o[2] = (ap1[2] * scale).max(0.0);
+            } else {
+                o[0] = 0.0;
+                o[1] = 0.0;
+                o[2] = 0.0;
+            }
+        }
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +500,23 @@ mod tests {
         let img = SceneImage { width: 2, height: 2, data: &data, reference_white: 1.0 };
         let r = render(&img, &EditParams::default(), 2, 2, OutputSpace::DisplayP3);
         assert_eq!(&r.rgba[..3], &[91, 91, 91]);
+    }
+
+    #[test]
+    fn display_import_round_trips_neutrals_faithfully() {
+        let rgba: Vec<u8> = [0u8, 64, 128, 192, 255]
+            .into_iter()
+            .flat_map(|v| [v, v, v, 255])
+            .collect();
+        let scene = display_rgba_to_acescg(&rgba, 5, 1, OutputSpace::Srgb);
+        let img = SceneImage { width: 5, height: 1, data: &scene, reference_white: 1.0 };
+        let rendered = render(&img, &EditParams::default(), 5, 1, OutputSpace::Srgb);
+        for (i, expected) in [0u8, 64, 128, 192, 255].into_iter().enumerate() {
+            let got = rendered.rgba[i * 4];
+            assert!(
+                got.abs_diff(expected) <= 3,
+                "patch {i}: expected ~{expected}, got {got}"
+            );
+        }
     }
 }

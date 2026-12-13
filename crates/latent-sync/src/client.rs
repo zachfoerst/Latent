@@ -88,7 +88,29 @@ CREATE TABLE IF NOT EXISTS assets (
     local_params TEXT NOT NULL,
     session_id TEXT NOT NULL DEFAULT '',
     session_name TEXT NOT NULL DEFAULT '',
-    folder TEXT NOT NULL DEFAULT ''
+    folder TEXT NOT NULL DEFAULT '',
+    server_rating INTEGER NOT NULL DEFAULT 0,
+    server_color_label INTEGER NOT NULL DEFAULT 0,
+    server_pick_flag INTEGER NOT NULL DEFAULT 0,
+    local_rating INTEGER NOT NULL DEFAULT 0,
+    local_color_label INTEGER NOT NULL DEFAULT 0,
+    local_pick_flag INTEGER NOT NULL DEFAULT 0,
+    keywords TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'synced'
+);
+CREATE TABLE IF NOT EXISTS local_baseline (
+    asset_id TEXT PRIMARY KEY,
+    params TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS local_timeline (
+    asset_id TEXT NOT NULL,
+    pos INTEGER NOT NULL CHECK (pos >= 1),
+    params TEXT NOT NULL,
+    PRIMARY KEY (asset_id, pos)
+);
+CREATE TABLE IF NOT EXISTS local_cursor (
+    asset_id TEXT PRIMARY KEY,
+    pos INTEGER NOT NULL CHECK (pos >= 0)
 );
 CREATE TABLE IF NOT EXISTS outbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -146,6 +168,54 @@ pub struct LocalAsset {
     pub session_name: String,
     /// Session folder wire name (`capture` / `selects` / …).
     pub folder: String,
+    /// Local star rating (0..=5).
+    pub rating: u8,
+    /// Local color label (0..=5: none/red/orange/yellow/green/blue).
+    pub color_label: u8,
+    /// Local pick flag (-1 reject, 0 unflagged, 1 pick).
+    pub pick_flag: i8,
+    /// Catalog keywords.
+    pub keywords: Vec<String>,
+    /// Origin of this asset: `"synced"` (from paired Mac) or `"local"` (imported on this device).
+    pub source: String,
+}
+
+/// Metadata for registering an on-device imported photo in [`ClientStore`].
+#[derive(Clone, Debug)]
+pub struct NewLocalAsset {
+    /// Unique asset id (e.g. `"local-<32 hex>"`).
+    pub asset_id: String,
+    /// Original file name.
+    pub file_name: String,
+    /// Camera model string, if recorded in EXIF.
+    pub camera: String,
+    /// Capture timestamp (Unix seconds), if recorded.
+    pub capture_time_unix: Option<i64>,
+    /// BLAKE3 hex of the `.lsp` preview file.
+    pub preview_hash: String,
+    /// `.lsp` size in bytes.
+    pub preview_size: u64,
+    /// Preview dimensions.
+    pub preview_width: u32,
+    /// Preview dimensions.
+    pub preview_height: u32,
+    /// Original image dimensions.
+    pub source_width: u32,
+    /// Original image dimensions.
+    pub source_height: u32,
+}
+
+/// Undo/redo position for one asset on the device.
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct HistoryState {
+    /// True when undo is possible.
+    pub can_undo: bool,
+    /// True when redo is possible.
+    pub can_redo: bool,
+    /// Applied position (0 = baseline before first phone edit, n = entry n).
+    pub cursor: usize,
+    /// Number of timeline entries.
+    pub len: usize,
 }
 
 /// A conflict as the app shows it.
@@ -258,8 +328,29 @@ impl ClientStore {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(SCHEMA)?;
         migrate_client_session_columns(&conn)?;
+        Self::ensure_client_columns(&conn)?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('schema','latent-sync-client/1')", [])?;
         Ok(ClientStore { conn, dir: dir.to_path_buf() })
+    }
+
+    fn ensure_client_columns(conn: &Connection) -> Result<()> {
+        let mut st = conn.prepare("PRAGMA table_info(assets)")?;
+        let cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(1))?.collect::<std::result::Result<_, _>>()?;
+        for (name, ddl) in [
+            ("server_rating", "ALTER TABLE assets ADD COLUMN server_rating INTEGER NOT NULL DEFAULT 0"),
+            ("server_color_label", "ALTER TABLE assets ADD COLUMN server_color_label INTEGER NOT NULL DEFAULT 0"),
+            ("server_pick_flag", "ALTER TABLE assets ADD COLUMN server_pick_flag INTEGER NOT NULL DEFAULT 0"),
+            ("local_rating", "ALTER TABLE assets ADD COLUMN local_rating INTEGER NOT NULL DEFAULT 0"),
+            ("local_color_label", "ALTER TABLE assets ADD COLUMN local_color_label INTEGER NOT NULL DEFAULT 0"),
+            ("local_pick_flag", "ALTER TABLE assets ADD COLUMN local_pick_flag INTEGER NOT NULL DEFAULT 0"),
+            ("keywords", "ALTER TABLE assets ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'"),
+            ("source", "ALTER TABLE assets ADD COLUMN source TEXT NOT NULL DEFAULT 'synced'"),
+        ] {
+            if !cols.iter().any(|c| c == name) {
+                conn.execute(ddl, [])?;
+            }
+        }
+        Ok(())
     }
 
     fn meta(&self, k: &str) -> Result<Option<String>> {
@@ -290,7 +381,7 @@ impl ClientStore {
                 if self.outbox_len()? > 0 {
                     return Err(SyncError::new("store", "unsent edits exist for the previously paired Mac; sync or discard them first"));
                 }
-                self.conn.execute_batch("DELETE FROM assets; DELETE FROM conflicts; DELETE FROM meta WHERE key='cursor';")?;
+                self.conn.execute_batch("DELETE FROM assets WHERE source='synced'; DELETE FROM conflicts; DELETE FROM meta WHERE key='cursor';")?;
             }
         }
         for (k, v) in [
@@ -324,17 +415,19 @@ impl ClientStore {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?)
     }
 
-    /// Shared assets.
+    /// Shared and on-device local assets.
     pub fn assets(&self) -> Result<Vec<LocalAsset>> {
         let mut st = self.conn.prepare(
             "SELECT a.asset_id, file_name, camera, capture_time, preview_state, preview_width, preview_height, source_width, source_height,
                     local_params, server_revision,
                     (SELECT COUNT(*) FROM outbox o WHERE o.asset_id=a.asset_id),
                     (SELECT COUNT(*) FROM conflicts c WHERE c.asset_id=a.asset_id AND c.state='open'),
-                    session_id, session_name, folder
-             FROM assets a WHERE shared=1 ORDER BY session_name, folder, capture_time, file_name",
+                    local_rating, local_color_label, local_pick_flag, keywords, source, session_id, session_name, folder
+             FROM assets a WHERE shared=1 OR source='local' ORDER BY session_name, folder, capture_time, file_name",
         )?;
         let rows = st.query_map([], |r| {
+            let kw_str: String = r.get(16)?;
+            let keywords: Vec<String> = serde_json::from_str(&kw_str).unwrap_or_default();
             Ok(LocalAsset {
                 asset_id: r.get(0)?,
                 file_name: r.get(1)?,
@@ -349,12 +442,64 @@ impl ClientStore {
                 server_revision: r.get(10)?,
                 pending_ops: r.get(11)?,
                 open_conflicts: r.get(12)?,
-                session_id: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
-                session_name: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
-                folder: r.get::<_, Option<String>>(15)?.unwrap_or_default(),
+                rating: r.get::<_, i64>(13)?.clamp(0, 5) as u8,
+                color_label: r.get::<_, i64>(14)?.clamp(0, 5) as u8,
+                pick_flag: r.get::<_, i64>(15)?.clamp(-1, 1) as i8,
+                keywords,
+                source: r.get(17)?,
+                session_id: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
+                session_name: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
+                folder: r.get::<_, Option<String>>(20)?.unwrap_or_default(),
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Register an on-device imported photo whose `.lsp` preview has already been written
+    /// to [`ClientStore::preview_path`]. Local assets never sync to a paired Mac.
+    pub fn add_local_asset(&mut self, a: &NewLocalAsset) -> Result<()> {
+        let neutral = EditParams::default().to_json();
+        self.conn.execute(
+            "INSERT INTO assets(asset_id, shared, file_name, camera, capture_time, preview_hash, preview_size,
+                 preview_width, preview_height, source_width, source_height, preview_state,
+                 server_revision, server_params, local_params, source)
+             VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ready', 0, ?11, ?11, 'local')",
+            params![
+                a.asset_id,
+                a.file_name,
+                a.camera,
+                a.capture_time_unix,
+                a.preview_hash,
+                a.preview_size as i64,
+                a.preview_width,
+                a.preview_height,
+                a.source_width,
+                a.source_height,
+                neutral,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete an on-device local asset, its edit timeline, and its `.lsp` preview file.
+    /// Refuses to delete Mac-synced assets.
+    pub fn delete_local_asset(&mut self, asset_id: &str) -> Result<()> {
+        let source: String = self
+            .conn
+            .query_row("SELECT source FROM assets WHERE asset_id=?1", [asset_id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| SyncError::new("store", format!("unknown asset {asset_id}")))?;
+        if source != "local" {
+            return Err(SyncError::new("store", "cannot delete a Mac-synced asset on the device"));
+        }
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM local_timeline WHERE asset_id=?1", [asset_id])?;
+        tx.execute("DELETE FROM local_cursor WHERE asset_id=?1", [asset_id])?;
+        tx.execute("DELETE FROM local_baseline WHERE asset_id=?1", [asset_id])?;
+        tx.execute("DELETE FROM assets WHERE asset_id=?1", [asset_id])?;
+        tx.commit()?;
+        std::fs::remove_file(self.preview_path(asset_id)).ok();
+        Ok(())
     }
 
     /// Path of a completed preview.
@@ -375,22 +520,7 @@ impl ClientStore {
         Ok(params_of(&s))
     }
 
-    /// Record a local edit: update the params the user sees and append (or coalesce into)
-    /// an outbox op, in one transaction. Returns the changed fields.
-    pub fn set_local_params(&mut self, asset_id: &str, new: &EditParams) -> Result<Vec<Field>> {
-        let new = new.sanitised();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (local, base): (String, i64) = tx
-            .query_row("SELECT local_params, server_revision FROM assets WHERE asset_id=?1", [asset_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?
-            .ok_or_else(|| SyncError::new("store", format!("unknown asset {asset_id}")))?;
-        let local = params_of(&local);
-        let changed = local.diff(&new);
-        if changed.is_empty() {
-            return Ok(changed);
-        }
-        tx.execute("UPDATE assets SET local_params=?2 WHERE asset_id=?1", params![asset_id, new.to_json()])?;
-        let changes: BTreeMap<String, Value> = changed.iter().map(|f| (f.name().to_string(), new.get_field(*f))).collect();
+    fn enqueue_changes(tx: &Connection, asset_id: &str, base: i64, changes: BTreeMap<String, Value>) -> Result<()> {
         // Coalesce into this asset's newest op if it has never been sent (attempts = 0) and has
         // the same base: it cannot have reached the Mac, so rewriting it is safe.
         let last: Option<(i64, String, i64, i64, String)> = tx
@@ -415,6 +545,216 @@ impl ClientStore {
                     params![random_id(), asset_id, base, serde_json::to_string(&changes).unwrap(), now()],
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    fn load_timeline(conn: &Connection, asset_id: &str) -> Result<(Option<EditParams>, Vec<EditParams>, usize)> {
+        let baseline: Option<EditParams> = conn
+            .query_row("SELECT params FROM local_baseline WHERE asset_id=?1", [asset_id], |r| r.get::<_, String>(0))
+            .optional()?
+            .map(|s| params_of(&s));
+        let mut st = conn.prepare("SELECT params FROM local_timeline WHERE asset_id=?1 ORDER BY pos")?;
+        let entries: Vec<EditParams> = st
+            .query_map([asset_id], |r| Ok(params_of(&r.get::<_, String>(0)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        let cursor: usize = conn
+            .query_row("SELECT pos FROM local_cursor WHERE asset_id=?1", [asset_id], |r| r.get::<_, i64>(0))
+            .optional()?
+            .map(|c| (c.max(0) as usize).min(entries.len()))
+            .unwrap_or(entries.len());
+        Ok((baseline, entries, cursor))
+    }
+
+    fn state_at(baseline: &EditParams, entries: &[EditParams], cursor: usize) -> EditParams {
+        if cursor == 0 {
+            *baseline
+        } else {
+            entries[cursor - 1]
+        }
+    }
+
+    fn persist_timeline(tx: &Connection, asset_id: &str, baseline: &EditParams, entries: &[EditParams], cursor: usize) -> Result<()> {
+        tx.execute(
+            "INSERT INTO local_baseline(asset_id, params) VALUES (?1,?2) ON CONFLICT(asset_id) DO UPDATE SET params=excluded.params",
+            params![asset_id, baseline.to_json()],
+        )?;
+        tx.execute("DELETE FROM local_timeline WHERE asset_id=?1", [asset_id])?;
+        for (i, p) in entries.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO local_timeline(asset_id, pos, params) VALUES (?1,?2,?3)",
+                params![asset_id, (i + 1) as i64, p.to_json()],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO local_cursor(asset_id, pos) VALUES (?1,?2) ON CONFLICT(asset_id) DO UPDATE SET pos=excluded.pos",
+            params![asset_id, cursor as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Reconcile local timeline with the current `local_params` (e.g. if a Mac edit arrived
+    /// over sync since the last phone edit). Pure.
+    fn reconciled_timeline(conn: &Connection, asset_id: &str, current: &EditParams) -> Result<(EditParams, Vec<EditParams>, usize)> {
+        let (baseline_opt, mut entries, mut cursor) = Self::load_timeline(conn, asset_id)?;
+        let Some(baseline) = baseline_opt else {
+            return Ok((*current, Vec::new(), 0));
+        };
+        if Self::state_at(&baseline, &entries, cursor) != *current {
+            entries.truncate(cursor);
+            entries.push(*current);
+            cursor += 1;
+        }
+        Ok((baseline, entries, cursor))
+    }
+
+    /// Undo/redo state for an asset.
+    pub fn history_state(&self, asset_id: &str) -> Result<HistoryState> {
+        let current = self.local_params(asset_id)?;
+        let (_, entries, cursor) = Self::reconciled_timeline(&self.conn, asset_id, &current)?;
+        Ok(HistoryState {
+            can_undo: cursor > 0,
+            can_redo: cursor < entries.len(),
+            cursor,
+            len: entries.len(),
+        })
+    }
+
+    /// Record a local edit: update the params the user sees, record in the undo timeline,
+    /// and (for synced assets) append or coalesce an outbox op, in one transaction.
+    pub fn set_local_params(&mut self, asset_id: &str, new: &EditParams) -> Result<Vec<Field>> {
+        let new = new.sanitised();
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (local, base, source): (String, i64, String) = tx
+            .query_row("SELECT local_params, server_revision, source FROM assets WHERE asset_id=?1", [asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+            .ok_or_else(|| SyncError::new("store", format!("unknown asset {asset_id}")))?;
+        let local = params_of(&local);
+        let changed = local.diff(&new);
+        if changed.is_empty() {
+            return Ok(changed);
+        }
+        let (baseline, mut entries, mut cursor) = Self::reconciled_timeline(&tx, asset_id, &local)?;
+        entries.truncate(cursor);
+        entries.push(new);
+        cursor += 1;
+        Self::persist_timeline(&tx, asset_id, &baseline, &entries, cursor)?;
+        tx.execute("UPDATE assets SET local_params=?2 WHERE asset_id=?1", params![asset_id, new.to_json()])?;
+        if source != "local" {
+            let changes: BTreeMap<String, Value> = changed.iter().map(|f| (f.name().to_string(), new.get_field(*f))).collect();
+            Self::enqueue_changes(&tx, asset_id, base, changes)?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Step back one edit in the phone's persisted timeline. Queues an outbox op for synced
+    /// assets so the Mac sees the undo as a new revision. Returns the applied state, or `None` at baseline.
+    pub fn undo(&mut self, asset_id: &str) -> Result<Option<EditParams>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (local, base, source): (String, i64, String) = tx
+            .query_row("SELECT local_params, server_revision, source FROM assets WHERE asset_id=?1", [asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+            .ok_or_else(|| SyncError::new("store", format!("unknown asset {asset_id}")))?;
+        let local = params_of(&local);
+        let (baseline, entries, cursor) = Self::reconciled_timeline(&tx, asset_id, &local)?;
+        if cursor == 0 {
+            return Ok(None);
+        }
+        let next_cursor = cursor - 1;
+        let target = Self::state_at(&baseline, &entries, next_cursor);
+        Self::persist_timeline(&tx, asset_id, &baseline, &entries, next_cursor)?;
+        tx.execute("UPDATE assets SET local_params=?2 WHERE asset_id=?1", params![asset_id, target.to_json()])?;
+        let changed = local.diff(&target);
+        if !changed.is_empty() && source != "local" {
+            let changes: BTreeMap<String, Value> = changed.iter().map(|f| (f.name().to_string(), target.get_field(*f))).collect();
+            Self::enqueue_changes(&tx, asset_id, base, changes)?;
+        }
+        tx.commit()?;
+        Ok(Some(target))
+    }
+
+    /// Step forward one edit in the phone's persisted timeline. Queues an outbox op for synced assets.
+    pub fn redo(&mut self, asset_id: &str) -> Result<Option<EditParams>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (local, base, source): (String, i64, String) = tx
+            .query_row("SELECT local_params, server_revision, source FROM assets WHERE asset_id=?1", [asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+            .ok_or_else(|| SyncError::new("store", format!("unknown asset {asset_id}")))?;
+        let local = params_of(&local);
+        let (baseline, entries, cursor) = Self::reconciled_timeline(&tx, asset_id, &local)?;
+        if cursor >= entries.len() {
+            return Ok(None);
+        }
+        let next_cursor = cursor + 1;
+        let target = Self::state_at(&baseline, &entries, next_cursor);
+        Self::persist_timeline(&tx, asset_id, &baseline, &entries, next_cursor)?;
+        tx.execute("UPDATE assets SET local_params=?2 WHERE asset_id=?1", params![asset_id, target.to_json()])?;
+        let changed = local.diff(&target);
+        if !changed.is_empty() && source != "local" {
+            let changes: BTreeMap<String, Value> = changed.iter().map(|f| (f.name().to_string(), target.get_field(*f))).collect();
+            Self::enqueue_changes(&tx, asset_id, base, changes)?;
+        }
+        tx.commit()?;
+        Ok(Some(target))
+    }
+
+    /// Current local culling metadata of an asset.
+    pub fn local_culling(&self, asset_id: &str) -> Result<CullingState> {
+        let (r, c, p): (i64, i64, i64) = self
+            .conn
+            .query_row("SELECT local_rating, local_color_label, local_pick_flag FROM assets WHERE asset_id=?1", [asset_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?
+            .ok_or_else(|| SyncError::new("store", format!("unknown asset {asset_id}")))?;
+        Ok(CullingState {
+            rating: r.clamp(0, 5) as u8,
+            color_label: c.clamp(0, 5) as u8,
+            pick_flag: p.clamp(-1, 1) as i8,
+        })
+    }
+
+    /// Update local culling metadata (rating, color label, pick flag) and queue sync ops
+    /// atomically. `None` leaves a field unchanged. Returns the changed culling fields.
+    pub fn set_local_culling(
+        &mut self,
+        asset_id: &str,
+        rating: Option<u8>,
+        color_label: Option<u8>,
+        pick_flag: Option<i8>,
+    ) -> Result<Vec<CullingField>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (r, c, p, base, source): (i64, i64, i64, i64, String) = tx
+            .query_row(
+                "SELECT local_rating, local_color_label, local_pick_flag, server_revision, source FROM assets WHERE asset_id=?1",
+                [asset_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()?
+            .ok_or_else(|| SyncError::new("store", format!("unknown asset {asset_id}")))?;
+        let current = CullingState {
+            rating: r.clamp(0, 5) as u8,
+            color_label: c.clamp(0, 5) as u8,
+            pick_flag: p.clamp(-1, 1) as i8,
+        };
+        let next = CullingState {
+            rating: rating.unwrap_or(current.rating),
+            color_label: color_label.unwrap_or(current.color_label),
+            pick_flag: pick_flag.unwrap_or(current.pick_flag),
+        }
+        .sanitised();
+        let changed = current.diff(next);
+        if changed.is_empty() {
+            return Ok(changed);
+        }
+        tx.execute(
+            "UPDATE assets SET local_rating=?2, local_color_label=?3, local_pick_flag=?4 WHERE asset_id=?1",
+            params![asset_id, next.rating as i64, next.color_label as i64, next.pick_flag as i64],
+        )?;
+        if source != "local" {
+            let changes: BTreeMap<String, Value> = changed.iter().map(|f| (f.name().to_string(), next.get_field(*f))).collect();
+            Self::enqueue_changes(&tx, asset_id, base, changes)?;
         }
         tx.commit()?;
         Ok(changed)
@@ -448,19 +788,41 @@ impl ClientStore {
             .into_iter()
             .find(|c| c.conflict_id == conflict_id && c.state == "open")
             .ok_or_else(|| SyncError::new("store", format!("no open conflict {conflict_id}")))?;
-        let field = Field::parse(&c.field).ok_or_else(|| SyncError::new("store", "bad field"))?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (local, base): (String, i64) =
-            tx.query_row("SELECT local_params, server_revision FROM assets WHERE asset_id=?1", [&c.asset_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let mut local = params_of(&local);
+        let (local_json, base, r, cl, pf): (String, i64, i64, i64, i64) = tx.query_row(
+            "SELECT local_params, server_revision, local_rating, local_color_label, local_pick_flag FROM assets WHERE asset_id=?1",
+            [&c.asset_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )?;
         let mut changes = BTreeMap::new();
-        if keep_device {
-            changes.insert(c.field.clone(), c.device_value.clone());
-            local.set_field(field, &c.device_value).ok();
+        if let Some(field) = Field::parse(&c.field) {
+            let mut local = params_of(&local_json);
+            if keep_device {
+                changes.insert(c.field.clone(), c.device_value.clone());
+                local.set_field(field, &c.device_value).ok();
+            } else {
+                local.set_field(field, &c.mac_value).ok();
+            }
+            tx.execute("UPDATE assets SET local_params=?2 WHERE asset_id=?1", params![c.asset_id, local.to_json()])?;
+        } else if let Some(cfield) = CullingField::parse(&c.field) {
+            let mut local_c = CullingState {
+                rating: r.clamp(0, 5) as u8,
+                color_label: cl.clamp(0, 5) as u8,
+                pick_flag: pf.clamp(-1, 1) as i8,
+            };
+            if keep_device {
+                changes.insert(c.field.clone(), c.device_value.clone());
+                local_c.set_field(cfield, &c.device_value).ok();
+            } else {
+                local_c.set_field(cfield, &c.mac_value).ok();
+            }
+            tx.execute(
+                "UPDATE assets SET local_rating=?2, local_color_label=?3, local_pick_flag=?4 WHERE asset_id=?1",
+                params![c.asset_id, local_c.rating as i64, local_c.color_label as i64, local_c.pick_flag as i64],
+            )?;
         } else {
-            local.set_field(field, &c.mac_value).ok();
+            return Err(SyncError::new("store", "bad field"));
         }
-        tx.execute("UPDATE assets SET local_params=?2 WHERE asset_id=?1", params![c.asset_id, local.to_json()])?;
         tx.execute("UPDATE conflicts SET state='resolving' WHERE conflict_id=?1", [conflict_id])?;
         tx.execute(
             "INSERT INTO outbox(op_id, asset_id, base_revision, changes, resolves, device_time) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -486,19 +848,42 @@ impl ClientStore {
         Ok(out)
     }
 
-    /// Adopt server params for every unprotected field.
+    /// Adopt server params and culling for every unprotected field.
     fn rebase_local(tx: &Connection, asset_id: &str) -> Result<()> {
-        let (local, server): (String, String) =
-            tx.query_row("SELECT local_params, server_params FROM assets WHERE asset_id=?1", [asset_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (local, server, lr, lcl, lpf, sr, scl, spf): (String, String, i64, i64, i64, i64, i64, i64) = tx.query_row(
+            "SELECT local_params, server_params, local_rating, local_color_label, local_pick_flag,
+                    server_rating, server_color_label, server_pick_flag
+             FROM assets WHERE asset_id=?1",
+            [asset_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )?;
         let mut local = params_of(&local);
         let server = params_of(&server);
+        let mut local_c = CullingState {
+            rating: lr.clamp(0, 5) as u8,
+            color_label: lcl.clamp(0, 5) as u8,
+            pick_flag: lpf.clamp(-1, 1) as i8,
+        };
+        let server_c = CullingState {
+            rating: sr.clamp(0, 5) as u8,
+            color_label: scl.clamp(0, 5) as u8,
+            pick_flag: spf.clamp(-1, 1) as i8,
+        };
         let keep = Self::protected_fields(tx, asset_id)?;
         for f in Field::ALL {
             if !keep.contains(f.name()) {
                 local.set_field(f, &server.get_field(f)).ok();
             }
         }
-        tx.execute("UPDATE assets SET local_params=?2 WHERE asset_id=?1", params![asset_id, local.to_json()])?;
+        for cf in CullingField::ALL {
+            if !keep.contains(cf.name()) {
+                local_c.set_field(cf, &server_c.get_field(cf)).ok();
+            }
+        }
+        tx.execute(
+            "UPDATE assets SET local_params=?2, local_rating=?3, local_color_label=?4, local_pick_flag=?5 WHERE asset_id=?1",
+            params![asset_id, local.to_json(), local_c.rating as i64, local_c.color_label as i64, local_c.pick_flag as i64],
+        )?;
         Ok(())
     }
 
@@ -519,24 +904,26 @@ impl ClientStore {
         let existing: Option<(String, i64)> = tx
             .query_row("SELECT preview_hash, server_revision FROM assets WHERE asset_id=?1", [&a.asset_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
+        let kw_json = serde_json::to_string(&a.keywords).unwrap_or_else(|_| "[]".into());
+        let c = CullingState { rating: a.rating, color_label: a.color_label, pick_flag: a.pick_flag }.sanitised();
         match existing {
             None => {
                 tx.execute(
                     "INSERT INTO assets(asset_id, shared, file_name, camera, capture_time, preview_hash, preview_size, preview_width, preview_height,
-                        source_width, source_height, server_revision, server_params, local_params, session_id, session_name, folder)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16)",
+                        source_width, source_height, server_revision, server_params, local_params,
+                        server_rating, server_color_label, server_pick_flag, local_rating, local_color_label, local_pick_flag, keywords, session_id, session_name, folder)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?14,?15,?16,?17,?18,?19,?20)",
                     params![a.asset_id, a.shared as i64, a.file_name, a.camera, a.capture_time_unix, a.preview_hash, a.preview_size as i64,
                         a.preview_width, a.preview_height, a.source_width, a.source_height, a.revision, a.params,
-                        a.session_id, a.session_name, a.folder],
+                        c.rating as i64, c.color_label as i64, c.pick_flag as i64, kw_json, a.session_id, a.session_name, a.folder],
                 )?;
             }
             Some((hash, rev)) => {
                 tx.execute(
                     "UPDATE assets SET shared=?2, file_name=?3, camera=?4, capture_time=?5, preview_size=?6, preview_width=?7, preview_height=?8,
-                        source_width=?9, source_height=?10, session_id=?11, session_name=?12, folder=?13 WHERE asset_id=?1",
+                        source_width=?9, source_height=?10, keywords=?11, session_id=?12, session_name=?13, folder=?14 WHERE asset_id=?1",
                     params![a.asset_id, a.shared as i64, a.file_name, a.camera, a.capture_time_unix, a.preview_size as i64,
-                        a.preview_width, a.preview_height, a.source_width, a.source_height,
-                        a.session_id, a.session_name, a.folder],
+                        a.preview_width, a.preview_height, a.source_width, a.source_height, kw_json, a.session_id, a.session_name, a.folder],
                 )?;
                 if hash != a.preview_hash {
                     tx.execute(
@@ -545,7 +932,10 @@ impl ClientStore {
                     )?;
                 }
                 if a.revision >= rev {
-                    tx.execute("UPDATE assets SET server_revision=?2, server_params=?3 WHERE asset_id=?1", params![a.asset_id, a.revision, a.params])?;
+                    tx.execute(
+                        "UPDATE assets SET server_revision=?2, server_params=?3, server_rating=?4, server_color_label=?5, server_pick_flag=?6 WHERE asset_id=?1",
+                        params![a.asset_id, a.revision, a.params, c.rating as i64, c.color_label as i64, c.pick_flag as i64],
+                    )?;
                 }
                 Self::rebase_local(tx, &a.asset_id)?;
             }
@@ -561,7 +951,15 @@ impl ClientStore {
             if r.status != "rejected" {
                 let rev: i64 = tx.query_row("SELECT server_revision FROM assets WHERE asset_id=?1", [&asset], |row| row.get(0))?;
                 if r.revision >= rev {
-                    tx.execute("UPDATE assets SET server_revision=?2, server_params=?3 WHERE asset_id=?1", params![asset, r.revision, r.params])?;
+                    if let Some(c) = r.culling {
+                        let c = c.sanitised();
+                        tx.execute(
+                            "UPDATE assets SET server_revision=?2, server_params=?3, server_rating=?4, server_color_label=?5, server_pick_flag=?6 WHERE asset_id=?1",
+                            params![asset, r.revision, r.params, c.rating as i64, c.color_label as i64, c.pick_flag as i64],
+                        )?;
+                    } else {
+                        tx.execute("UPDATE assets SET server_revision=?2, server_params=?3 WHERE asset_id=?1", params![asset, r.revision, r.params])?;
+                    }
                 }
             } else {
                 report.rejected.push(format!("{}: {}", r.op_id, r.error.clone().unwrap_or_default()));
@@ -789,7 +1187,7 @@ pub const CHUNK: u32 = 512 * 1024;
 fn download_previews(store: &mut ClientStore, ch: &mut Channel, report: &mut SyncReport) -> Result<()> {
     let todo: Vec<(String, String, u64, Option<String>, u64)> = {
         let mut st = store.conn.prepare(
-            "SELECT asset_id, preview_hash, preview_size, part_hash, part_have FROM assets WHERE shared=1 AND preview_state!='ready' ORDER BY capture_time, file_name",
+            "SELECT asset_id, preview_hash, preview_size, part_hash, part_have FROM assets WHERE shared=1 AND source='synced' AND preview_state!='ready' ORDER BY capture_time, file_name",
         )?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64, r.get(3)?, r.get::<_, i64>(4)? as u64)))?;
         rows.collect::<std::result::Result<_, _>>()?
