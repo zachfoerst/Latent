@@ -15,7 +15,13 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
 /// Capabilities advertised by this build. A peer must not use a capability the other side
 /// did not advertise.
-pub const CAPABILITIES: &[&str] = &["edit/latent-edit/v1", "preview/lsp1", "conflicts/v1", "preview-resume/v1"];
+pub const CAPABILITIES: &[&str] = &[
+    "edit/latent-edit/v1",
+    "preview/lsp1",
+    "conflicts/v1",
+    "preview-resume/v1",
+    "culling/v1",
+];
 /// Bonjour service type.
 pub const BONJOUR_SERVICE: &str = "_latent-sync._tcp";
 /// Default TCP port (any free port works; Bonjour advertises the real one).
@@ -43,6 +49,94 @@ pub struct Op {
     pub device_time_unix: i64,
 }
 
+/// Culling fields synchronised alongside `latent-edit/v1` pixel edits (kept separate from
+/// `latent-edit/v1` so pixel rendering never depends on library metadata; decision 0005).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CullingField {
+    /// Star rating: 0 (unrated) ..= 5.
+    Rating,
+    /// Color label: 0 (none), 1=Red, 2=Orange, 3=Yellow, 4=Green, 5=Blue.
+    ColorLabel,
+    /// Pick flag: -1 (reject), 0 (unflagged), 1 (pick).
+    PickFlag,
+}
+
+impl CullingField {
+    /// All synchronised culling fields.
+    pub const ALL: [CullingField; 3] = [CullingField::Rating, CullingField::ColorLabel, CullingField::PickFlag];
+
+    /// Wire name used in [`Op::changes`], `field_versions` and `conflicts`.
+    pub fn name(self) -> &'static str {
+        match self {
+            CullingField::Rating => "culling.rating",
+            CullingField::ColorLabel => "culling.color_label",
+            CullingField::PickFlag => "culling.pick_flag",
+        }
+    }
+
+    /// Parse a wire name.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "culling.rating" => Some(CullingField::Rating),
+            "culling.color_label" => Some(CullingField::ColorLabel),
+            "culling.pick_flag" => Some(CullingField::PickFlag),
+            _ => None,
+        }
+    }
+}
+
+/// Culling metadata for one asset (matches desktop catalog migration v4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CullingState {
+    /// Star rating: 0..=5.
+    #[serde(default)]
+    pub rating: u8,
+    /// Color label: 0..=5 (0 none, 1 Red, 2 Orange, 3 Yellow, 4 Green, 5 Blue).
+    #[serde(default)]
+    pub color_label: u8,
+    /// Pick flag: -1 reject, 0 unflagged, 1 pick.
+    #[serde(default)]
+    pub pick_flag: i8,
+}
+
+impl CullingState {
+    /// Clamp values into their valid catalog ranges.
+    pub fn sanitised(self) -> Self {
+        CullingState {
+            rating: self.rating.min(5),
+            color_label: self.color_label.min(5),
+            pick_flag: self.pick_flag.clamp(-1, 1),
+        }
+    }
+
+    /// Read a field as a JSON value.
+    pub fn get_field(self, f: CullingField) -> Value {
+        let s = self.sanitised();
+        match f {
+            CullingField::Rating => Value::from(s.rating),
+            CullingField::ColorLabel => Value::from(s.color_label),
+            CullingField::PickFlag => Value::from(s.pick_flag),
+        }
+    }
+
+    /// Update one field from a JSON value, clamping to range; returns the normalised value.
+    pub fn set_field(&mut self, f: CullingField, v: &Value) -> Result<Value, String> {
+        let n = v.as_i64().ok_or_else(|| format!("{} expects an integer", f.name()))?;
+        match f {
+            CullingField::Rating => self.rating = n.clamp(0, 5) as u8,
+            CullingField::ColorLabel => self.color_label = n.clamp(0, 5) as u8,
+            CullingField::PickFlag => self.pick_flag = n.clamp(-1, 1) as i8,
+        }
+        Ok(self.get_field(f))
+    }
+
+    /// Fields whose sanitised value differs between `self` and `other`.
+    pub fn diff(self, other: Self) -> Vec<CullingField> {
+        let (a, b) = (self.sanitised(), other.sanitised());
+        CullingField::ALL.into_iter().filter(|&f| a.get_field(f) != b.get_field(f)).collect()
+    }
+}
+
 /// Outcome of one op.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OpResult {
@@ -62,6 +156,9 @@ pub struct OpResult {
     /// also recorded so a retry gets the same answer.
     #[serde(default)]
     pub error: Option<String>,
+    /// Culling state after the op (present for servers with `culling/v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub culling: Option<CullingState>,
 }
 
 /// A preserved same-field conflict. Neither value is discarded: the server keeps its own
@@ -117,6 +214,18 @@ pub struct AssetRecord {
     pub params: String,
     /// Server change sequence of this record (pull cursor).
     pub change_seq: i64,
+    /// Star rating (0..=5).
+    #[serde(default)]
+    pub rating: u8,
+    /// Color label (0..=5: none/red/orange/yellow/green/blue).
+    #[serde(default)]
+    pub color_label: u8,
+    /// Pick flag (-1 reject, 0 unflagged, 1 pick).
+    #[serde(default)]
+    pub pick_flag: i8,
+    /// Keywords attached to this photo in the catalog.
+    #[serde(default)]
+    pub keywords: Vec<String>,
 }
 
 /// Client → server.

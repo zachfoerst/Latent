@@ -95,6 +95,7 @@ pub fn build_smart_preview(path: &Path, asset_id: &str, long_edge: u32) -> Resul
         working_space: latent_color::WORKING_SPACE_NAME.into(),
         working_space_version: latent_color::WORKING_SPACE_VERSION.into(),
         mantissa_bits: 0, // the format default, see latent_smartpreview::DEFAULT_MANTISSA_BITS
+        as_shot_kelvin: working.as_shot_kelvin(),
     };
     let t = Instant::now();
     let (w, h) = (working.image.width(), working.image.height());
@@ -141,6 +142,7 @@ pub fn share_photo(paths: &Paths, lib: &Library, needle: &str, long_edge: u32) -
     let tmp = out.with_extension("lsp.tmp");
     std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
+    let keywords = lib.keywords(&photo.photo_id).unwrap_or_default();
     let mut store = ServerStore::open(&paths.store()).map_err(|e| e.to_string())?;
     store
         .share_asset(&NewAsset {
@@ -155,6 +157,10 @@ pub fn share_photo(paths: &Paths, lib: &Library, needle: &str, long_edge: u32) -
             preview_height: report.preview.1,
             source_width: report.source.0,
             source_height: report.source.1,
+            rating: photo.rating,
+            color_label: photo.color_label,
+            pick_flag: photo.pick_flag,
+            keywords,
         })
         .map_err(|e| e.to_string())?;
     Ok(report)

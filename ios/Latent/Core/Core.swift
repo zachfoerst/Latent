@@ -20,6 +20,10 @@ final class Core: @unchecked Sendable {
         take(latent_m_generate_identity()) ?? ""
     }
 
+    static func kelvinLabel(asShot: Double, temperature: Double) -> Double {
+        latent_m_kelvin_label(asShot, temperature)
+    }
+
     init(directory: URL, identityHex: String, deviceName: String) throws {
         var err: UnsafeMutablePointer<CChar>?
         guard let h = latent_m_open(directory.path, identityHex, deviceName, &err) else {
@@ -61,17 +65,50 @@ final class Core: @unchecked Sendable {
     func assets() throws -> [Asset] { try json([Asset].self) { latent_m_assets_json(handle, $0) } }
     func conflicts() throws -> [Conflict] { try json([Conflict].self) { latent_m_conflicts_json(handle, $0) } }
     func params(asset: String) throws -> EditParams { try json(EditParams.self) { latent_m_get_params(handle, asset, $0) } }
+    func historyState(asset: String) throws -> HistoryState { try json(HistoryState.self) { latent_m_history_json(handle, asset, $0) } }
     func previewMetadata(asset: String) throws -> PreviewMetadata {
         try json(PreviewMetadata.self) { latent_m_preview_metadata(handle, asset, $0) }
     }
 
-    // MARK: - edits
+    // MARK: - edits, undo/redo & culling
 
     /// Persist an edit and queue it for sync (one transaction in the core).
     @discardableResult
     func commit(asset: String, params: EditParams) throws -> Int {
         var err: UnsafeMutablePointer<CChar>?
         let n = latent_m_set_params(handle, asset, params.json, &err)
+        if n < 0 { throw Core.error(err) }
+        return Int(n)
+    }
+
+    /// Step back one edit in the phone's persisted timeline. Returns nil when at baseline.
+    func undo(asset: String) throws -> EditParams? {
+        var err: UnsafeMutablePointer<CChar>?
+        guard let s = Core.take(latent_m_undo(handle, asset, &err)) else { throw Core.error(err) }
+        if s.isEmpty { return nil }
+        return try JSONDecoder().decode(EditParams.self, from: Data(s.utf8))
+    }
+
+    /// Step forward one edit in the phone's persisted timeline. Returns nil when at head.
+    func redo(asset: String) throws -> EditParams? {
+        var err: UnsafeMutablePointer<CChar>?
+        guard let s = Core.take(latent_m_redo(handle, asset, &err)) else { throw Core.error(err) }
+        if s.isEmpty { return nil }
+        return try JSONDecoder().decode(EditParams.self, from: Data(s.utf8))
+    }
+
+    /// Persist culling metadata changes and queue them for sync.
+    @discardableResult
+    func setCulling(asset: String, rating: Int? = nil, colorLabel: Int? = nil, pickFlag: Int? = nil) throws -> Int {
+        var dict: [String: Int] = [:]
+        if let rating { dict["rating"] = rating }
+        if let colorLabel { dict["color_label"] = colorLabel }
+        if let pickFlag { dict["pick_flag"] = pickFlag }
+        guard !dict.isEmpty else { return 0 }
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        let payload = String(data: data, encoding: .utf8) ?? "{}"
+        var err: UnsafeMutablePointer<CChar>?
+        let n = latent_m_set_culling(handle, asset, payload, &err)
         if n < 0 { throw Core.error(err) }
         return Int(n)
     }
@@ -88,20 +125,44 @@ final class Core: @unchecked Sendable {
 
     // MARK: - rendering
 
-    /// Render the smart preview with `params`, fitted in `maxSize` pixels, as an sRGB CGImage.
-    func render(asset: String, params: EditParams, maxWidth: Int, maxHeight: Int) throws -> CGImage {
+    /// Render the smart preview with `params`, fitted in `maxWidth x maxHeight` pixels,
+    /// tagged with `colorSpace` (defaults to Display P3 on wide-gamut iPhones).
+    func render(
+        asset: String,
+        params: EditParams,
+        maxWidth: Int,
+        maxHeight: Int,
+        colorSpace: OutputColorSpace = .preferredDisplay
+    ) throws -> CGImage {
         var img = LatentMImage(width: 0, height: 0, rgba: nil, len: 0)
         var err: UnsafeMutablePointer<CChar>?
-        let rc = latent_m_render(handle, asset, params.json, UInt32(max(1, maxWidth)), UInt32(max(1, maxHeight)), 0, &img, &err)
+        let rc = latent_m_render(
+            handle,
+            asset,
+            params.json,
+            UInt32(max(1, maxWidth)),
+            UInt32(max(1, maxHeight)),
+            colorSpace.rawValue,
+            &img,
+            &err
+        )
         if rc != 0 { throw Core.error(err) }
         defer { latent_m_image_free(&img) }
         let data = Data(bytes: img.rgba, count: img.len) // copy, then Rust frees its buffer
         guard let provider = CGDataProvider(data: data as CFData),
-              let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let cg = CGImage(width: Int(img.width), height: Int(img.height), bitsPerComponent: 8, bitsPerPixel: 32,
-                               bytesPerRow: Int(img.width) * 4, space: space,
-                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                               provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+              let cg = CGImage(
+                width: Int(img.width),
+                height: Int(img.height),
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: Int(img.width) * 4,
+                space: colorSpace.cgColorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              )
         else { throw CoreError(kind: "render", message: "could not wrap the rendered pixels") }
         return cg
     }

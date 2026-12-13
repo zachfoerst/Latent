@@ -8,6 +8,7 @@ struct MacView: View {
     @State private var manualAddress = ""
     @State private var pairing: PairingState = .idle
     @State private var confirmForget = false
+    @State private var reconnectError: String?
 
     enum PairingState: Equatable {
         case idle, connecting(String), showCode(String, String), failed(String)
@@ -26,7 +27,11 @@ struct MacView: View {
                     LabeledContent("Name", value: model.status?.device_name ?? "—")
                     LabeledContent("Key", value: model.status?.fingerprint ?? "—").font(.footnote.monospaced())
                     LabeledContent("Edits waiting to send", value: "\(model.pendingEdits)")
+                    LabeledContent("Display output", value: model.displayColorSpace.label)
                     LabeledContent("Renderer", value: model.status?.renderer ?? "—").font(.footnote)
+                    if let abi = model.status?.abi {
+                        LabeledContent("Core ABI", value: "v\(abi)").font(.footnote)
+                    }
                 }
             }
             .navigationTitle("Mac")
@@ -47,6 +52,16 @@ struct MacView: View {
                 LabeledContent("Last sync", value: "sent \(r.pushed), received \(r.pulled), previews \(r.previews_completed)")
             }
             Button("Sync now") { model.syncNow() }
+            if let discovered = discovery.macs.first(where: { $0.name == s.server_name }) {
+                Button("Refresh LAN address & sync") {
+                    Task { await reconnect(mac: discovered) }
+                }
+            }
+            if let reconnectError {
+                Label(reconnectError, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
             Button("Forget this Mac", role: .destructive) { confirmForget = true }
                 .confirmationDialog("Forget \(s.server_name)?", isPresented: $confirmForget) {
                     Button("Forget", role: .destructive) { model.forgetMac() }
@@ -110,9 +125,9 @@ struct MacView: View {
         Section("Conflicts") {
             ForEach(model.conflicts) { c in
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("\(model.assets.first { $0.asset_id == c.asset_id }?.file_name ?? c.asset_id) · \(c.field)")
+                    Text("\(model.assets.first { $0.asset_id == c.asset_id }?.file_name ?? c.asset_id) · \(c.displayField)")
                         .font(.subheadline.weight(.semibold))
-                    Text("Mac \(c.mac_value.description) · iPhone \(c.device_value.description)").font(.footnote.monospacedDigit())
+                    Text("Mac \(c.formatValue(c.mac_value)) · iPhone \(c.formatValue(c.device_value))").font(.footnote.monospacedDigit())
                     HStack {
                         Button("Keep Mac") { model.resolve(c, keepDevice: false) }
                         Button("Keep iPhone") { model.resolve(c, keepDevice: true) }
@@ -123,7 +138,17 @@ struct MacView: View {
         }
     }
 
-    // MARK: pairing flow
+    // MARK: pairing & reconnect flow
+
+    private func reconnect(mac: DiscoveredMac) async {
+        reconnectError = nil
+        do {
+            let addr = try await Discovery.resolve(mac.endpoint)
+            model.syncNow(address: addr)
+        } catch {
+            reconnectError = error.localizedDescription
+        }
+    }
 
     private func pair(mac: DiscoveredMac) async {
         pairing = .connecting(mac.name)

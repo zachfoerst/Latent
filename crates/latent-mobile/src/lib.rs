@@ -19,9 +19,9 @@
 #![allow(clippy::missing_safety_doc)]
 
 use latent_edit::{EditParams, OutputSpace};
-use latent_smartpreview::SmartPreview;
+use latent_smartpreview::{SmartPreview, SourceInfo};
 use latent_sync::channel::{device_id, Identity};
-use latent_sync::client::{self, ClientStore, PairingSession};
+use latent_sync::client::{self, ClientStore, NewLocalAsset, PairingSession};
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// ABI version. Bump on any signature or semantic change.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 3;
 
 /// The app's handle.
 pub struct LatentMobile {
@@ -206,6 +206,72 @@ pub extern "C" fn latent_m_set_params(h: *const LatentMobile, asset: *const c_ch
     })
 }
 
+/// Persisted undo/redo state for an asset (`HistoryState` JSON).
+#[no_mangle]
+pub extern "C" fn latent_m_history_json(h: *const LatentMobile, asset: *const c_char, err: *mut *mut c_char) -> *mut c_char {
+    guard(err, std::ptr::null_mut(), || {
+        let m = handle(h)?;
+        let st = m.store.lock().map_err(|_| "lock")?.history_state(&cstr(asset)?).map_err(|e| e.to_string())?;
+        Ok(out_string(json(&st)))
+    })
+}
+
+/// Step back one edit in the persisted phone timeline. Returns the newly applied
+/// `EditParams` JSON, or `""` when already at baseline, or null on error.
+#[no_mangle]
+pub extern "C" fn latent_m_undo(h: *const LatentMobile, asset: *const c_char, err: *mut *mut c_char) -> *mut c_char {
+    guard(err, std::ptr::null_mut(), || {
+        let m = handle(h)?;
+        let res = m.store.lock().map_err(|_| "lock")?.undo(&cstr(asset)?).map_err(|e| e.to_string())?;
+        Ok(out_string(res.map(|p| p.to_json()).unwrap_or_default()))
+    })
+}
+
+/// Step forward one edit in the persisted phone timeline. Returns the newly applied
+/// `EditParams` JSON, or `""` when nothing to redo, or null on error.
+#[no_mangle]
+pub extern "C" fn latent_m_redo(h: *const LatentMobile, asset: *const c_char, err: *mut *mut c_char) -> *mut c_char {
+    guard(err, std::ptr::null_mut(), || {
+        let m = handle(h)?;
+        let res = m.store.lock().map_err(|_| "lock")?.redo(&cstr(asset)?).map_err(|e| e.to_string())?;
+        Ok(out_string(res.map(|p| p.to_json()).unwrap_or_default()))
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct CullingPatch {
+    rating: Option<u8>,
+    color_label: Option<u8>,
+    pick_flag: Option<i8>,
+}
+
+/// Update culling metadata (`{"rating":0..5,"color_label":0..5,"pick_flag":-1..1}`,
+/// omitted fields left unchanged) and queue for sync. Returns changed field count, or -1.
+#[no_mangle]
+pub extern "C" fn latent_m_set_culling(h: *const LatentMobile, asset: *const c_char, culling_json: *const c_char, err: *mut *mut c_char) -> i32 {
+    guard(err, -1, || {
+        let m = handle(h)?;
+        let patch: CullingPatch = serde_json::from_str(&cstr(culling_json)?).map_err(|e| e.to_string())?;
+        let changed = m
+            .store
+            .lock()
+            .map_err(|_| "lock")?
+            .set_local_culling(&cstr(asset)?, patch.rating, patch.color_label, patch.pick_flag)
+            .map_err(|e| e.to_string())?;
+        Ok(changed.len() as i32)
+    })
+}
+
+/// Display-only Kelvin temperature label for a relative `latent-edit/v1` temperature
+/// slider offset, given the photo's as-shot CCT from smart-preview metadata (P3-6).
+#[no_mangle]
+pub extern "C" fn latent_m_kelvin_label(as_shot_kelvin: f64, temperature: f64) -> f64 {
+    if !as_shot_kelvin.is_finite() || as_shot_kelvin <= 0.0 || !temperature.is_finite() {
+        return 0.0;
+    }
+    latent_edit::wb::kelvin_label(as_shot_kelvin, temperature)
+}
+
 fn preview(m: &LatentMobile, asset: &str) -> Result<Arc<SmartPreview>, String> {
     if let Some(p) = m.previews.lock().map_err(|_| "lock")?.get(asset) {
         return Ok(p.clone());
@@ -362,6 +428,119 @@ pub extern "C" fn latent_m_forget_server(h: *const LatentMobile, err: *mut *mut 
     })
 }
 
+#[derive(Default, serde::Deserialize)]
+struct LocalImportMeta {
+    source_width: Option<u32>,
+    source_height: Option<u32>,
+    camera: Option<String>,
+    lens: Option<String>,
+    iso: Option<f32>,
+    shutter_seconds: Option<f32>,
+    aperture: Option<f32>,
+    focal_length_mm: Option<f32>,
+    capture_time_unix: Option<i64>,
+}
+
+/// Import a photo from the device's local library (decoded to RGBA8 by the OS picker).
+/// Converts display-referred sRGB (`color_space = 0`) or Display P3 (`color_space = 1`) into
+/// a scene-linear ACEScg `.lsp` proxy on device, registers it as a `"local"` asset (never
+/// queued for Mac sync), and returns its newly assigned `asset_id` string.
+#[no_mangle]
+pub extern "C" fn latent_m_import_local(
+    h: *const LatentMobile,
+    file_name: *const c_char,
+    width: u32,
+    height: u32,
+    rgba: *const u8,
+    rgba_len: usize,
+    color_space: i32,
+    meta_json: *const c_char,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    guard(err, std::ptr::null_mut(), || {
+        let m = handle(h)?;
+        let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).ok_or("image dimensions overflow")?;
+        if width == 0 || height == 0 || rgba.is_null() || rgba_len != expected {
+            return Err("invalid RGBA buffer for local import".into());
+        }
+        let file_name = cstr(file_name)?;
+        let meta: LocalImportMeta = if meta_json.is_null() {
+            LocalImportMeta::default()
+        } else {
+            let s = cstr(meta_json)?;
+            if s.trim().is_empty() {
+                LocalImportMeta::default()
+            } else {
+                serde_json::from_str(&s).map_err(|e| format!("invalid import metadata: {e}"))?
+            }
+        };
+        // SAFETY: validated non-null and exact byte length above.
+        let pixels = unsafe { std::slice::from_raw_parts(rgba, rgba_len) };
+        let space = if color_space == 1 { OutputSpace::DisplayP3 } else { OutputSpace::Srgb };
+        let scene = latent_edit::render::display_rgba_to_acescg(pixels, width, height, space);
+
+        let asset_id = format!("local-{}", client::random_id());
+        let src_w = meta.source_width.filter(|&v| v > 0).unwrap_or(width);
+        let src_h = meta.source_height.filter(|&v| v > 0).unwrap_or(height);
+        let camera = meta.camera.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "On This Device".into());
+        let info = SourceInfo {
+            asset_id: asset_id.clone(),
+            reference_white: 1.0,
+            source_content_hash: String::new(),
+            source_file_name: file_name.clone(),
+            camera: camera.clone(),
+            lens: meta.lens.unwrap_or_default(),
+            iso: meta.iso.unwrap_or(0.0),
+            shutter_seconds: meta.shutter_seconds.unwrap_or(0.0),
+            aperture: meta.aperture.unwrap_or(0.0),
+            focal_length_mm: meta.focal_length_mm.unwrap_or(0.0),
+            capture_time_unix: meta.capture_time_unix,
+            produced_by: format!("on-device import (inverse ACES from {})", space.label()),
+            working_space: "ACEScg (AP1, D60) scene-linear".into(),
+            working_space_version: "latent-working/v1".into(),
+            mantissa_bits: 0,
+            as_shot_kelvin: None,
+        };
+        let bytes = latent_smartpreview::encode_exact(&scene, width, height, src_w, src_h, &info).map_err(|e| e.to_string())?;
+        let sp_meta = latent_smartpreview::read_metadata(&bytes).map_err(|e| e.to_string())?;
+
+        let mut store = m.store.lock().map_err(|_| "lock")?;
+        let out_path = store.preview_path(&asset_id);
+        let tmp_path = out_path.with_extension("lsp.tmp");
+        std::fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp_path, &out_path).map_err(|e| e.to_string())?;
+
+        store
+            .add_local_asset(&NewLocalAsset {
+                asset_id: asset_id.clone(),
+                file_name,
+                camera,
+                capture_time_unix: meta.capture_time_unix,
+                preview_hash: sp_meta.payload_blake3,
+                preview_size: bytes.len() as u64,
+                preview_width: width,
+                preview_height: height,
+                source_width: src_w,
+                source_height: src_h,
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(out_string(asset_id))
+    })
+}
+
+/// Remove an on-device local asset, its edit timeline, and its `.lsp` preview file.
+/// Refuses to delete Mac-synced assets. Returns 0 on success, -1 on error.
+#[no_mangle]
+pub extern "C" fn latent_m_delete_local(h: *const LatentMobile, asset: *const c_char, err: *mut *mut c_char) -> i32 {
+    guard(err, -1, || {
+        let m = handle(h)?;
+        let id = cstr(asset)?;
+        m.store.lock().map_err(|_| "lock")?.delete_local_asset(&id).map_err(|e| e.to_string())?;
+        m.previews.lock().map_err(|_| "lock")?.remove(&id);
+        Ok(0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +580,66 @@ mod tests {
         let mut err3: *mut c_char = std::ptr::null_mut();
         assert!(latent_m_assets_json(std::ptr::null(), &mut err3).is_null());
         unsafe { latent_m_string_free(err3) };
+
+        // Kelvin label helper matches latent-edit::wb.
+        let k0 = latent_m_kelvin_label(5500.0, 0.0);
+        assert!((k0 - 5500.0).abs() < 1e-6);
+        assert!(latent_m_kelvin_label(5500.0, 40.0) > 5500.0);
+        assert_eq!(latent_m_kelvin_label(0.0, 10.0), 0.0);
+
+        // Unknown asset culling / history / undo return errors cleanly.
+        let mut err4: *mut c_char = std::ptr::null_mut();
+        let cj = CString::new(r#"{"rating":4}"#).unwrap();
+        assert_eq!(latent_m_set_culling(h, a.as_ptr(), cj.as_ptr(), &mut err4), -1);
+        assert!(!err4.is_null());
+        unsafe { latent_m_string_free(err4) };
+
+        let mut err5: *mut c_char = std::ptr::null_mut();
+        assert!(latent_m_history_json(h, a.as_ptr(), &mut err5).is_null());
+        assert!(!err5.is_null());
+        unsafe { latent_m_string_free(err5) };
+
+        // On-device local photo import, edit, undo, culling (never touches outbox), render & delete.
+        let rgba: Vec<u8> = (0..16 * 16).flat_map(|_| [128u8, 128, 128, 255]).collect();
+        let fname = CString::new("IMG_0001.HEIC").unwrap();
+        let meta_j = CString::new(r#"{"camera":"iPhone 17 Pro","source_width":4032,"source_height":3024}"#).unwrap();
+        let mut err_imp: *mut c_char = std::ptr::null_mut();
+        let local_id_ptr = latent_m_import_local(h, fname.as_ptr(), 16, 16, rgba.as_ptr(), rgba.len(), 0, meta_j.as_ptr(), &mut err_imp);
+        assert!(!local_id_ptr.is_null() && err_imp.is_null());
+        let local_id = unsafe { CStr::from_ptr(local_id_ptr) }.to_str().unwrap().to_string();
+        assert!(local_id.starts_with("local-"));
+        unsafe { latent_m_string_free(local_id_ptr) };
+
+        let cid = CString::new(local_id.as_str()).unwrap();
+        let edited = CString::new(EditParams { exposure: 1.0, ..Default::default() }.to_json()).unwrap();
+        let mut err_ed: *mut c_char = std::ptr::null_mut();
+        assert_eq!(latent_m_set_params(h, cid.as_ptr(), edited.as_ptr(), &mut err_ed), 1);
+        assert!(err_ed.is_null());
+        let cull = CString::new(r#"{"rating":5,"pick_flag":1}"#).unwrap();
+        assert_eq!(latent_m_set_culling(h, cid.as_ptr(), cull.as_ptr(), &mut err_ed), 2);
+        // Local assets must NEVER enqueue into the Mac sync outbox.
+        let st2 = latent_m_status_json(h, &mut err_ed);
+        let v2: serde_json::Value = serde_json::from_str(unsafe { CStr::from_ptr(st2) }.to_str().unwrap()).unwrap();
+        assert_eq!(v2["outbox"], 0);
+        unsafe { latent_m_string_free(st2) };
+
+        // Render and verify undo works on local assets.
+        let mut img = LatentMImage { width: 0, height: 0, rgba: std::ptr::null_mut(), len: 0 };
+        let neutral = CString::new(EditParams::default().to_json()).unwrap();
+        assert_eq!(latent_m_render(h, cid.as_ptr(), neutral.as_ptr(), 16, 16, 0, &mut img, &mut err_ed), 0);
+        assert_eq!((img.width, img.height), (16, 16));
+        let px0 = unsafe { *img.rgba };
+        assert!(px0.abs_diff(128) <= 3, "neutral render should match ~128, got {px0}");
+        unsafe { latent_m_image_free(&mut img) };
+
+        let undone = latent_m_undo(h, cid.as_ptr(), &mut err_ed);
+        assert!(!undone.is_null() && err_ed.is_null());
+        unsafe { latent_m_string_free(undone) };
+
+        // Delete local asset cleanly.
+        assert_eq!(latent_m_delete_local(h, cid.as_ptr(), &mut err_ed), 0);
+        assert!(err_ed.is_null());
+
         unsafe { latent_m_close(h) };
     }
 }

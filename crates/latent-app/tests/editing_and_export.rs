@@ -677,6 +677,7 @@ fn phone_changes_reach_an_open_library_and_both_exporters() {
         asset_id: asset.clone(), file_name: "a.dng".into(), camera: "test".into(),
         capture_time_unix: None, preview_path: t.dir.join("a.lsp"), preview_hash: "test".into(),
         preview_size: 1, preview_width: 128, preview_height: 96, source_width: 512, source_height: 384,
+        ..Default::default()
     }).unwrap();
     let base = t.library.edit(&id).unwrap();
     let phone = EditParams {

@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define LATENT_M_ABI_VERSION 1
+#define LATENT_M_ABI_VERSION 3
 
 typedef struct LatentMobile LatentMobile;
 typedef struct LatentMPairing LatentMPairing;
@@ -42,6 +42,11 @@ char *latent_m_assets_json(const LatentMobile *h, char **err);
 char *latent_m_conflicts_json(const LatentMobile *h, char **err);
 char *latent_m_get_params(const LatentMobile *h, const char *asset, char **err);
 int32_t latent_m_set_params(const LatentMobile *h, const char *asset, const char *params_json, char **err);
+char *latent_m_history_json(const LatentMobile *h, const char *asset, char **err);
+char *latent_m_undo(const LatentMobile *h, const char *asset, char **err);
+char *latent_m_redo(const LatentMobile *h, const char *asset, char **err);
+int32_t latent_m_set_culling(const LatentMobile *h, const char *asset, const char *culling_json, char **err);
+double latent_m_kelvin_label(double as_shot_kelvin, double temperature);
 
 char *latent_m_preview_metadata(const LatentMobile *h, const char *asset, char **err);
 /* space: 0 = sRGB, 1 = Display P3 */
@@ -57,6 +62,12 @@ void latent_m_pair_cancel(LatentMPairing *session);
 char *latent_m_sync(const LatentMobile *h, const char *address, char **err);
 int32_t latent_m_resolve_conflict(const LatentMobile *h, int64_t conflict_id, int32_t keep_device, char **err);
 int32_t latent_m_forget_server(const LatentMobile *h, char **err);
+
+/* On-device local photo import (color_space: 0 = sRGB, 1 = Display P3). Returns asset_id. */
+char *latent_m_import_local(const LatentMobile *h, const char *file_name, uint32_t width, uint32_t height,
+                            const uint8_t *rgba, size_t rgba_len, int32_t color_space,
+                            const char *meta_json, char **err);
+int32_t latent_m_delete_local(const LatentMobile *h, const char *asset, char **err);
 
 #ifdef __cplusplus
 }

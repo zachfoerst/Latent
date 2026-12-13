@@ -1,11 +1,13 @@
 # Latent for iPhone (0.1)
 
-This is a SwiftUI app over the shared Rust core (`crates/latent-mobile` → `LatentCore.xcframework`).
+This is a SwiftUI app over the shared Rust core (`crates/latent-mobile` → `LatentCore.xcframework`, ABI v2).
 With it you can:
-- browse the smart previews your Mac shares;
-- edit exposure, temperature, tint, contrast, saturation and crop offline;
-- sync both ways over your local network;
-- export preview-resolution JPEGs.
+- browse, search, filter, and sort the smart previews your Mac shares;
+- cull photos with star ratings, color labels, and pick/reject flags (synced two-way);
+- edit exposure, temperature (with Kelvin labels when camera WB data is available), tint, contrast, saturation and crop offline, with persisted undo/redo, pinch-to-zoom, hold-to-compare, and interactive before/after split view;
+- view full EXIF, smart-preview, and ACES 1.3.1 pipeline metadata in the Photo Info sheet;
+- sync both ways over your local network with automatic Bonjour IP recovery;
+- export preview-resolution JPEGs in sRGB or Display P3 (Share or Save to Photos).
 
 Design records: `docs/decisions/0002`–`0005`.
 
@@ -97,12 +99,8 @@ call the same model methods as the UI. They cannot bypass approval: pairing stil
 
 ## Known limitations (0.1)
 
-- Rendering is the CPU reference (`latent_edit::render`). It is fast in the simulator; it
-  has not been measured on a physical iPhone yet.
-- Display output is sRGB. Display P3 output exists in the core (`space = 1`) but the app
-  does not use it yet.
+- Rendering is the CPU reference (`latent_edit::render` with the shared ACES 1.3.1 RRT/ODT display transform). It is fast in the simulator; it has not been measured on a physical iPhone yet.
 - Exports are limited to the smart preview's resolution and labelled as such in the file
   name (`…_latent_preview_2048x1365.jpg`), the embedded description and the UI.
 - Sync runs while the app is in the foreground: every 20 s, and 1.5 s after an edit.
-- There is no undo/redo on the phone yet. Every committed edit is kept as a revision in the
-  Mac's history.
+- Only one paired Mac is supported at a time.

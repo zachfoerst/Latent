@@ -3,9 +3,89 @@ import SwiftUI
 struct LibraryView: View {
     @EnvironmentObject var model: AppModel
     @State private var showMac = false
+    @State private var showFilters = false
     @Binding var openAsset: String?
 
+    enum SortOption: String, CaseIterable, Identifiable {
+        case captureNewest = "Capture Date (Newest)"
+        case captureOldest = "Capture Date (Oldest)"
+        case fileName = "File Name"
+        case camera = "Camera"
+        case ratingDesc = "Rating (Highest)"
+        case colorLabel = "Color Label"
+        var id: String { rawValue }
+    }
+
+    enum PickFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case hideRejected = "Hide Rejected"
+        case pickedOnly = "Picked Only"
+        case rejectedOnly = "Rejected Only"
+        var id: String { rawValue }
+    }
+
+    @State private var searchText = ""
+    @State private var sortBy: SortOption = .captureNewest
+    @State private var minRating: Int = 0
+    @State private var colorFilter: Int? = nil
+    @State private var pickFilter: PickFilter = .all
+    @State private var editedOnly: Bool = false
+
     private let columns = [GridItem(.adaptive(minimum: 108), spacing: 2)]
+
+    private var hasActiveFilters: Bool {
+        minRating > 0 || colorFilter != nil || pickFilter != .all || editedOnly || !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    private var displayedAssets: [Asset] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = model.assets.filter { a in
+            if minRating > 0 && a.rating < minRating { return false }
+            if let cf = colorFilter, a.color_label != cf { return false }
+            switch pickFilter {
+            case .all: break
+            case .hideRejected: if a.pick_flag == -1 { return false }
+            case .pickedOnly: if a.pick_flag != 1 { return false }
+            case .rejectedOnly: if a.pick_flag != -1 { return false }
+            }
+            if editedOnly && a.editParams.isNeutralAdjustments { return false }
+            if !query.isEmpty {
+                let matchName = a.file_name.lowercased().contains(query)
+                let matchCam = a.camera.lowercased().contains(query)
+                let matchKw = a.keywords.contains { $0.lowercased().contains(query) }
+                if !matchName && !matchCam && !matchKw { return false }
+            }
+            return true
+        }
+        return filtered.sorted { lhs, rhs in
+            switch sortBy {
+            case .captureNewest:
+                let lt = lhs.capture_time_unix ?? Int64.min
+                let rt = rhs.capture_time_unix ?? Int64.min
+                return lt != rt ? lt > rt : lhs.file_name < rhs.file_name
+            case .captureOldest:
+                let lt = lhs.capture_time_unix ?? Int64.max
+                let rt = rhs.capture_time_unix ?? Int64.max
+                return lt != rt ? lt < rt : lhs.file_name < rhs.file_name
+            case .fileName:
+                return lhs.file_name.localizedStandardCompare(rhs.file_name) == .orderedAscending
+            case .camera:
+                return lhs.camera != rhs.camera ? lhs.camera < rhs.camera : lhs.file_name < rhs.file_name
+            case .ratingDesc:
+                return lhs.rating != rhs.rating ? lhs.rating > rhs.rating : lhs.file_name < rhs.file_name
+            case .colorLabel:
+                return lhs.color_label != rhs.color_label ? lhs.color_label > rhs.color_label : lhs.file_name < rhs.file_name
+            }
+        }
+    }
+
+    private func clearFilters() {
+        minRating = 0
+        colorFilter = nil
+        pickFilter = .all
+        editedOnly = false
+        searchText = ""
+    }
 
     var body: some View {
         NavigationStack {
@@ -24,18 +104,34 @@ struct LibraryView: View {
                     ContentUnavailableView("Nothing shared yet", systemImage: "photo.on.rectangle",
                                            description: Text("On the Mac, run `latent-syncd share <photo>` to send smart previews to this iPhone."))
                 } else {
-                    ScrollView {
-                        LazyVGrid(columns: columns, spacing: 2) {
-                            ForEach(model.assets) { a in
-                                NavigationLink(value: a.asset_id) { Tile(asset: a) }
-                                    .disabled(!a.isReady)
+                    VStack(spacing: 0) {
+                        if hasActiveFilters {
+                            activeFilterBar
+                        }
+                        if displayedAssets.isEmpty {
+                            ContentUnavailableView {
+                                Label("No matching photos", systemImage: "line.3.horizontal.decrease.circle")
+                            } description: {
+                                Text("Adjust or clear your active filters to see all \(model.assets.count) shared photos.")
+                            } actions: {
+                                Button("Clear Filters") { clearFilters() }.buttonStyle(.bordered)
                             }
+                        } else {
+                            ScrollView {
+                                LazyVGrid(columns: columns, spacing: 2) {
+                                    ForEach(displayedAssets) { a in
+                                        NavigationLink(value: a.asset_id) { Tile(asset: a) }
+                                            .disabled(!a.isReady)
+                                    }
+                                }
+                            }
+                            .refreshable { model.syncNow() }
                         }
                     }
-                    .refreshable { model.syncNow() }
                 }
             }
             .navigationTitle("Library")
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Filename, camera, keyword")
             .navigationDestination(for: String.self) { id in
                 if let a = model.assets.first(where: { $0.asset_id == id }), let core = model.core {
                     EditorView(asset: a, core: core)
@@ -47,6 +143,25 @@ struct LibraryView: View {
                 }
             }
             .toolbar {
+                if !model.assets.isEmpty {
+                    ToolbarItemGroup(placement: .topBarLeading) {
+                        Button { showFilters = true } label: {
+                            Image(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        }
+                        .accessibilityLabel("Filter photos")
+
+                        Menu {
+                            Picker("Sort by", selection: $sortBy) {
+                                ForEach(SortOption.allCases) { opt in
+                                    Text(opt.rawValue).tag(opt)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
+                        }
+                        .accessibilityLabel("Sort photos")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showMac = true } label: { Image(systemName: "desktopcomputer") }
                         .accessibilityLabel("Mac and sync")
@@ -54,6 +169,15 @@ struct LibraryView: View {
             }
             .safeAreaInset(edge: .bottom) { SyncBar() }
             .sheet(isPresented: $showMac) { MacView() }
+            .sheet(isPresented: $showFilters) {
+                FilterSheet(
+                    minRating: $minRating,
+                    colorFilter: $colorFilter,
+                    pickFilter: $pickFilter,
+                    editedOnly: $editedOnly,
+                    onClear: clearFilters
+                )
+            }
             .task {
                 #if DEBUG
                 // Automation hook (ios/README.md): open the pairing sheet, which then pairs.
@@ -61,6 +185,124 @@ struct LibraryView: View {
                 #endif
             }
         }
+    }
+
+    private var activeFilterBar: some View {
+        HStack(spacing: 8) {
+            Text("\(displayedAssets.count) of \(model.assets.count)")
+                .font(.caption.weight(.medium).monospacedDigit())
+            if minRating > 0 {
+                Text("≥\(minRating)★").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.yellow.opacity(0.22), in: Capsule())
+            }
+            if pickFilter != .all {
+                Text(pickFilter.rawValue).font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+            }
+            if let cf = colorFilter, let cl = ColorLabel(rawValue: cf), cl != .none {
+                HStack(spacing: 4) {
+                    Circle().fill(cl.swiftUIColor).frame(width: 7, height: 7)
+                    Text(cl.name)
+                }
+                .font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Color.white.opacity(0.14), in: Capsule())
+            }
+            if editedOnly {
+                Text("Edited").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+            }
+            Spacer()
+            Button("Clear") { clearFilters() }.font(.caption)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 6)
+        .background(Color(white: 0.11))
+    }
+}
+
+private struct FilterSheet: View {
+    @Binding var minRating: Int
+    @Binding var colorFilter: Int?
+    @Binding var pickFilter: LibraryView.PickFilter
+    @Binding var editedOnly: Bool
+    let onClear: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Minimum Rating") {
+                    Picker("Rating", selection: $minRating) {
+                        Text("Any").tag(0)
+                        ForEach(1...5, id: \.self) { n in
+                            Text("\(n)★").tag(n)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section("Pick Status") {
+                    Picker("Flag", selection: $pickFilter) {
+                        ForEach(LibraryView.PickFilter.allCases) { f in
+                            Text(f.rawValue).tag(f)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                }
+
+                Section("Color Label") {
+                    HStack(spacing: 12) {
+                        Button {
+                            colorFilter = nil
+                        } label: {
+                            Text("All")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(colorFilter == nil ? Color.accentColor : Color.white.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+
+                        ForEach(ColorLabel.allCases.filter { $0 != .none }) { cl in
+                            Button {
+                                colorFilter = (colorFilter == cl.rawValue) ? nil : cl.rawValue
+                            } label: {
+                                Circle()
+                                    .fill(cl.swiftUIColor)
+                                    .frame(width: 26, height: 26)
+                                    .overlay {
+                                        if colorFilter == cl.rawValue {
+                                            Circle().strokeBorder(.white, lineWidth: 2.5)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(cl.name)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section {
+                    Toggle("Edited photos only", isOn: $editedOnly)
+                }
+
+                Section {
+                    Button("Clear all filters", role: .destructive) {
+                        onClear()
+                        dismiss()
+                    }
+                }
+            }
+            .navigationTitle("Filter")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -74,13 +316,37 @@ private struct Tile: View {
             .aspectRatio(1, contentMode: .fit)
             .overlay {
                 if let image {
-                    Image(decorative: image, scale: 1).resizable().scaledToFill()
+                    Image(decorative: image, scale: 1)
+                        .resizable()
+                        .scaledToFill()
+                        .opacity(asset.pick_flag == -1 ? 0.45 : 1.0)
                 } else if !asset.isReady {
                     VStack(spacing: 6) {
                         ProgressView()
                         Text(asset.preview_state == "partial" ? "Downloading" : "Waiting").font(.caption2).foregroundStyle(.secondary)
                     }
                 }
+            }
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 4) {
+                    if asset.colorLabelEnum != .none {
+                        Circle()
+                            .fill(asset.colorLabelEnum.swiftUIColor)
+                            .frame(width: 9, height: 9)
+                            .overlay(Circle().stroke(.black.opacity(0.6), lineWidth: 1))
+                    }
+                    if asset.pick_flag == 1 {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                    } else if asset.pick_flag == -1 {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(5)
+                .shadow(radius: 2)
             }
             .overlay(alignment: .bottomLeading) {
                 HStack(spacing: 4) {
@@ -90,15 +356,55 @@ private struct Tile: View {
                 }
                 .font(.caption2).foregroundStyle(.white).padding(4).shadow(radius: 2)
             }
+            .overlay(alignment: .bottomTrailing) {
+                if asset.rating > 0 {
+                    Text(String(repeating: "★", count: asset.rating))
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 4).padding(.vertical, 2)
+                        .background(.black.opacity(0.5), in: Capsule())
+                        .padding(4)
+                }
+            }
             .clipped()
             .contentShape(Rectangle())
-        .onAppear(perform: load)
-        .onChange(of: asset) { _, _ in load() }
+            .contextMenu {
+                Section("Flag") {
+                    Button { model.setCulling(asset: asset.asset_id, pickFlag: 1) } label: {
+                        Label("Pick", systemImage: "checkmark.circle")
+                    }
+                    Button { model.setCulling(asset: asset.asset_id, pickFlag: -1) } label: {
+                        Label("Reject", systemImage: "xmark.circle")
+                    }
+                    if asset.pick_flag != 0 {
+                        Button { model.setCulling(asset: asset.asset_id, pickFlag: 0) } label: {
+                            Label("Unflag", systemImage: "circle")
+                        }
+                    }
+                }
+                Menu("Rate") {
+                    Button("Unrated") { model.setCulling(asset: asset.asset_id, rating: 0) }
+                    ForEach(1...5, id: \.self) { n in
+                        Button(String(repeating: "★", count: n)) {
+                            model.setCulling(asset: asset.asset_id, rating: n)
+                        }
+                    }
+                }
+                Menu("Color Label") {
+                    ForEach(ColorLabel.allCases) { cl in
+                        Button(cl.name) {
+                            model.setCulling(asset: asset.asset_id, colorLabel: cl.rawValue)
+                        }
+                    }
+                }
+            }
+            .onAppear(perform: load)
+            .onChange(of: asset) { _, _ in load() }
     }
 
     private func load() {
         guard asset.isReady, let core = model.core else { return }
-        ThumbnailCache.shared.image(core: core, asset: asset, size: 360) { image = $0 }
+        ThumbnailCache.shared.image(core: core, asset: asset, size: 360, colorSpace: model.displayColorSpace) { image = $0 }
     }
 }
 

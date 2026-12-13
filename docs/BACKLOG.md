@@ -106,8 +106,8 @@ using the full-resolution JPEG/TIFF exporter.
 ### P3-5 Desktop integration of synced edits — editing complete
 Qt reads incoming device revisions and publishes Mac edits and undo/redo. Share/unshare, pairing approval and conflict resolution are available through `latent-syncd`. Their Qt interfaces remain open.
 
-### P3-6 Kelvin temperature labels — Mac complete
-Qt estimates as-shot Kelvin from LibRaw camera data and falls back to mireds. Adding the estimate to smart-preview metadata and displaying it on the iPhone remains open.
+### P3-6 Kelvin temperature labels — done
+Qt and the iPhone both estimate as-shot Kelvin from LibRaw camera data (`working.as_shot_kelvin()`), stored as optional `as_shot_kelvin` metadata in `.lsp` v1 smart previews, and display Kelvin labels (`latent_m_kelvin_label`) while falling back to relative mireds when camera WB data is absent or off-locus.
 
 ### P3-7 Smaller smart previews
 Lossy wavelet/transform codec on log-encoded data (target 1–3 MB at 2048 px), with the
@@ -122,9 +122,8 @@ Move the Mac's static Noise key from `sync.sqlite` to the macOS Keychain.
 ### P3-10 Full-resolution export of synced edits — done
 Qt and `latent export` produce JPEG, TIFF8 and TIFF16 from the original RAW with the synced parameters and embedded sRGB. The endpoint's `render-full` PNG command remains available for comparison.
 
-### P3-11 Phone niceties
-Undo/redo on the phone, Display P3 output, background sync, multiple Macs, before/after
-split view, star ratings sync.
+### P3-11 Phone niceties — partially done
+Shipped: persisted phone undo/redo timeline (`ClientStore` + `latent_m_undo`/`latent_m_redo`/`latent_m_history_json` + Editor toolbar), Display P3 rendering (`OutputSpace::DisplayP3` on wide-gamut displays + selectable sRGB/Display P3 JPEG export with Save to Photos), interactive Before/After split view + pinch-to-zoom, two-way culling metadata sync (`rating`, `color_label`, `pick_flag` + catalog `keywords`), Library search/filter/sort (matching desktop P2-9), EXIF/pipeline Photo Info inspector, and automatic Bonjour IP refresh on LAN DHCP changes. Remaining: background sync, multiple Macs.
 
 ## P4 — quality and workflow
 

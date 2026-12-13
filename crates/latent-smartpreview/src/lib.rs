@@ -104,6 +104,10 @@ pub struct Metadata {
     pub produced_by: String,
     /// Mantissa bits kept (7..=10; 10 = lossless binary16).
     pub mantissa_bits: u8,
+    /// Estimated as-shot correlated colour temperature (Kelvin) from camera WB multipliers,
+    /// for display labelling only; absent when the original has no usable WB metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_shot_kelvin: Option<f64>,
     /// BLAKE3 of the decoded f16 data.
     pub payload_blake3: String,
 }
@@ -234,6 +238,8 @@ pub struct SourceInfo {
     pub working_space_version: String,
     /// Mantissa precision; 0 means [`DEFAULT_MANTISSA_BITS`].
     pub mantissa_bits: u8,
+    /// Estimated as-shot colour temperature in Kelvin, if available.
+    pub as_shot_kelvin: Option<f64>,
 }
 
 /// Downsample a full-resolution scene-linear image (box filter) to at most `long_edge`
@@ -292,6 +298,7 @@ pub fn encode_exact(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, 
         capture_time_unix: info.capture_time_unix,
         produced_by: info.produced_by.clone(),
         mantissa_bits: bits,
+        as_shot_kelvin: info.as_shot_kelvin.filter(|k| k.is_finite() && *k > 0.0),
         payload_blake3: blake3::hash(&le_bytes(&halves)).to_hex().to_string(),
     };
 
@@ -520,5 +527,17 @@ mod tests {
         let sp = decode(&encode(&data, 400, 300, 100, &info()).unwrap()).unwrap();
         assert_eq!((sp.meta.width, sp.meta.height), (100, 75));
         assert!(sp.data.iter().all(|v| (*v - 0.5).abs() < 1e-3));
+    }
+
+    #[test]
+    fn as_shot_kelvin_round_trips_and_sanitises() {
+        let data = vec![0.25f32; 16 * 16 * 3];
+        let with_k = SourceInfo { as_shot_kelvin: Some(5480.0), ..info() };
+        let sp = decode(&encode_exact(&data, 16, 16, 16, 16, &with_k).unwrap()).unwrap();
+        assert_eq!(sp.meta.as_shot_kelvin, Some(5480.0));
+
+        let invalid = SourceInfo { as_shot_kelvin: Some(-100.0), ..info() };
+        let sp2 = decode(&encode_exact(&data, 16, 16, 16, 16, &invalid).unwrap()).unwrap();
+        assert_eq!(sp2.meta.as_shot_kelvin, None);
     }
 }
