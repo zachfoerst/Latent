@@ -288,11 +288,13 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp() -> PathBuf {
+        // Include thread id so parallel lib tests cannot collide on the same nanosecond.
         let n = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("latent-session-{n}"));
+        let tid = std::thread::current().id();
+        let dir = std::env::temp_dir().join(format!("latent-session-{n}-{tid:?}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
