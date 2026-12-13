@@ -40,37 +40,37 @@ find_library(LATENT_LCMS2 NAMES lcms2 PATHS /opt/homebrew/lib /usr/local/lib REQ
 set(LATENT_RUST_LIB "${LATENT_REPO_ROOT}/target/release/liblatent_capi.a")
 
 # Build the Rust core before linking. Cargo is idempotent, so this is cheap on a rebuild.
-add_custom_command(
-    OUTPUT "${LATENT_RUST_LIB}"
+add_custom_target(latent_rust_core
+    BYPRODUCTS "${LATENT_RUST_LIB}"
     COMMAND cargo build --release -p latent-capi --manifest-path "${LATENT_REPO_ROOT}/Cargo.toml"
     WORKING_DIRECTORY "${LATENT_REPO_ROOT}"
     COMMENT "Building the Latent Rust core (latent-capi staticlib)"
     VERBATIM
 )
-add_custom_target(latent_rust_core DEPENDS "${LATENT_RUST_LIB}")
 
-add_executable(Latent MACOSX_BUNDLE
-    src/main.cpp
+
+add_library(latent_shell STATIC
     src/EditPanel.cpp
     src/MetadataPanel.cpp
     src/ImportDialogs.cpp
     src/LatentCore.cpp
     src/MainWindow.cpp
+    src/LibraryActions.cpp
     src/PhotoListModel.cpp
     src/PhotoView.cpp
     src/DisplayProfile.mm
 )
 
-add_dependencies(Latent latent_rust_core)
+add_dependencies(latent_shell latent_rust_core)
 
 set_source_files_properties(src/DisplayProfile.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 
-target_include_directories(Latent PRIVATE
+target_include_directories(latent_shell PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
-target_link_libraries(Latent PRIVATE
+target_link_libraries(latent_shell PUBLIC
     Qt6::Widgets
     Qt6::Concurrent
     Qt6::Gui
@@ -88,7 +88,24 @@ target_link_libraries(Latent PRIVATE
 )
 
 # Rust's stdlib needs these on macOS.
-target_link_libraries(Latent PRIVATE "-liconv" "-lresolv")
+target_link_libraries(latent_shell PUBLIC "-liconv" "-lresolv")
+
+add_executable(Latent MACOSX_BUNDLE src/main.cpp)
+target_link_libraries(Latent PRIVATE latent_shell)
+
+option(LATENT_DESKTOP_TESTS "Build the offscreen Qt library workflow test" OFF)
+if(LATENT_DESKTOP_TESTS)
+    enable_testing()
+    add_executable(library_workflow tests/LibraryWorkflow.cpp)
+    add_custom_target(latent_fixture_cli
+        COMMAND cargo build -p latent-cli
+        WORKING_DIRECTORY "${LATENT_REPO_ROOT}"
+        VERBATIM)
+    add_dependencies(library_workflow latent_fixture_cli)
+    target_link_libraries(library_workflow PRIVATE latent_shell)
+    add_test(NAME library_workflow COMMAND library_workflow "${LATENT_REPO_ROOT}/target/debug/latent")
+    set_tests_properties(library_workflow PROPERTIES TIMEOUT 40 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;OMP_NUM_THREADS=2")
+endif()
 
 set_target_properties(Latent PROPERTIES
     MACOSX_BUNDLE_BUNDLE_NAME "Latent"

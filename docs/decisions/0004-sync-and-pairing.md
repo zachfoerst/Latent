@@ -26,12 +26,19 @@ Status: **adopted for 0.1.** Date: 2026-12-11. Code: `crates/latent-sync`,
 
 ## Pairing: explicit approval on the Mac with a short authentication string
 
-1. The phone connects. The Noise handshake completes, but the key is unknown, so the Mac answers `NeedsPairing`.
-2. The phone sends `PairRequest`. Both ends derive a **6-digit code** from the handshake hash: `BLAKE3("latent-sync/sas/v1" || h) mod 10^6`. The Mac records a pending request; the phone shows the code.
-3. The owner types **the code shown on the iPhone** on the Mac: `latent-syncd approve 476353`. The Mac log deliberately does **not** print the code. Typing it proves both screens belong to the same handshake. A man in the middle would run two handshakes with different codes. A wrong code approves nothing (tested).
-4. The Mac marks the key authorised, the waiting connection receives `PairResult{approved}`, and the phone **pins the Mac's key**. Every later sync refuses a different key at the same address (`identity_mismatch`, tested). Requests expire after 5 minutes; `deny <id>` refuses one.
+1. The phone completes the Noise handshake and sends `Hello`. An unknown or revoked key receives `NeedsPairing`. An authorised key receives `Welcome` for normal sync.
+2. Explicit pairing always sends `PairRequest`, even after `Welcome`. Both ends derive a six-digit code from the handshake hash. The Mac records a pending request and returns its ID with the code. The phone checks the code against its own handshake and displays both values.
+3. Check the request ID and enter both values on the Mac, for example `latent-syncd approve 17 476353`. The Mac logs the ID only. Approval checks both values and expiry in one write transaction. Two requests can have the same code.
+4. The Mac authorises the key and returns `PairResult`. The phone pins the Mac key after approval. Explicit re-pairing requires fresh approval. Normal sync rejects a changed key. Forgetting a Mac keeps the local outbox tied to its original owner.
+5. Requests expire after five minutes. Use `latent-syncd deny <id>` to refuse one. The Mac admits at most four pending requests and twelve new requests per rolling minute across all keys.
+
+Update both apps before pairing. Older servers do not supply the request ID.
 
 ## Authorisation and revocation
+
+- A listener accepts up to 16 concurrent workers. A five-second deadline covers the handshake, `Hello` and unauthorised peers requesting pairing. Admitted pairing requests have their own approval timeout.
+- Both ends require the full v1 capability set for sync, including `preview-resume/v1`. An incomplete peer receives no edit documents, conflicts or preview bytes.
+- On Unix, Latent creates state directories with mode `0700` and checks the database, WAL and shared-memory files for mode `0600`. Existing parent directories retain their permissions.
 
 - Every request after `Hello`, not just every connection, re-checks that the key is authorised. `latent-syncd revoke <device>` therefore takes effect on the device's very next request. The phone shows "Access revoked on the Mac — pair again" (tested).
 - There is no anonymous path: an unknown key gets only `NeedsPairing`.
@@ -62,7 +69,7 @@ Consecutive slider moves coalesce into the newest op, but only while that op has
 sent (`attempts = 0`). Once an op may have reached the Mac it is immutable.
 
 **A sync session** (idempotent; safe to interrupt anywhere):
-1. **Push** the outbox in order. `attempts` is incremented *before* sending. The Mac applies each op atomically and stores its result under `op_id`. A repeated `op_id` returns the stored result with `duplicate: true` and changes nothing. The phone deletes the op only after the result arrives.
+1. **Push** the outbox in order. `attempts` is incremented *before* sending. The Mac applies each op atomically and stores its result under `op_id`. Reusing an ID across devices or assets is rejected, as are negative or future base revisions. A repeated `op_id` for the same device and asset returns the stored result with `duplicate: true` and changes nothing. The phone deletes the op only after the result arrives.
 2. **Pull** records with `change_seq > cursor` and conflicts involving this device. Server values replace local values only for fields with no pending op and no open conflict.
 3. **Previews.** Download missing or partial previews in 512 KiB chunks. Each chunk is appended, `fsync`ed and recorded, so the transfer resumes from the last durable byte. The whole file must match the advertised BLAKE3 before it is renamed into place. A regenerated preview (new hash) restarts the download.
 
@@ -74,6 +81,8 @@ sent (`attempts = 0`). Once an op may have reached the Mac it is immutable.
 
 Independent fields merge, e.g. a phone exposure edit and a Mac crop both survive. The crop
 is one atomic field: x, y, w and h never merge separately.
+
+Every field change refreshes the Mac value, author and field revision in open conflicts in the same transaction. Pull updates the phone’s snapshot without replacing its local choice.
 
 **Resolution.** "Keep Mac" or "Keep iPhone" on the phone, which is queued as an op with
 `resolves: [id]` and so works offline. Or on the Mac with

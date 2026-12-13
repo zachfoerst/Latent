@@ -32,6 +32,7 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QShowEvent>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
@@ -116,6 +117,8 @@ MainWindow::~MainWindow() = default;
 
 void MainWindow::showEvent(QShowEvent *event) {
     QMainWindow::showEvent(event);
+    // Only Cocoa window IDs are NSView pointers.
+    if (QGuiApplication::platformName() != QStringLiteral("cocoa")) return;
     if (!m_displayObserver.isActive() && winId() != 0) {
         m_displayObserver = DisplayProfileObserver(winId(), [this]() {
             if (m_displayDebounce != nullptr) {
@@ -152,7 +155,7 @@ void MainWindow::onDisplayProfileCheck() { refreshDisplayProfile(/*forceRerender
 void MainWindow::onRefreshDisplayProfile() { refreshDisplayProfile(/*forceRerender=*/true); }
 
 void MainWindow::refreshDisplayProfile(bool forceRerender) {
-    if (!m_core.isValid() || winId() == 0) {
+    if (!m_core.isValid() || QGuiApplication::platformName() != QStringLiteral("cocoa") || winId() == 0) {
         return;
     }
     const DisplayProfileInfo next = macosDisplayProfileForWindow(winId());
@@ -197,9 +200,24 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
     const QString &photoId = entry->id;
     QString error;
     bool handled = true;
-    
-    // Rating shortcuts: 0-5 for stars
-    if (event->key() >= Qt::Key_0 && event->key() <= Qt::Key_5) {
+    const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0;
+
+    // Do not turn application shortcuts (Cmd/Ctrl/Alt + digit) into ratings.
+    if (event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) {
+        QMainWindow::keyPressEvent(event);
+        return;
+    }
+
+    // Rating shortcuts: 0-5 for stars. Color labels: 6-9 for labels 1-4, Shift+0 for blue.
+    if (event->key() == Qt::Key_0 && shift) {
+        constexpr int blue = 5;
+        if (!m_core.setColorLabel(photoId, blue, &error)) {
+            setStatus(QStringLiteral("Failed to set label: %1").arg(error));
+        } else {
+            reloadGrid();
+        }
+    }
+    else if (!shift && event->key() >= Qt::Key_0 && event->key() <= Qt::Key_5) {
         int rating = event->key() - Qt::Key_0;
         if (!m_core.setRating(photoId, rating, &error)) {
             setStatus(QStringLiteral("Failed to set rating: %1").arg(error));
@@ -207,7 +225,6 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
             reloadGrid();
         }
     }
-    // Color label shortcuts: 6-9 for first 4 colors, 0 for none (already handled above)
     else if (event->key() >= Qt::Key_6 && event->key() <= Qt::Key_9) {
         int label = event->key() - Qt::Key_6 + 1;  // 6->1, 7->2, 8->3, 9->4
         if (!m_core.setColorLabel(photoId, label, &error)) {
@@ -313,7 +330,38 @@ void MainWindow::buildUi() {
 
     filterLayout->addStretch();
 
+    auto *collectionBar = new QHBoxLayout;
+    collectionBar->setContentsMargins(8, 4, 8, 4);
+    collectionBar->addWidget(new QLabel(tr("Smart collections")));
+    m_collections = new QComboBox;
+    m_collections->setObjectName("collections");
+    m_collections->setMinimumWidth(200);
+    collectionBar->addWidget(m_collections);
+    auto *add = new QPushButton(tr("New…"));
+    auto *edit = new QPushButton(tr("Edit…"));
+    auto *remove = new QPushButton(tr("Delete…"));
+    add->setObjectName("createCollection");
+    edit->setObjectName("editCollection");
+    remove->setObjectName("deleteCollection");
+    collectionBar->addWidget(add);
+    collectionBar->addWidget(edit);
+    collectionBar->addWidget(remove);
+    collectionBar->addStretch();
+    mainLayout->addLayout(collectionBar);
     mainLayout->addWidget(filterBar);
+    edit->setEnabled(false);
+    remove->setEnabled(false);
+    loadCollections(0);
+    connect(m_collections, &QComboBox::currentIndexChanged, this, [this, filterBar, edit, remove] {
+        const bool saved = m_collections->currentData().toLongLong() > 0;
+        filterBar->setVisible(!saved);
+        edit->setEnabled(saved);
+        remove->setEnabled(saved);
+        reloadGrid();
+    });
+    connect(add, &QPushButton::clicked, this, [this] { editCollection(true); });
+    connect(edit, &QPushButton::clicked, this, [this] { editCollection(false); });
+    connect(remove, &QPushButton::clicked, this, &MainWindow::deleteCollection);
 
     auto *splitter = new QSplitter(Qt::Horizontal, central);
 
@@ -334,6 +382,7 @@ void MainWindow::buildUi() {
 
     m_model = new PhotoListModel(this);
     m_grid = new QListView(splitter);
+    m_grid->setObjectName("photoGrid");
     m_grid->setModel(m_model);
     m_grid->setViewMode(QListView::IconMode);
     m_grid->setResizeMode(QListView::Adjust);
@@ -451,6 +500,11 @@ void MainWindow::buildActions() {
     file->addAction(QStringLiteral("&Quit"), qApp, &QApplication::quit)->setShortcut(
         QKeySequence::Quit);
 
+    QMenu *library = menuBar()->addMenu(tr("&Library"));
+    if (!m_core.isSession()) library->addAction(tr("Import Folder Including Duplicates…"), this, [this] { importFolder(true); });
+    library->addAction(tr("Review Duplicates…"), this, [this] { reviewFiles(true); });
+    library->addAction(tr("Relink Missing Files…"), this, [this] { reviewFiles(false); });
+
     QMenu *edit = menuBar()->addMenu(QStringLiteral("&Edit"));
     edit->addAction(QStringLiteral("Move to &Selects"), this, &MainWindow::onMoveToSelects)
         ->setShortcut(QKeySequence(Qt::Key_S));
@@ -501,9 +555,9 @@ void MainWindow::buildActions() {
 
     QMenu *view = menuBar()->addMenu(QStringLiteral("&View"));
     view->addAction(QStringLiteral("&Fit"), m_view, &PhotoView::zoomToFit)
-        ->setShortcut(QKeySequence(QStringLiteral("0")));
+        ->setShortcut(QKeySequence(QStringLiteral("F")));
     view->addAction(QStringLiteral("&100%"), m_view, &PhotoView::zoomActual)
-        ->setShortcut(QKeySequence(QStringLiteral("1")));
+        ->setShortcut(QKeySequence(QStringLiteral("Ctrl+1")));
     view->addAction(QStringLiteral("Zoom &In"), m_view, [this] { m_view->zoomBy(1.25); })
         ->setShortcut(QKeySequence::ZoomIn);
     view->addAction(QStringLiteral("Zoom &Out"), m_view, [this] { m_view->zoomBy(1.0 / 1.25); })
@@ -538,8 +592,8 @@ void MainWindow::buildActions() {
                 "<p>%1</p>"
                 "<p>Adjustments are stored as parameters in the catalog and re-applied to "
                 "the original at render time; the original file is never rewritten. "
-                "Offline-first: no account, no network access, no telemetry. Originals are "
-                "opened read-only and are never modified, moved or renamed.</p>"
+                "No account, no cloud and no telemetry; LAN sync is opt-in and local. "
+                "Originals are opened read-only and are never modified, moved or renamed.</p>"
                 "<p>Display profile: %2<br/>%3</p>")
                 .arg(m_core.diagnostics().toHtmlEscaped().replace('\n', "<br/>"),
                      activeDisplaySummary().toHtmlEscaped(),
@@ -555,8 +609,17 @@ void MainWindow::updateSessionSidebar() {
 }
 
 void MainWindow::reloadGrid() {
+    // Reloading the model resets QItemSelectionModel, so remember which photo was selected
+    // and put it back. Without this, rating/label/pick shortcuts (which reload to refresh
+    // the tile) would jump the active photo back to the first item in the catalog.
+    QString keepPhotoId;
+    const QModelIndexList before = m_grid->selectionModel()->selectedIndexes();
+    if (!before.isEmpty()) {
+        keepPhotoId = before.first().data(PhotoIdRole).toString();
+    }
+
     int sort = m_sortCombo ? m_sortCombo->currentData().toInt() : LATENT_SORT_FILE_NAME;
-    if (m_core.isSession()) {
+    if (m_core.isSession() && !m_collections->currentData().toLongLong()) {
         m_model->reloadSessionFolder(&m_core, m_sessionFolder, sort);
     } else {
         LatentPhotoFilter filter{};
@@ -587,7 +650,7 @@ void MainWindow::reloadGrid() {
                 filter.search_text = nullptr;
             }
         }
-        m_model->reload(&m_core, sort, filter);
+        m_model->reload(&m_core, sort, filter, m_collections->currentData().toLongLong());
     }
     const int count = m_model->rowCount();
     if (m_core.isSession()) {
@@ -605,16 +668,33 @@ void MainWindow::reloadGrid() {
     }
 
     if (count == 0) {
-        m_view->showMessage(
-            m_core.isSession()
-                ? QStringLiteral("This session folder is empty.\n\nUse File → Import Folder… "
-                                 "to copy RAWs into Capture.")
-                : QStringLiteral("This catalog is empty.\n\nUse File → Import Folder… to add RAW "
-                                 "files in place. Originals are opened read-only and are never "
-                                 "moved, renamed or rewritten."));
+        m_activePhotoId.clear();
+        m_previewDebounce->stop();
+        m_view->showMessage(tr("No photos to show. Check the active collection or filters, "
+                               "or use File → Import Folder… to add RAW files."));
         m_report->setPlainText(
             QStringLiteral("Nothing selected.\n\n%1").arg(m_core.diagnostics()));
         m_panel->setPhotoLoaded(false);
+        return;
+    }
+
+    QModelIndex restore;
+    if (!keepPhotoId.isEmpty()) {
+        for (int row = 0; row < count; ++row) {
+            const QModelIndex index = m_model->index(row, 0);
+            if (index.data(PhotoIdRole).toString() == keepPhotoId) {
+                restore = index;
+                break;
+            }
+        }
+    }
+    if (restore.isValid()) {
+        // Same photo still present: restore the selection without asking the panel/view to
+        // reload and render it again. The already-running render is still the right one.
+        const QSignalBlocker blocker(m_grid->selectionModel());
+        m_grid->setCurrentIndex(restore);
+        m_grid->selectionModel()->select(restore, QItemSelectionModel::ClearAndSelect);
+        m_grid->scrollTo(restore);
         return;
     }
 
@@ -756,18 +836,27 @@ void MainWindow::onMoveToTrash() {
 }
 
 void MainWindow::onImportFolder() {
+    importFolder(false);
+}
+
+void MainWindow::importFolder(bool allowDuplicates) {
     if (!m_core.isValid()) {
         return;
     }
-    ImportDialog dialog(&m_core, QString(), this);
-    if (dialog.exec() != QDialog::Accepted) {
-        return;
+    ImportConfig cfg;
+    QString dir;
+    if (allowDuplicates) {
+        dir = QFileDialog::getExistingDirectory(this, tr("Import distinct paths including identical copies"));
+        cfg.allowDuplicates = true;
+    } else {
+        ImportDialog dialog(&m_core, QString(), this);
+        if (dialog.exec() != QDialog::Accepted) return;
+        dir = dialog.sourceDir();
+        cfg = dialog.config();
     }
-    const QString dir = dialog.sourceDir();
     if (dir.isEmpty()) {
         return;
     }
-    const ImportConfig cfg = dialog.config();
 
     QApplication::setOverrideCursor(Qt::BusyCursor);
     ImportResult result;
@@ -1340,11 +1429,9 @@ void MainWindow::renderSelected(bool previewQuality, bool useOverride) {
 }
 
 void MainWindow::onRenderFinished() {
-    const RenderedImage result = m_watcher->result();
-    if (m_watcher->future().isCanceled()) {
-        return;
-    }
     m_view->setBusy(false);
+    if (m_activePhotoId.isEmpty() || m_watcher->future().isCanceled()) return;
+    const RenderedImage result = m_watcher->result();
 
     if (result.image.isNull()) {
         m_view->showMessage(result.report.isEmpty() ? QStringLiteral("Render produced no image")

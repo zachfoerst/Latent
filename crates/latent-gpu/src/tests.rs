@@ -7,63 +7,36 @@ mod tests {
 
     #[tokio::test]
     async fn gpu_context_creation() {
-        // This test will be skipped if no GPU is available
-        let result = GpuContext::new().await;
-        if let Ok(ctx) = result {
-            let info = ctx.adapter_info();
-            println!("GPU adapter: {} ({:?})", info.name, info.backend);
-        } else {
-            println!("No GPU available, skipping test");
-        }
+        let ctx = GpuContext::new().await.expect("GPU adapter required");
+        println!("GPU adapter: {:?}", ctx.adapter_info());
     }
 
     #[tokio::test]
     async fn gpu_aces_transform() {
-        let ctx = match GpuContext::new().await {
-            Ok(ctx) => Arc::new(ctx),
-            Err(_) => {
-                println!("No GPU available, skipping test");
-                return;
-            }
-        };
-
+        let ctx = Arc::new(GpuContext::new().await.expect("GPU adapter required"));
         let renderer = GpuRenderer::new(ctx).expect("Failed to create GPU renderer");
 
-        // Test with a simple 2x2 image (grey 0.18)
-        let input = vec![0.18f32; 12]; // 4 pixels * 3 channels
-        let gain = 1.0;
-        let reference_white = 1.0;
-
-        let output = renderer
-            .process_aces(&input, gain, reference_white)
-            .expect("GPU processing failed");
-
-        assert_eq!(output.len(), 12);
-        
-        // All pixels should have the same value (neutral grey)
-        let expected = output[0];
-        for &v in &output {
-            assert!((v - expected).abs() < 1e-5, "Non-uniform output: {:?}", output);
+        let input = [
+            0.18, 0.18, 0.18, 0.04, 0.002, 0.0, 1., 0., 0., 0., 1., 0., 0., 0., 1.,
+        ];
+        let output = renderer.process_aces(&input, 2.0, 1.0).unwrap();
+        assert_eq!(output.len(), input.len());
+        let tone = latent_color::DisplayTransform {
+            exposure_stops: 1.0,
+            ..Default::default()
+        };
+        let mut expected = [0.0; 15];
+        tone.apply_slice(&input, &mut expected);
+        for (actual, target) in output.iter().zip(expected) {
+            assert!((actual - target).abs() < 1e-4, "{actual} vs {target}");
         }
-
-        // The output should be in [0, 1] range
-        for &v in &output {
-            assert!((0.0..=1.0).contains(&v), "Value out of range: {}", v);
-        }
-
-        println!("GPU ACES output for 0.18 grey: {:?}", &output[..3]);
+        assert!(renderer.process_aces(&[], 1., 1.).unwrap().is_empty());
+        assert!(renderer.process_aces(&input[..4], 1., 1.).is_err());
     }
 
     #[tokio::test]
     async fn gpu_srgb_encoding() {
-        let ctx = match GpuContext::new().await {
-            Ok(ctx) => Arc::new(ctx),
-            Err(_) => {
-                println!("No GPU available, skipping test");
-                return;
-            }
-        };
-
+        let ctx = Arc::new(GpuContext::new().await.expect("GPU adapter required"));
         let renderer = GpuRenderer::new(ctx).expect("Failed to create GPU renderer");
 
         // Test with display-linear grey (0.18)
@@ -80,7 +53,11 @@ mod tests {
         }
 
         // Should be in valid sRGB range
-        assert!(expected > 100 && expected < 130, "Unexpected sRGB value: {}", expected);
+        assert!(
+            expected > 100 && expected < 130,
+            "Unexpected sRGB value: {}",
+            expected
+        );
 
         println!("GPU sRGB output for 0.18 linear: {}", expected);
     }

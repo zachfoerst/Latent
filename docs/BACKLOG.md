@@ -50,13 +50,17 @@ knot points `c5(0.18)=4.8`, `c9(c5(0.18))=4.8`, `c9(c5(0.18·2^6.5))=48`).
 Measured on the owner's 44.3 MP Panasonic RW2s: **0 clipped samples** (phase 1 was
 0.015%); the mid-grey anchor moved from sRGB 118 (colorimetric) to sRGB 91 (the
 Academy's design point); tone+lcms went from 0.33 s to 4.2 s per render (the
-splines and RRT helpers cost more per pixel; P2-5's GPU path is the fix). Decision
+splines and RRT helpers cost more per pixel; P2-5 targets this cost). Decision
 [0007](decisions/0007-aces-display-transform.md) covers the port, the two
 documented deviations (non-finite sanitisation, AP1 clamp before Little CMS), the
 look changes and the remaining open items.
 
-### P2-5 Tile-based, GPU-accelerated rendering with bounded caches — done
-Shipped: `latent-gpu` crate with wgpu compute shaders implementing the full ACES 1.3.1 display transform (RRT.a1.0.3 + ODT.Academy.RGBmonitor_100nits_dim.a1.0.3). Tile-based processing (2M pixels per tile) works within GPU buffer limits (128MB) and dispatch workgroup limits (65535). Integrated into `latent-render` via `RenderMode` enum and `--gpu` CLI flag. Automatic fallback to CPU if GPU initialization fails. Performance on 44.3 MP files: CPU 4.2s tone+lcms, GPU 4.5s (currently slower due to tile overhead and CPU-GPU transfer; EditKernel still on CPU). Memory: CPU 1.66GB RSS, GPU 2.78GB RSS. Infrastructure complete; future optimization: move EditKernel to GPU, optimize WGSL shaders, reduce tile overhead.
+### P2-5 Tile-based, GPU-accelerated rendering with bounded caches — in progress
+`--gpu` runs ACES in tiles of at most two million pixels within the Little CMS bands.
+CPU and GPU share scene edits, clipping statistics and destination profile conversion.
+GPU requests fail explicitly if no adapter is available. The parity test requires an
+adapter and allows one 8-bit level per channel. Cache limits, memory enforcement and
+fresh performance measurements remain open.
 
 ### P2-6 Per-monitor display profiles — done
 Shipped: `DisplayProfile.mm` reads the ICC profile, display ID, localized monitor name, and
@@ -104,11 +108,21 @@ only after verified copy and catalog commit succeed. Post-import batch renaming
 transactional SQLite updates so overlapping sequence shifts and swaps succeed cleanly while
 preserving `photo_id`, edits, previews, ratings, labels, and keywords. Exposed across
 `latent-cli` (`latent import --mode/--dest/--org/--rename/--dry-run`, `latent rename`),
-`latent-capi` (ABI v3 with cached `ImportScan` live preview), and the Qt desktop shell
+`latent-capi` (ABI v4 with cached `ImportScan` live preview), and the Qt desktop shell
 (`ImportDialog` with live preview table, multi-select grid, and `BatchRenameDialog`).
 
-### P2-9 Culling and library management — done
-Shipped: schema migration v4 adds `rating` (0-5 stars), `color_label` (0-5 colors), `pick_flag` (-1/0/1) to the photos table, plus `keywords` and `photo_keywords` tables for many-to-many tag relationships. The Rust API exposes `set_rating`, `set_color_label`, `set_pick_flag`, `add_keyword`, `remove_keyword`, and `keywords` methods on both `Catalog` and `Library`. The C API adds corresponding functions (`latent_library_set_rating`, etc.) and extends `LatentPhotoSummary` with the new fields. The desktop UI displays stars (★), color labels, and pick/reject indicators in the grid, with keyboard shortcuts: 0-5 for stars, 6-9 for colors, P/X/U for pick/reject/unflag. Phase 4 adds a filter bar with sort dropdown (capture date, file name, import order, camera, rating, label), rating filter (≥N stars), color label filter, and "hide rejected" checkbox. `PhotoFilter` struct and `photos_filtered()` method support combined AND filters with keyword OR matching. Phase 5 adds text search across filename, camera model, and keywords (case-insensitive substring matching). Phase 6 adds smart collections: schema migration v5 adds `collections` table with filter criteria stored as JSON; Rust/C API for CRUD operations on collections; collections can be created, edited, deleted, and their photos retrieved. Phase 7 adds advanced features: duplicate detection (`find_duplicates()` groups photos by content_hash), missing-file relinking (`relink_photo()` updates file_path with conflict detection), and external-drive reconnect handling (already supported via `online`/`offline` status and `refresh_availability()`).
+### P2-9 Culling and library management — implemented
+
+Qt supports ratings (0–5), labels (6–9 and Shift+0 for blue), pick/reject/unflag
+(P/X/U), text search across filename, camera make/model and keywords, and smart
+collection creation, editing, deletion and browsing. Collection filters and sort
+order persist in the catalog. Keyword assignment is available in the Rust and C APIs.
+
+The Library menu and CLI support optional duplicate imports, review of identical
+content, keeper selection and relinking missing files after checking the content hash.
+Migration 7 adds the keeper table. Selecting a keeper retains all copies and their
+edits. See the [library workflow](../README.md#library-management) and
+[offscreen Qt test](../desktop/tests/LibraryWorkflow.cpp).
 
 ### P2-10 Metadata depth — done
 Shipped: new `latent-meta` crate reads EXIF/GPS/IPTC-IIM/XMP from TIFF-family RAW, RW2,

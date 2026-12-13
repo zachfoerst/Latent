@@ -152,7 +152,6 @@ impl DisplayTransform {
     fn tone_pixel(&self, px: &mut [f32], stats: &mut ToneStats) {
         let aces = AcesRrtOdt::shared();
         let gain = self.gain();
-        stats.total_samples += 3;
 
         let mut scene = [px[0] * gain, px[1] * gain, px[2] * gain];
         // CTL leaves non-finite input undefined; sanitise once, here, so the port can
@@ -166,7 +165,15 @@ impl DisplayTransform {
         }
 
         let display = aces.scene_ap1_to_display_ap1(scene);
-        for (slot, v) in px.iter_mut().zip(display) {
+        px.copy_from_slice(&display);
+        Self::clamp_display(px, stats);
+    }
+
+    /// Count and clamp display-linear samples after either CPU or GPU ACES.
+    pub fn clamp_display(samples: &mut [f32], stats: &mut ToneStats) {
+        stats.total_samples += samples.len();
+        for slot in samples {
+            let v = *slot;
             if v > 1.0 {
                 stats.clipped_high += 1;
                 *slot = 1.0;

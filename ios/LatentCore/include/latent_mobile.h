@@ -54,6 +54,7 @@ int32_t latent_m_render(const LatentMobile *h, const char *asset, const char *pa
                         uint32_t max_h, int32_t space, LatentMImage *out, char **err);
 void latent_m_image_free(LatentMImage *img);
 
+/* code_out contains "<request-id> <six-digit-code>". */
 LatentMPairing *latent_m_pair_begin(const LatentMobile *h, const char *address, char **code_out, char **err);
 char *latent_m_pair_wait(const LatentMobile *h, LatentMPairing *session, char **err);
 void latent_m_pair_cancel(LatentMPairing *session);

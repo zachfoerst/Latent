@@ -50,6 +50,11 @@ private slots:
     void onMoveToTrash();
     void onBatchRename();
     void onBackups();
+    void importFolder(bool allowDuplicates);
+    void editCollection(bool create);
+    void deleteCollection();
+    void reviewFiles(bool duplicates);
+    void loadCollections(qint64 selected);
     void onRefreshAvailability();
     void onRefreshDisplayProfile();
     void onDisplayProfileCheck();
@@ -121,6 +126,7 @@ private:
     QLabel *m_zoomLabel = nullptr;
     QTimer *m_previewDebounce = nullptr;
 
+    QComboBox *m_collections = nullptr;
     QLineEdit *m_searchField = nullptr;
     QComboBox *m_sortCombo = nullptr;
     QComboBox *m_ratingFilter = nullptr;

@@ -28,6 +28,8 @@ use latent_color::{ExposureMode, RenderIntent};
 use latent_core::image::ImageRgb8;
 use latent_render::{DecodeOptions, Demosaic, HighlightMode, OutputSpace};
 
+mod library;
+
 const USAGE: &str = "\
 latent — Latent headless driver (phase 1: Foundation)
 
@@ -39,7 +41,15 @@ CATALOG COMMANDS
                           copy, move with verified copy, and app-managed organisation)
     rename [id|file ...]  Batch-rename catalogued photos and sidecars using a template
                           (--template <tpl> [--all] [--dry-run])
+      --allow-duplicates  Catalog identical files at distinct paths
     list                  List catalogued photos
+    collections [list]    Show saved smart collections (JSON lines)
+    collections create <name> [--filter JSON] [--sort ORDER]
+    collections update <id> [--name NAME] [--filter JSON] [--sort ORDER]
+    collections show <id> | collections delete <id>
+    duplicates [--keep <id|path>]    Review groups or mark the preferred copy
+    relink --missing      Refresh availability and list missing photos
+    relink <id|old-path> <new-path>  Verify and reconnect a moved original
     info <file>           Print what the decoder reports about one file
     failures              Show recorded import failures
     integrity             Check the catalog database, edit store, and migration history
@@ -109,6 +119,7 @@ COMMON OPTIONS
 
 RENDER OPTIONS
     -o, --out <path>      Output file (required by render and thumb)
+    --gpu                 Run ACES on the GPU (requires a working adapter)
     --half                Half-resolution decode with the fast demosaic
     --demosaic <name>     fast | ahd | best        (default: ahd)
     --exposure <stops>    Exposure offset in stops (default: 0)
@@ -193,6 +204,9 @@ fn main() {
         "session" => cmd_session(&args),
         "rename" => cmd_rename(&args),
         "list" => cmd_list(&args),
+        "collections" => library::collections(&args),
+        "duplicates" => library::duplicates(&args),
+        "relink" => library::relink(&args),
         "info" => cmd_info(&args),
         "failures" => cmd_failures(&args),
         "integrity" => cmd_integrity(&args),
@@ -237,7 +251,7 @@ impl Args {
             let a = &raw[i];
             if let Some(name) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')) {
                 // `-o` and `--out` both take a value; bare `--flag` forms do not.
-                if i + 1 < raw.len() && !raw[i + 1].starts_with('-') {
+                if name != "allow-duplicates" && i + 1 < raw.len() && !raw[i + 1].starts_with('-') {
                     flags.insert(name.to_string(), raw[i + 1].clone());
                     i += 2;
                     continue;
@@ -661,6 +675,7 @@ fn cmd_import(args: &Args) -> Result<(), String> {
         None => CollisionPolicy::Fail,
     };
     let options = ImportOptions {
+        allow_duplicates: args.boolean(&["allow-duplicates"]),
         recursive: !args.boolean(&["no-recursive"]),
         include_hidden: args.boolean(&["hidden", "include-hidden"]),
         extract_previews: !args.boolean(&["no-previews"]),
@@ -971,10 +986,12 @@ fn resolve_photo(
             .find(|p| p.photo_id == id)
             .ok_or_else(|| format!("no photo with id {arg} in this catalog"));
     }
-    let path = PathBuf::from(arg);
+    let raw = PathBuf::from(arg);
+    let path = raw.canonicalize().or_else(|_| std::path::absolute(&raw)).map_err(|e| e.to_string())?;
     let record = library
         .catalog()
-        .photo_by_path(&path)
+        .photo_by_path(&raw)
+        .and_then(|found| if found.is_none() && raw != path { library.catalog().photo_by_path(&path) } else { Ok(found) })
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{arg} is neither a photo id nor a catalogued path"))?;
     Ok(latent_app::PhotoSummary {
@@ -1393,14 +1410,7 @@ fn cmd_cache(args: &Args) -> Result<(), String> {
 
 fn cmd_list(args: &Args) -> Result<(), String> {
     let library = args.open_library()?;
-    let sort = match args.flag(&["sort"]).unwrap_or("capture-desc") {
-        "capture-desc" => SortOrder::CaptureDateDesc,
-        "capture-asc" => SortOrder::CaptureDateAsc,
-        "name" => SortOrder::FileNameAsc,
-        "import" => SortOrder::ImportOrderAsc,
-        "camera" => SortOrder::CameraAsc,
-        other => return Err(format!("unknown sort order {other:?} (try capture-desc, capture-asc, name, import, camera)")),
-    };
+    let sort = library::sort(args.flag(&["sort"]).unwrap_or("capture-desc"))?;
     let photos = library.photos(sort).map_err(|e| e.to_string())?;
     if photos.is_empty() {
         println!("The catalog is empty. Import a folder with `latent import <dir>`.");

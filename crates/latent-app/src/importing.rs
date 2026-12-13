@@ -1518,7 +1518,7 @@ impl Library {
                 });
                 continue;
             }
-            if let Some(ref hash) = cand.content_hash {
+            if let Some(hash) = cand.content_hash.as_ref().filter(|_| !options.allow_duplicates) {
                 if let Some(existing) = self.catalog().photo_by_content_hash(hash)? {
                     plan.duplicate_count += 1;
                     plan.items.push(PlannedImportItem {

@@ -12,6 +12,7 @@
 
 #include <QByteArray>
 #include <QImage>
+#include <QStringList>
 #include <QPair>
 #include <QString>
 #include <QVector>
@@ -105,6 +106,7 @@ struct Thumbnail {
 
 /// Configuration for an import scan, live preview, or execution (P2-8).
 struct ImportConfig {
+    bool allowDuplicates = false;
     bool recursive = true;
     bool includeHidden = false;
     bool extractPreviews = true;
@@ -254,7 +256,15 @@ public:
     bool setDisplayIcc(const QByteArray &displayIcc, QString *error);
 
     QVector<PhotoEntry> photos(int sort) const;
-    QVector<PhotoEntry> photosFiltered(int sort, const LatentPhotoFilter &filter) const;
+    QVector<PhotoEntry> photosFiltered(int sort, const LatentPhotoFilter &filter, qint64 collection = 0) const;
+    QVector<LatentCollectionSummary> collections(QString *error) const;
+    QByteArray collectionFilter(qint64 id) const;
+    qint64 saveCollection(qint64 id, const QString &name, const QByteArray &filter, int sort);
+    bool deleteCollection(qint64 id);
+    QVector<QStringList> duplicates(QString *error) const;
+    int keeperState(const QString &id) const;
+    bool chooseKeeper(const QString &id);
+    bool relink(const QString &id, const QString &path);
     QVector<PhotoEntry> photosInFolder(int folder, int sort) const;
     bool scanImport(const QString &dir, const ImportConfig &config, bool computeHashes,
                     ImportScanHandle *out, QString *error) const;

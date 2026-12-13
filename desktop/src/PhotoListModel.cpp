@@ -14,11 +14,11 @@ constexpr int kTile = 160;
 
 PhotoListModel::PhotoListModel(QObject *parent) : QAbstractListModel(parent) {}
 
-void PhotoListModel::reload(Core *core, int sort, const LatentPhotoFilter &filter) {
+void PhotoListModel::reload(Core *core, int sort, const LatentPhotoFilter &filter, qint64 collection) {
     beginResetModel();
     m_cells.clear();
     if (core != nullptr && core->isValid()) {
-        const QVector<PhotoEntry> entries = core->photosFiltered(sort, filter);
+        const QVector<PhotoEntry> entries = core->photosFiltered(sort, filter, collection);
         m_cells.reserve(entries.size());
         for (const PhotoEntry &e : entries) {
             Cell cell;

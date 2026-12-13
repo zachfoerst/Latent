@@ -136,7 +136,7 @@ pub fn share_photo(paths: &Paths, lib: &Library, needle: &str, long_edge: u32) -
     let photo = find_photo(lib, needle)?;
     let id = photo.photo_id.to_hex();
     let (bytes, report) = build_smart_preview(&photo.path, &id, long_edge)?;
-    std::fs::create_dir_all(paths.previews()).map_err(|e| e.to_string())?;
+    latent_sync::create_state_dir(&paths.previews()).map_err(|e| e.to_string())?;
     let out = paths.previews().join(format!("{id}.lsp"));
     // Write-then-rename so a device never downloads a half-written preview.
     let tmp = out.with_extension("lsp.tmp");

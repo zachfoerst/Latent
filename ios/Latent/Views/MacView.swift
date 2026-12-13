@@ -78,17 +78,17 @@ struct MacView: View {
         case .showCode(let code, let mac):
             Section {
                 VStack(spacing: 12) {
-                    Text("Enter this code on \(mac)").font(.headline)
-                    Text(code.prefix(3) + " " + code.suffix(3))
+                    Text("Enter this request ID and code on \(mac)").font(.headline)
+                    Text(code).lineLimit(1).minimumScaleFactor(0.45)
                         .font(.system(size: 44, weight: .semibold, design: .monospaced))
-                        .accessibilityLabel("Pairing code \(code)")
+                        .accessibilityLabel("Request ID and pairing code \(code)")
                     Text("On the Mac, run:\nlatent-syncd approve \(code)")
                         .font(.footnote.monospaced()).multilineTextAlignment(.center).foregroundStyle(.secondary)
                     ProgressView("Waiting for approval on the Mac")
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 8)
             } footer: {
-                Text("The code proves this iPhone and your Mac are talking to each other directly. Only approve if the codes match.")
+                Text("Check the request ID on your Mac and type the six-digit code shown here.")
             }
         default:
             Section {
@@ -127,7 +127,7 @@ struct MacView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("\(model.assets.first { $0.asset_id == c.asset_id }?.file_name ?? c.asset_id) · \(c.displayField)")
                         .font(.subheadline.weight(.semibold))
-                    Text("Mac \(c.formatValue(c.mac_value)) · iPhone \(c.formatValue(c.device_value))").font(.footnote.monospacedDigit())
+                    Text("Mac \(c.formatValue(c.mac_value)) (rev \(c.mac_revision)) · iPhone \(c.formatValue(c.device_value))").font(.footnote.monospacedDigit())
                     HStack {
                         Button("Keep Mac") { model.resolve(c, keepDevice: false) }
                         Button("Keep iPhone") { model.resolve(c, keepDevice: true) }
@@ -165,7 +165,7 @@ struct MacView: View {
         pairing = .connecting(label)
         do {
             let session = try await Task.detached { try core.beginPairing(address: address) }.value
-            if !session.code.isEmpty { pairing = .showCode(session.code, label) }
+            pairing = .showCode(session.code, label)
             _ = try await Task.detached { try core.waitPairing(session) }.value
             pairing = .idle
             model.paired()

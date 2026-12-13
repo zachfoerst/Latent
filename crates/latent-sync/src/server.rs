@@ -76,51 +76,126 @@ fn send(ch: &mut Channel, r: &Response) -> Result<(), HandlerError> {
     Ok(ch.send(&to_bytes(r))?)
 }
 
+/// First up to eight Unicode scalar values, safe to slice even when the input is not ASCII.
+fn head(s: &str) -> &str {
+    let end = s.char_indices().nth(8).map(|(i, _)| i).unwrap_or(s.len());
+    &s[..end]
+}
+
 fn recv(ch: &mut Channel) -> Result<Request, HandlerError> {
     let b = ch.recv()?;
     serde_json::from_slice(&b).map_err(|e| HandlerError::Protocol(format!("bad request: {e}")))
+}
+
+/// Maximum simultaneous workers, including handshakes and pending approvals.
+pub const MAX_CONNECTIONS: usize = 16;
+const PRE_AUTH: Duration = Duration::from_secs(5);
+
+struct Worker {
+    task: std::thread::JoinHandle<()>,
+    pending: Option<TcpStream>,
+    admitted: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl Worker {
+    fn active(&mut self) -> bool {
+        if self.task.is_finished() {
+            return false;
+        }
+        // A per-read timeout alone would allow a peer to drip bytes indefinitely.
+        if self.admitted.load(Ordering::Acquire) {
+            self.pending = None;
+        } else if Instant::now() >= self.deadline {
+            if let Some(socket) = self.pending.take() {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        true
+    }
 }
 
 /// Accept connections until `stop` is set. The listener should be non-blocking or have a
 /// short accept timeout for `stop` to be noticed promptly; this polls every 200 ms.
 pub fn serve(listener: TcpListener, cfg: Arc<ServerConfig>, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
+    let mut workers = Vec::with_capacity(MAX_CONNECTIONS);
     while !stop.load(Ordering::SeqCst) {
+        workers.retain_mut(Worker::active);
         match listener.accept() {
             Ok((stream, peer)) => {
-                stream.set_nonblocking(false)?;
+                if let Err(e) = stream.set_nonblocking(false) {
+                    (cfg.log)(&format!("could not configure connection from {peer}: {e}"));
+                    continue;
+                }
                 if !is_lan_peer(peer.ip()) {
                     (cfg.log)(&format!("refused non-LAN peer {peer}"));
                     continue;
                 }
-                let cfg = cfg.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream, &cfg) {
-                        (cfg.log)(&format!("connection from {peer} ended: {e:?}"));
+                if workers.len() >= MAX_CONNECTIONS {
+                    continue;
+                }
+                let Ok(socket) = stream.try_clone() else { continue };
+                let admitted = Arc::new(AtomicBool::new(false));
+                let flag = admitted.clone();
+                let config = cfg.clone();
+                let deadline = Instant::now() + PRE_AUTH;
+                match std::thread::Builder::new().spawn(move || {
+                    if let Err(e) = handle_connection(stream, &config, &flag) {
+                        (config.log)(&format!("connection from {peer} ended: {e:?}"));
                     }
-                });
+                }) {
+                    Ok(task) => workers.push(Worker { task, pending: Some(socket), admitted, deadline }),
+                    Err(e) => (cfg.log)(&format!("could not start sync worker: {e}")),
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(200))
+            }
+            // A connection aborted in the backlog is routine (probes, Bonjour, port
+            // scanners) and must not bring the endpoint down. The raw EMFILE/ENFILE codes
+            // are transient descriptor exhaustion; back off instead of exiting.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                (cfg.log)(&format!("transient accept error: {e}"));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(23) | Some(24)) => {
+                (cfg.log)(&format!("accept: out of file descriptors ({e}); backing off"));
+                std::thread::sleep(Duration::from_secs(1));
+            }
             Err(e) => return Err(e),
         }
     }
     Ok(())
 }
 
-fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> Result<(), HandlerError> {
-    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(60))).ok();
+fn handle_connection(stream: TcpStream, cfg: &ServerConfig, admitted: &AtomicBool) -> Result<(), HandlerError> {
+    stream.set_read_timeout(Some(PRE_AUTH)).map_err(ChannelError::Io)?;
+    stream.set_write_timeout(Some(PRE_AUTH)).map_err(ChannelError::Io)?;
     let mut ch = Channel::accept(stream, &cfg.identity)?;
     let key = hex(ch.remote_static());
     let dev = device_id(ch.remote_static());
-    let mut store = ServerStore::open(&cfg.store_path)?;
 
     let (device_name, version) = match recv(&mut ch)? {
-        Request::Hello { protocol_version, min_protocol_version, device_name, .. } => {
-            if protocol_version < MIN_PROTOCOL_VERSION || min_protocol_version > PROTOCOL_VERSION {
+        Request::Hello { protocol_version, min_protocol_version, device_name, capabilities } => {
+            if min_protocol_version > protocol_version || protocol_version < MIN_PROTOCOL_VERSION || min_protocol_version > PROTOCOL_VERSION {
                 send(&mut ch, &Response::Error {
                     code: "protocol_mismatch".into(),
                     message: format!("Mac speaks {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}, device {min_protocol_version}..={protocol_version}"),
+                })?;
+                return Ok(());
+            }
+            if let Some(missing) = missing_capability(&capabilities) {
+                send(&mut ch, &Response::Error {
+                    code: "capability_mismatch".into(), message: format!("missing {missing}"),
                 })?;
                 return Ok(());
             }
@@ -129,11 +204,15 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> Result<(), Handle
         _ => return Err(HandlerError::Protocol("expected hello".into())),
     };
 
+    let mut store = ServerStore::open(&cfg.store_path)?;
     if !store.is_authorized(&key)? {
         let revoked = store.device_by_key(&key)?.is_some();
         send(&mut ch, &Response::NeedsPairing { revoked })?;
         return match recv(&mut ch) {
-            Ok(Request::PairRequest { device_name }) => pair(&mut ch, &mut store, cfg, &key, &dev, &device_name),
+            Ok(Request::PairRequest { device_name }) => {
+                admitted.store(true, Ordering::Release);
+                pair(&mut ch, &mut store, cfg, &key, &dev, &device_name)
+            }
             Ok(_) => {
                 send(&mut ch, &Response::Error { code: "unauthorized".into(), message: "device is not paired".into() })?;
                 Ok(())
@@ -142,6 +221,9 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> Result<(), Handle
         };
     }
 
+    admitted.store(true, Ordering::Release);
+    ch.stream().set_read_timeout(Some(Duration::from_secs(120))).map_err(ChannelError::Io)?;
+    ch.stream().set_write_timeout(Some(Duration::from_secs(60))).map_err(ChannelError::Io)?;
     store.touch_device(&key)?;
     let server_id = device_id(&cfg.identity.public);
     send(&mut ch, &Response::Welcome {
@@ -170,9 +252,9 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> Result<(), Handle
                     let r = store.apply_op(&dev, op)?;
                     (cfg.log)(&format!(
                         "op {} {} asset {} -> {}{} rev {}",
-                        &op.op_id[..8.min(op.op_id.len())],
+                        head(&op.op_id),
                         op.changes.keys().cloned().collect::<Vec<_>>().join(","),
-                        &op.asset_id[..8.min(op.asset_id.len())],
+                        head(&op.asset_id),
                         r.status,
                         if r.duplicate { " (duplicate)" } else { "" },
                         r.revision
@@ -215,7 +297,10 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> Result<(), Handle
                 }
             }
             Request::Bye => return Ok(()),
-            Request::Hello { .. } | Request::PairRequest { .. } => {
+            Request::PairRequest { device_name } => {
+                return pair(&mut ch, &mut store, cfg, &key, &dev, &device_name);
+            }
+            Request::Hello { .. } => {
                 send(&mut ch, &Response::Error { code: "bad_state".into(), message: "unexpected message".into() })?;
             }
         }
@@ -224,15 +309,26 @@ fn handle_connection(stream: TcpStream, cfg: &ServerConfig) -> Result<(), Handle
 
 fn pair(ch: &mut Channel, store: &mut ServerStore, cfg: &ServerConfig, key: &str, dev: &str, name: &str) -> Result<(), HandlerError> {
     let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
-    let id = store.create_pairing_request(key, dev, &name, ch.sas())?;
+    let id = match store.create_pairing_request(key, dev, &name, ch.sas()) {
+        Ok(id) => id,
+        Err(StoreError::Invalid(message)) => {
+            return send(ch, &Response::Error { code: "pairing_limit".into(), message });
+        }
+        Err(e) => return Err(e.into()),
+    };
     // The code is deliberately NOT printed here: the owner must read it off the phone and
     // type it on the Mac, which is what proves both ends saw the same handshake.
     (cfg.log)(&format!(
-        "pairing request #{id} from \"{name}\" (device {}). To approve, run: latent-syncd approve <code shown on the iPhone>",
+        "pairing request #{id} from \"{name}\" (device {}). To approve, run: latent-syncd approve {id} <code shown on the iPhone>",
         &dev[..8]
     ));
-    send(ch, &Response::PairPending { sas: ch.sas().to_string() })?;
-    let deadline = Instant::now() + cfg.pairing_timeout;
+    if let Err(e) = send(ch, &Response::PairPending { request_id: id, sas: ch.sas().to_string() }) {
+        store.deny(id)?;
+        return Err(e);
+    }
+    let ttl = Duration::from_secs(crate::server_store::PAIRING_TTL_SECS as u64);
+    let deadline = Instant::now() + cfg.pairing_timeout.min(ttl);
+    ch.stream().set_read_timeout(Some(Duration::from_millis(200))).map_err(ChannelError::Io)?;
     let server_id = device_id(&cfg.identity.public);
     loop {
         let state = store.pairing_state(id)?;
@@ -245,8 +341,16 @@ fn pair(ch: &mut Channel, store: &mut ServerStore, cfg: &ServerConfig, key: &str
                 (false, "not approved in time".to_string())
             }
             _ => {
-                std::thread::sleep(Duration::from_millis(200));
-                continue;
+                // No more input is valid during approval. Release a cancelled
+                // pairing promptly instead of holding a worker for five minutes.
+                match ch.stream().peek(&mut [0]) {
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
+                    _ => {
+                        store.deny(id)?;
+                        return Ok(());
+                    }
+                }
             }
         };
         (cfg.log)(&format!("pairing request #{id}: {}", if approved { "approved" } else { &reason }));

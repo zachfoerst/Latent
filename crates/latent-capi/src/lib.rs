@@ -43,7 +43,7 @@ use latent_core::PhotoId;
 
 /// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
 /// against a core whose version does not match.
-pub const ABI_VERSION: i32 = 3;
+pub const ABI_VERSION: i32 = 4;
 
 /// Success.
 pub const LATENT_OK: i32 = 0;
@@ -114,6 +114,30 @@ fn opt_cstr_to_string(p: *const c_char) -> Option<String> {
 
 fn parse_photo_id(s: &str) -> Result<PhotoId, String> {
     PhotoId::parse(s).ok_or_else(|| format!("{s:?} is not a 32-character hex photo id"))
+}
+
+fn rating_value(v: i32) -> Result<u8, String> {
+    if (0..=5).contains(&v) {
+        Ok(v as u8)
+    } else {
+        Err(format!("rating must be 0-5, got {v}"))
+    }
+}
+
+fn color_label_value(v: i32) -> Result<u8, String> {
+    if (0..=5).contains(&v) {
+        Ok(v as u8)
+    } else {
+        Err(format!("color label must be 0-5, got {v}"))
+    }
+}
+
+fn pick_flag_value(v: i32) -> Result<i8, String> {
+    if (-1..=1).contains(&v) {
+        Ok(v as i8)
+    } else {
+        Err(format!("pick flag must be -1, 0, or 1, got {v}"))
+    }
 }
 
 /// Copy a Rust string into a caller-owned fixed buffer, NUL-terminating and truncating.
@@ -205,7 +229,7 @@ pub extern "C" fn latent_abi_version() -> i32 {
     ABI_VERSION
 }
 
-/// Latent version string, e.g. `"latent/0.1.0+schema1"`.
+/// Latent version string, e.g. `"latent/0.1.0+schema7"`.
 #[no_mangle]
 pub extern "C" fn latent_version() -> *const c_char {
     // A &'static str is a valid NUL-terminated C string only if we build one; hand back a
@@ -223,6 +247,18 @@ pub extern "C" fn latent_version() -> *const c_char {
 pub extern "C" fn latent_last_error(buf: *mut c_char, buf_len: usize) -> i32 {
     let msg = LAST_ERROR.with(|e| e.borrow().clone());
     write_fixed(buf, buf_len, &msg) as i32
+}
+
+/// Free a string returned by an owning `char *` entry point, such as
+/// [`latent_library_get_keywords`] or [`latent_collection_filter_json`].
+///
+/// The pointer must have come from this library and must be freed exactly once. Passing
+/// NULL is a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn latent_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        drop(CString::from_raw(s));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -643,6 +679,8 @@ pub struct LatentImportOptions {
     pub project: *const c_char,
     /// `{session}` value.
     pub session: *const c_char,
+    /// Allow identical content at different locations.
+    pub allow_duplicates: i32,
 }
 
 impl Default for LatentImportOptions {
@@ -667,6 +705,7 @@ impl Default for LatentImportOptions {
             client: ptr::null(),
             project: ptr::null(),
             session: ptr::null(),
+            allow_duplicates: 0,
         }
     }
 }
@@ -700,6 +739,7 @@ fn import_options_from_c(opts: &LatentImportOptions) -> Result<latent_app::Impor
     };
     Ok(latent_app::ImportOptions {
         recursive: opts.recursive != 0,
+        allow_duplicates: opts.allow_duplicates != 0,
         include_hidden: opts.include_hidden != 0,
         extract_previews: opts.extract_previews != 0,
         attempt_unknown_extensions: opts.attempt_unknown_extensions != 0,
@@ -1710,13 +1750,13 @@ pub unsafe extern "C" fn latent_library_photos_filtered(
             let f = &*filter;
             let mut pf = latent_catalog::PhotoFilter::default();
             if f.has_min_rating != 0 {
-                pf.min_rating = Some(f.min_rating as u8);
+                pf.min_rating = Some(rating_value(f.min_rating)?);
             }
             if f.has_color_label != 0 {
-                pf.color_label = Some(f.color_label as u8);
+                pf.color_label = Some(color_label_value(f.color_label)?);
             }
             if f.has_pick_flag != 0 {
-                pf.pick_flag = Some(f.pick_flag as i8);
+                pf.pick_flag = Some(pick_flag_value(f.pick_flag)?);
             }
             pf.exclude_rejected = f.exclude_rejected != 0;
             if !f.any_keyword_csv.is_null() {
@@ -1842,7 +1882,14 @@ pub unsafe extern "C" fn latent_library_set_rating(
             return LATENT_ERR;
         }
     };
-    match lib.library.set_rating(&id, rating as u8) {
+    let rating = match rating_value(rating) {
+        Ok(v) => v,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.set_rating(&id, rating) {
         Ok(()) => LATENT_OK,
         Err(e) => {
             set_error(e.to_string());
@@ -1879,7 +1926,14 @@ pub unsafe extern "C" fn latent_library_set_color_label(
             return LATENT_ERR;
         }
     };
-    match lib.library.set_color_label(&id, label as u8) {
+    let label = match color_label_value(label) {
+        Ok(v) => v,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.set_color_label(&id, label) {
         Ok(()) => LATENT_OK,
         Err(e) => {
             set_error(e.to_string());
@@ -1916,7 +1970,14 @@ pub unsafe extern "C" fn latent_library_set_pick_flag(
             return LATENT_ERR;
         }
     };
-    match lib.library.set_pick_flag(&id, flag as i8) {
+    let flag = match pick_flag_value(flag) {
+        Ok(v) => v,
+        Err(e) => {
+            set_error(e);
+            return LATENT_ERR;
+        }
+    };
+    match lib.library.set_pick_flag(&id, flag) {
         Ok(()) => LATENT_OK,
         Err(e) => {
             set_error(e.to_string());
@@ -2066,6 +2127,11 @@ pub unsafe extern "C" fn latent_library_get_keywords(
 /// A smart collection handle.
 struct CollectionListHandle {
     collections: Vec<latent_catalog::Collection>,
+}
+
+/// Duplicate groups flattened into the `id,id;id,id` form the shell reads.
+struct DuplicateGroupsHandle {
+    text: CString,
 }
 
 /// List all smart collections. Returns an opaque handle, or NULL on failure.
@@ -2260,6 +2326,30 @@ pub unsafe extern "C" fn latent_library_create_collection(
     }
 }
 
+/// Update a smart collection in place. Returns [`LATENT_OK`] or an error code.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_update_collection(
+    handle: *mut c_void,
+    collection_id: i64,
+    name: *const c_char,
+    filter_json: *const c_char,
+    sort_code: i32,
+) -> i32 {
+    match guard("latent_library_update_collection", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let name = cstr_to_str(name)?;
+        let filter: latent_catalog::PhotoFilter = serde_json::from_str(&cstr_to_str(filter_json)?)
+            .map_err(|e| format!("invalid filter JSON: {e}"))?;
+        let sort = sort_order(sort_code)?;
+        lib.update_collection(collection_id, &name, &filter, sort)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
 /// Delete a smart collection.
 #[no_mangle]
 pub unsafe extern "C" fn latent_library_delete_collection(
@@ -2324,7 +2414,8 @@ pub unsafe extern "C" fn latent_library_find_duplicates(handle: *mut c_void) -> 
             })
             .collect();
         let result = groups.join(";");
-        Ok(Box::new(result))
+        let text = CString::new(result).map_err(|e| e.to_string())?;
+        Ok(Box::new(DuplicateGroupsHandle { text }))
     });
     match result {
         Ok(b) => Box::into_raw(b).cast::<c_void>(),
@@ -2332,16 +2423,23 @@ pub unsafe extern "C" fn latent_library_find_duplicates(handle: *mut c_void) -> 
     }
 }
 
-/// Get the duplicate groups as a string. Each group is separated by ';', photo IDs within a group by ','.
+fn as_duplicate_groups<'a>(h: *mut c_void) -> Result<&'a DuplicateGroupsHandle, String> {
+    if h.is_null() {
+        return Err("null duplicate groups handle".into());
+    }
+    Ok(unsafe { &*h.cast::<DuplicateGroupsHandle>() })
+}
+
+/// Get the duplicate groups as a borrowed string. Each group is separated by ';' and the
+/// photo IDs within a group by ','. Valid until [`latent_duplicate_groups_free`].
 #[no_mangle]
 pub unsafe extern "C" fn latent_duplicate_groups_string(handle: *mut c_void) -> *const c_char {
-    if handle.is_null() {
-        return ptr::null();
-    }
-    let s = &*handle.cast::<String>();
-    match CString::new(s.as_str()) {
-        Ok(c) => c.into_raw() as *const c_char,
-        Err(_) => ptr::null(),
+    match as_duplicate_groups(handle) {
+        Ok(h) => h.text.as_ptr(),
+        Err(e) => {
+            set_error(format!("latent_duplicate_groups_string: {e}"));
+            ptr::null()
+        }
     }
 }
 
@@ -2349,7 +2447,31 @@ pub unsafe extern "C" fn latent_duplicate_groups_string(handle: *mut c_void) -> 
 #[no_mangle]
 pub unsafe extern "C" fn latent_duplicate_groups_free(handle: *mut c_void) {
     if !handle.is_null() {
-        drop(Box::from_raw(handle.cast::<String>()));
+        drop(Box::from_raw(handle.cast::<DuplicateGroupsHandle>()));
+    }
+}
+
+/// Mark a duplicate as preferred. All catalog entries and files are retained.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_choose_keeper(handle: *mut c_void, photo_id: *const c_char) -> i32 {
+    match guard("latent_library_choose_keeper", || {
+        let id = parse_photo_id(&cstr_to_str(photo_id)?)?;
+        as_library(handle)?.library_ref_mut()?.choose_keeper(&id).map_err(|e| e.to_string())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Return 1 for the preferred copy, 0 otherwise, negative on error.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_is_keeper(handle: *mut c_void, photo_id: *const c_char) -> i32 {
+    match guard("latent_library_is_keeper", || {
+        let id = parse_photo_id(&cstr_to_str(photo_id)?)?;
+        as_library(handle)?.library_ref()?.catalog().is_keeper(&id).map_err(|e| e.to_string())
+    }) {
+        Ok(keeper) => i32::from(keeper),
+        Err(code) => code,
     }
 }
 
@@ -3154,16 +3276,6 @@ pub const LATENT_META_NO_LOCATION: i32 = 1;
 pub const LATENT_META_COPYRIGHT_ONLY: i32 = 2;
 /// Strip all metadata (explicit user opt-out); only the ICC profile remains.
 pub const LATENT_META_STRIP_ALL: i32 = 3;
-
-/// Free a heap-allocated UTF-8 string returned by the Latent C API (such as
-/// `latent_library_metadata_json`, `latent_library_write_xmp_sidecar`,
-/// `latent_library_get_keywords`, or `latent_collection_filter_json`).
-#[no_mangle]
-pub unsafe extern "C" fn latent_string_free(s: *mut c_char) {
-    if !s.is_null() {
-        let _ = CString::from_raw(s);
-    }
-}
 
 /// Read full photo metadata (EXIF, GPS, IPTC/rights/location, and culling) as a UTF-8 JSON
 /// document. Returns NULL on error; free the returned string with `latent_string_free`.
@@ -4046,6 +4158,18 @@ mod tests {
         );
 
         let id = CString::new(h.first_id(report)).unwrap();
+
+        // An owning string must be returnable and freeable through the C ABI.
+        let keywords = unsafe { latent_library_get_keywords(h.handle, id.as_ptr()) };
+        assert!(!keywords.is_null(), "get_keywords should return an (empty) string");
+        unsafe { latent_string_free(keywords) };
+
+        // The duplicate-groups handle owns its string; reading it must not allocate a
+        // second copy that the caller has to free separately.
+        let groups = unsafe { latent_library_find_duplicates(h.handle) };
+        assert!(!groups.is_null(), "find_duplicates should return a handle");
+        assert!(!unsafe { latent_duplicate_groups_string(groups) }.is_null());
+        unsafe { latent_duplicate_groups_free(groups) };
 
         // Thumbnail: a camera preview, and it must say so.
         let thumb = unsafe { latent_library_thumbnail(h.handle, id.as_ptr()) };

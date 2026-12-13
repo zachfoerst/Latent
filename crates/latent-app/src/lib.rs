@@ -98,6 +98,8 @@ pub fn default_asset_dir() -> PathBuf {
 /// How to walk a folder and handle originals during import.
 #[derive(Clone, Debug)]
 pub struct ImportOptions {
+    /// Import byte-identical copies at different paths as separate photos.
+    pub allow_duplicates: bool,
     /// Descend into subdirectories.
     pub recursive: bool,
     /// Include entries whose name starts with `.`.
@@ -145,6 +147,7 @@ pub struct ImportOptions {
 impl Default for ImportOptions {
     fn default() -> Self {
         ImportOptions {
+            allow_duplicates: false,
             recursive: true,
             include_hidden: false,
             extract_previews: true,
@@ -533,7 +536,7 @@ impl Library {
         };
         if let Some(dir) = edit_store_path.parent() {
             if !dir.as_os_str().is_empty() {
-                std::fs::create_dir_all(dir).map_err(|e| Error::Io {
+                latent_sync::create_state_dir(dir).map_err(|e| Error::Io {
                     path: dir.to_path_buf(),
                     detail: e.to_string(),
                 })?;
@@ -851,7 +854,7 @@ impl Library {
                             report.duplicates.push(DuplicatePhoto {
                                 path: path.clone(),
                                 photo_id: parsed,
-                                same_content_different_path: path.as_path() != Path::new(&existing),
+                                same_content_different_path: path.as_path() != Path::new(&existing) && path.canonicalize().ok() != Path::new(&existing).canonicalize().ok(),
                             });
                         }
                         ImportOutcome::Failed { reason, .. } => {
@@ -1016,7 +1019,7 @@ impl Library {
                         engine_version: ENGINE_VERSION,
                     };
 
-                    match self.catalog.insert_photo(&input) {
+                    match self.catalog.insert_photo_with_duplicates(&input, options.allow_duplicates) {
                         Ok(ImportDecision::Inserted(id)) => {
                             imported_by_dest.insert(item.destination_path.clone(), id);
                             report.sidecars_transferred += created_sidecars.len();
@@ -1207,6 +1210,13 @@ impl Library {
             }
         };
 
+        // Preserve the selected directory spelling for sidecars and batch renames.
+        let absolute = std::path::absolute(path).map_err(|e| Error::io(path, e))?;
+        let catalog_path = if path.is_relative() && self.catalog.photo_by_path(path)?.is_some() {
+            path
+        } else {
+            absolute.as_path()
+        };
         let content_hash = hash_file(path)?;
         let fs_meta = fs::metadata(path).map_err(|e| Error::io(path, e))?;
         let file_size = fs_meta.len();
@@ -1219,7 +1229,7 @@ impl Library {
         let cam_xyz = format_camera_matrix(&file_info.cam_xyz);
 
         let input = PhotoInput {
-            path,
+            path: catalog_path,
             file_size,
             file_mtime_unix,
             import_mode: ImportMode::AddInPlace,
@@ -1232,7 +1242,7 @@ impl Library {
             engine_version: ENGINE_VERSION,
         };
 
-        match self.catalog.insert_photo(&input)? {
+        match self.catalog.insert_photo_with_duplicates(&input, options.allow_duplicates)? {
             ImportDecision::Inserted(id) => {
                 self.post_insert_hooks(&id, path, options)?;
                 Ok(ImportOutcome::Imported {
@@ -1517,7 +1527,13 @@ impl Library {
 
     /// Relink a photo to a new file path. Used when the original file has moved.
     pub fn relink_photo(&mut self, id: &PhotoId, new_path: &Path) -> Result<()> {
-        self.catalog.relink_photo(id, new_path)
+        let path = new_path.canonicalize().map_err(|e| Error::io(new_path, e))?;
+        self.catalog.relink_photo(id, &path)
+    }
+
+    /// Remember the preferred copy in a duplicate group.
+    pub fn choose_keeper(&mut self, id: &PhotoId) -> Result<()> {
+        self.catalog.choose_keeper(id)
     }
 
     /// Everything a diagnostics panel or a bug report needs, without any file paths or
@@ -1800,6 +1816,43 @@ mod tests {
         assert_eq!(second.duplicates.len(), 2);
         assert!(second.duplicates.iter().all(|d| !d.same_content_different_path));
         assert_eq!(t.library.photo_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn duplicate_import_keeper_and_relink_preserve_both_originals() {
+        let mut t = TempLibrary::new("copies");
+        let dir = t.photos_dir();
+        let a = write_fixture(&dir, "a.dng", 8000);
+        let b = dir.join("b.dng");
+        fs::copy(&a, &b).unwrap();
+        let opts = ImportOptions { allow_duplicates: true, ..Default::default() };
+        assert_eq!(t.library.import_folder(&dir, &opts).unwrap().imported.len(), 2);
+        assert_eq!(t.library.import_folder(&dir, &opts).unwrap().duplicates.len(), 2);
+        let groups = t.library.find_duplicates().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
+        let id = t.library.catalog().photo_by_path(&b).unwrap().unwrap().photo_id;
+        t.library.choose_keeper(&id).unwrap();
+        t.library.set_rating(&id, 4).unwrap();
+        let moved = dir.join("renamed.dng");
+        fs::rename(&b, &moved).unwrap();
+        assert_eq!(t.library.refresh_availability().unwrap().missing.len(), 1);
+        let wrong = write_fixture(&dir, "wrong.dng", 5000);
+        assert!(t.library.relink_photo(&id, &wrong).is_err());
+        assert!(t.library.relink_photo(&id, &a).is_err());
+        t.library.relink_photo(&id, &moved).unwrap();
+        let reopened = Library::open(&t.dir.join("test.latent"), &t.dir.join("assets"), None).unwrap();
+        let p = reopened.catalog().photo(&id).unwrap().unwrap();
+        assert!(reopened.catalog().is_keeper(&id).unwrap());
+        assert_eq!((p.rating, p.online, p.file_name.as_str()), (4, true, "renamed.dng"));
+        assert_eq!(p.file_path, moved.canonicalize().unwrap());
+        let meta = fs::metadata(&moved).unwrap();
+        assert_eq!(p.file_size, meta.len());
+        assert_eq!(p.file_mtime_unix, Some(meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64));
+        assert_eq!(fs::read(&a).unwrap(), fs::read(&moved).unwrap());
+        fs::copy(&a, &b).unwrap();
+        assert!(matches!(t.library.import_file(&b, &opts).unwrap(), ImportOutcome::Imported { .. }));
+        assert_eq!(t.library.find_duplicates().unwrap()[0].len(), 3);
     }
 
     #[test]

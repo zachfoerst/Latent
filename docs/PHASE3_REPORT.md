@@ -38,7 +38,7 @@ Everything below is built, tested, and was run on the owner's real RW2 files.
 - **Secure LAN pairing**:
   - Bonjour advertisement on the Mac, `NWBrowser` on the phone, manual address fallback;
   - Noise XX encryption with mutual key authentication;
-  - 6-digit code derived from the handshake, typed on the Mac (`latent-syncd approve <code>`);
+  - 6-digit code derived from the handshake, typed on the Mac (`latent-syncd approve <request-id> <code>`);
   - Mac key pinned on the phone;
   - device key in the iOS Keychain;
   - revocation effective on the next request;

@@ -16,7 +16,7 @@
 use latent_core::error::{Error, Result};
 
 /// Schema version this build of Latent writes.
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 /// One schema migration.
 pub struct Migration {
@@ -168,6 +168,14 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         version: 6,
         description: "metadata depth: full EXIF/GPS, editable IPTC/copyright/location and XMP sidecar tracking",
         sql: MIGRATION_6_SQL,
+    },
+    Migration {
+        version: 7,
+        description: "non-destructive duplicate keeper choices",
+        sql: "CREATE TABLE IF NOT EXISTS duplicate_keepers (
+            content_hash TEXT PRIMARY KEY,
+            photo_id TEXT NOT NULL UNIQUE REFERENCES photos(photo_id) ON DELETE CASCADE
+        );",
     },
 ];
 

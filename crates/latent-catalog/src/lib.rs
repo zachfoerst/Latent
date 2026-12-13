@@ -51,7 +51,7 @@ pub fn sqlite_version() -> String {
 /// Engine identity recorded with every row Latent writes, so a decode can be reproduced
 /// or invalidated after the engine changes (spec section 5: "Record deterministic
 /// processing versions with edits").
-pub const ENGINE_VERSION: &str = concat!("latent/", env!("CARGO_PKG_VERSION"), "+schema1");
+pub const ENGINE_VERSION: &str = concat!("latent/", env!("CARGO_PKG_VERSION"), "+schema7");
 
 /// How a file entered the catalog.
 ///
@@ -334,6 +334,7 @@ impl SortOrder {
 /// Criteria for filtering the photo list. All fields are optional; `None` means "no
 /// constraint on this axis". Multiple constraints are ANDed together.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PhotoFilter {
     /// Only photos with at least this many stars.
     pub min_rating: Option<u8>,
@@ -345,7 +346,7 @@ pub struct PhotoFilter {
     pub any_keyword: Vec<String>,
     /// If true, photos with pick_flag = -1 (reject) are excluded.
     pub exclude_rejected: bool,
-    /// Text search across filename, keywords, and camera model (case-insensitive).
+    /// Text search across filename, camera make/model, and keywords (case-insensitive).
     pub search_text: Option<String>,
 }
 
@@ -639,7 +640,12 @@ impl Catalog {
     /// The insert and its import-log entry share a transaction, so the log can never
     /// disagree with the table.
     pub fn insert_photo(&mut self, input: &PhotoInput<'_>) -> Result<ImportDecision> {
-        let photo_id = self.photo_id_for(input.content_hash, input.path);
+        self.insert_photo_with_duplicates(input, false)
+    }
+
+    /// Allow identical bytes at distinct locations. A path is always unique.
+    pub fn insert_photo_with_duplicates(&mut self, input: &PhotoInput<'_>, allow_duplicates: bool) -> Result<ImportDecision> {
+        let mut photo_id = self.photo_id_for(input.content_hash, input.path);
         let file_name = input
             .path
             .file_name()
@@ -659,6 +665,10 @@ impl Catalog {
             )
             .optional()
             .map_err(map_sqlite)?;
+        let existing_by_path = match existing_by_path {
+            None if allow_duplicates => matching_alias(&tx, input.path, input.content_hash.as_hex(), "")?,
+            other => other,
+        };
         if let Some(id) = existing_by_path {
             let parsed = PhotoId::parse(&id).ok_or_else(|| {
                 Error::Catalog(format!("stored photo_id {id:?} is not valid hex"))
@@ -676,8 +686,9 @@ impl Catalog {
 
         let existing_by_hash: Option<(String, String)> = tx
             .query_row(
-                "SELECT photo_id, file_path FROM photos WHERE content_hash = ?1 LIMIT 1",
-                params![input.content_hash.as_hex()],
+                "SELECT p.photo_id, p.file_path FROM photos p LEFT JOIN duplicate_keepers k ON k.photo_id=p.photo_id
+                 WHERE p.content_hash = ?1 AND NOT ?2 ORDER BY k.photo_id IS NULL, p.rowid LIMIT 1",
+                params![input.content_hash.as_hex(), allow_duplicates],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
@@ -697,6 +708,15 @@ impl Catalog {
                 photo_id: parsed,
                 existing_path: PathBuf::from(existing_path),
             });
+        }
+
+        // Relinking keeps the original ID. A new copy at that first path must
+        // not reuse the moved photo's edit history.
+        let mut generation = 0u64;
+        while tx.query_row("SELECT EXISTS(SELECT 1 FROM photos WHERE photo_id=?1)",
+            [photo_id.to_hex()], |r| r.get::<_, bool>(0)).map_err(map_sqlite)? {
+            generation += 1;
+            photo_id = PhotoId::derive(&format!("{}:{generation}", self.catalog_key), input.content_hash.as_hex(), input.path);
         }
 
         tx.execute(
@@ -805,7 +825,7 @@ impl Catalog {
     /// When the filter is empty this is equivalent to [`Catalog::photos`]. Keyword
     /// filtering joins against the `photo_keywords` table; multiple keywords are ORed
     /// (a photo matches if it has *any* of them). Text search matches against filename,
-    /// camera model, and keywords (all case-insensitive).
+    /// camera make/model, and keywords (all case-insensitive).
     pub fn photos_filtered(&self, sort: SortOrder, filter: &PhotoFilter) -> Result<Vec<PhotoRecord>> {
         let mut where_clauses: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -849,29 +869,32 @@ impl Catalog {
             where_clauses.push(keyword_clause);
         }
         
-        // Text search: match against filename, camera model, keywords, or IPTC metadata
+        // Text search: match against filename, camera make/model, or keywords. INSTR is used
+        // instead of LIKE so a user typing % or _ searches for that character rather than
+        // matching everything.
         if let Some(ref search) = filter.search_text {
             if !search.trim().is_empty() {
-                let pattern = format!("%{}%", search.to_lowercase());
+                let needle = search.trim().to_lowercase();
                 let param_idx = params.len() + 1;
-                params.push(Box::new(pattern.clone()));
-                params.push(Box::new(pattern.clone()));
-                params.push(Box::new(pattern.clone()));
-                params.push(Box::new(pattern));
+                params.push(Box::new(needle.clone()));
+                params.push(Box::new(needle.clone()));
+                params.push(Box::new(needle.clone()));
+                params.push(Box::new(needle));
                 where_clauses.push(format!(
-                    "(LOWER(file_name) LIKE ?{0} \
-                     OR LOWER(model) LIKE ?{1} \
+                    "(INSTR(LOWER(file_name), ?{0}) > 0 \
+                     OR INSTR(LOWER(make), ?{1}) > 0 \
+                     OR INSTR(LOWER(model), ?{2}) > 0 \
                      OR photo_id IN (SELECT pk.photo_id FROM photo_keywords pk \
                                      JOIN keywords k ON pk.keyword_id = k.keyword_id \
-                                     WHERE LOWER(k.name) LIKE ?{2}) \
+                                     WHERE INSTR(LOWER(k.name), ?{3}) > 0) \
                      OR photo_id IN (SELECT pm.photo_id FROM photo_metadata pm \
-                                     WHERE LOWER(pm.title) LIKE ?{3} \
-                                        OR LOWER(pm.caption) LIKE ?{3} \
-                                        OR LOWER(pm.headline) LIKE ?{3} \
-                                        OR LOWER(pm.creator) LIKE ?{3} \
-                                        OR LOWER(pm.copyright) LIKE ?{3} \
-                                        OR LOWER(pm.city) LIKE ?{3} \
-                                        OR LOWER(pm.country) LIKE ?{3}))",
+                                     WHERE INSTR(LOWER(pm.title), ?{3}) > 0 \
+                                        OR INSTR(LOWER(pm.caption), ?{3}) > 0 \
+                                        OR INSTR(LOWER(pm.headline), ?{3}) > 0 \
+                                        OR INSTR(LOWER(pm.creator), ?{3}) > 0 \
+                                        OR INSTR(LOWER(pm.copyright), ?{3}) > 0 \
+                                        OR INSTR(LOWER(pm.city), ?{3}) > 0 \
+                                        OR INSTR(LOWER(pm.country), ?{3}) > 0))",
                     param_idx, param_idx + 1, param_idx + 2, param_idx + 3
                 ));
             }
@@ -1003,9 +1026,35 @@ impl Catalog {
         Ok(out)
     }
 
-    /// Relink a photo to a new file path. Used when the original file has moved
-    /// (including Session folder moves Capture ↔ Selects ↔ Trash).
+    /// Mark the preferred copy without deleting files, edits or catalog entries.
+    pub fn choose_keeper(&mut self, id: &PhotoId) -> Result<()> {
+        let changed = self.conn.execute(
+            "INSERT INTO duplicate_keepers(content_hash, photo_id)
+             SELECT p.content_hash, p.photo_id FROM photos p WHERE p.photo_id=?1 AND EXISTS
+                (SELECT 1 FROM photos q WHERE q.content_hash=p.content_hash AND q.photo_id<>p.photo_id)
+             ON CONFLICT(content_hash) DO UPDATE SET photo_id=excluded.photo_id",
+            [id.to_hex()],
+        ).map_err(map_sqlite)?;
+        if changed == 0 {
+            return Err(Error::InvalidArgument("select a photo in a duplicate group".into()));
+        }
+        Ok(())
+    }
+
+    /// Whether this copy was selected during duplicate review.
+    pub fn is_keeper(&self, id: &PhotoId) -> Result<bool> {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM duplicate_keepers WHERE photo_id=?1)",
+            [id.to_hex()], |r| r.get(0)).map_err(map_sqlite)
+    }
+
+    /// Relink a photo to a new file path. Used when the original file has moved.
     pub fn relink_photo(&mut self, id: &PhotoId, new_path: &Path) -> Result<()> {
+        if new_path.as_os_str().is_empty() {
+            return Err(Error::InvalidArgument("relink path is empty".into()));
+        }
+        let record = self
+            .photo(id)?
+            .ok_or_else(|| Error::NotFound(format!("no photo with id {}", id.to_hex())))?;
         // Check if the new path is already used by another photo
         let existing: Option<String> = self
             .conn
@@ -1016,22 +1065,60 @@ impl Catalog {
             )
             .optional()
             .map_err(map_sqlite)?;
-        if existing.is_some() {
+        if existing.is_some() || matching_alias(&self.conn, new_path, &record.content_hash, &id.to_hex())?.is_some() {
             return Err(Error::Catalog(format!(
                 "path {} is already catalogued under a different photo",
                 new_path.display()
             )));
         }
+
+        // Keep the metadata that describes the file we can actually see. A missing path is
+        // recorded as offline rather than claiming it exists; the old size/mtime stay until
+        // the drive is reconnected and a later check refreshes them.
+        let metadata = match fs::metadata(new_path) {
+            Ok(m) if m.is_file() => {
+                if latent_core::hash_file(new_path)?.as_hex() != record.content_hash {
+                    return Err(Error::InvalidArgument("file contents do not match the catalogued original".into()));
+                }
+                Some(m)
+            }
+            Ok(_) => return Err(Error::InvalidArgument("select a regular file".into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::io(new_path, e)),
+        };
+        let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or(record.file_size);
+        let file_mtime_unix = metadata
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .or(record.file_mtime_unix);
         let file_name = new_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| new_path.display().to_string());
-        self.conn
+            .unwrap_or(record.file_name);
+        let online = new_path.is_file();
+
+        let changed = self
+            .conn
             .execute(
-                "UPDATE photos SET file_path = ?1, file_name = ?2, online = 1, last_checked_unix = ?3 WHERE photo_id = ?4",
-                params![new_path.display().to_string(), file_name, now_unix(), id.to_hex()],
+                "UPDATE photos SET file_path = ?1, file_name = ?2, file_size = ?3,
+                        file_mtime_unix = ?4, online = ?5, last_checked_unix = ?6
+                 WHERE photo_id = ?7",
+                params![
+                    new_path.display().to_string(),
+                    file_name,
+                    file_size as i64,
+                    file_mtime_unix,
+                    i64::from(online),
+                    now_unix(),
+                    id.to_hex()
+                ],
             )
             .map_err(map_sqlite)?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no photo with id {}", id.to_hex())));
+        }
         Ok(())
     }
 
@@ -1152,12 +1239,15 @@ impl Catalog {
                 "rating must be 0-5, got {rating}"
             )));
         }
-        self.conn
+        let changed = self.conn
             .execute(
                 "UPDATE photos SET rating = ?1 WHERE photo_id = ?2",
                 params![rating as i64, id.to_hex()],
             )
             .map_err(map_sqlite)?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no photo with id {}", id.to_hex())));
+        }
         Ok(())
     }
 
@@ -1168,12 +1258,15 @@ impl Catalog {
                 "color_label must be 0-5, got {label}"
             )));
         }
-        self.conn
+        let changed = self.conn
             .execute(
                 "UPDATE photos SET color_label = ?1 WHERE photo_id = ?2",
                 params![label as i64, id.to_hex()],
             )
             .map_err(map_sqlite)?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no photo with id {}", id.to_hex())));
+        }
         Ok(())
     }
 
@@ -1184,32 +1277,38 @@ impl Catalog {
                 "pick_flag must be -1, 0, or 1, got {flag}"
             )));
         }
-        self.conn
+        let changed = self.conn
             .execute(
                 "UPDATE photos SET pick_flag = ?1 WHERE photo_id = ?2",
                 params![flag as i64, id.to_hex()],
             )
             .map_err(map_sqlite)?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no photo with id {}", id.to_hex())));
+        }
         Ok(())
     }
 
     /// Add a keyword to a photo. Creates the keyword if it doesn't exist.
     pub fn add_keyword(&mut self, id: &PhotoId, keyword: &str) -> Result<()> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Err(Error::InvalidArgument("keyword is empty".into()));
+        }
         let normalized = keyword.to_lowercase();
         let now = now_unix();
+        let tx = self.conn.transaction().map_err(map_sqlite)?;
 
         // Insert keyword if it doesn't exist
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO keywords (name, normalized_name, created_at_unix)
-                 VALUES (?1, ?2, ?3)",
-                params![keyword, normalized, now],
-            )
-            .map_err(map_sqlite)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO keywords (name, normalized_name, created_at_unix)
+             VALUES (?1, ?2, ?3)",
+            params![keyword, normalized, now],
+        )
+        .map_err(map_sqlite)?;
 
         // Get keyword_id
-        let keyword_id: i64 = self
-            .conn
+        let keyword_id: i64 = tx
             .query_row(
                 "SELECT keyword_id FROM keywords WHERE normalized_name = ?1",
                 params![normalized],
@@ -1217,14 +1316,15 @@ impl Catalog {
             )
             .map_err(map_sqlite)?;
 
-        // Link photo to keyword
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO photo_keywords (photo_id, keyword_id, added_at_unix)
-                 VALUES (?1, ?2, ?3)",
-                params![id.to_hex(), keyword_id, now],
-            )
-            .map_err(map_sqlite)?;
+        // Link photo to keyword. The foreign key also rejects an unknown photo, and because
+        // the keyword insert is in the same transaction it cannot be left orphaned.
+        tx.execute(
+            "INSERT OR IGNORE INTO photo_keywords (photo_id, keyword_id, added_at_unix)
+             VALUES (?1, ?2, ?3)",
+            params![id.to_hex(), keyword_id, now],
+        )
+        .map_err(map_sqlite)?;
+        tx.commit().map_err(map_sqlite)?;
 
         Ok(())
     }
@@ -1605,7 +1705,9 @@ impl Catalog {
         let mut out = Vec::new();
         for r in rows {
             let (id, name, filter_json, sort_order, created, updated) = r.map_err(map_sqlite)?;
-            let filter: PhotoFilter = serde_json::from_str(&filter_json).unwrap_or_default();
+            let filter: PhotoFilter = serde_json::from_str(&filter_json).map_err(|e| {
+                Error::Catalog(format!("collection {id} ({name:?}) has invalid filter JSON: {e}"))
+            })?;
             let sort = match sort_order {
                 0 => SortOrder::CaptureDateDesc,
                 1 => SortOrder::CaptureDateAsc,
@@ -1629,8 +1731,21 @@ impl Catalog {
         Ok(out)
     }
 
+    fn validate_collection<'a>(name: &'a str, filter: &PhotoFilter) -> Result<&'a str> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 255 || name.contains(char::is_control) {
+            return Err(Error::InvalidArgument("use a collection name of 1–255 UTF-8 bytes without control characters".into()));
+        }
+        if filter.min_rating.is_some_and(|n| n > 5) || filter.color_label.is_some_and(|n| n > 5)
+            || filter.pick_flag.is_some_and(|n| !(-1..=1).contains(&n)) {
+            return Err(Error::InvalidArgument("invalid collection rating, label or pick flag".into()));
+        }
+        Ok(name)
+    }
+
     /// Create a new smart collection. Returns the new collection's ID.
     pub fn create_collection(&mut self, name: &str, filter: &PhotoFilter, sort: SortOrder) -> Result<i64> {
+        let name = Self::validate_collection(name, filter)?;
         let filter_json = serde_json::to_string(filter).map_err(|e| Error::Catalog(e.to_string()))?;
         let sort_order = match sort {
             SortOrder::CaptureDateDesc => 0,
@@ -1655,6 +1770,7 @@ impl Catalog {
 
     /// Update an existing smart collection.
     pub fn update_collection(&mut self, id: i64, name: &str, filter: &PhotoFilter, sort: SortOrder) -> Result<()> {
+        let name = Self::validate_collection(name, filter)?;
         let filter_json = serde_json::to_string(filter).map_err(|e| Error::Catalog(e.to_string()))?;
         let sort_order = match sort {
             SortOrder::CaptureDateDesc => 0,
@@ -1667,21 +1783,27 @@ impl Catalog {
             SortOrder::ColorLabelAsc => 7,
         };
         let now = now_unix();
-        self.conn
+        let changed = self.conn
             .execute(
                 "UPDATE collections SET name = ?1, filter_json = ?2, sort_order = ?3, updated_at_unix = ?4
                  WHERE collection_id = ?5",
                 params![name, filter_json, sort_order, now, id],
             )
             .map_err(map_sqlite)?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no collection with id {id}")));
+        }
         Ok(())
     }
 
     /// Delete a smart collection.
     pub fn delete_collection(&mut self, id: i64) -> Result<()> {
-        self.conn
+        let changed = self.conn
             .execute("DELETE FROM collections WHERE collection_id = ?1", params![id])
             .map_err(map_sqlite)?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no collection with id {id}")));
+        }
         Ok(())
     }
 
@@ -2171,6 +2293,22 @@ fn catalog_key_for(path: &Path) -> String {
         .to_hex()
         .to_string();
     hex[..16].to_string()
+}
+
+// A symlink or another spelling of the same path is not a distinct copy.
+fn matching_alias(conn: &Connection, path: &Path, hash: &str, exclude: &str) -> Result<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT photo_id, file_path FROM photos WHERE content_hash=?1 AND photo_id!=?2"
+    ).map_err(map_sqlite)?;
+    let mut rows = stmt.query(params![hash, exclude]).map_err(map_sqlite)?;
+    let target = std::cell::LazyCell::new(|| path.canonicalize().ok());
+    while let Some(row) = rows.next().map_err(map_sqlite)? {
+        let stored: String = row.get(1).map_err(map_sqlite)?;
+        if target.is_some() && Path::new(&stored).canonicalize().ok() == *target {
+            return row.get(0).map(Some).map_err(map_sqlite);
+        }
+    }
+    Ok(None)
 }
 
 fn log_import_tx(
@@ -2805,7 +2943,8 @@ mod tests {
         for i in 0..4 {
             let hash = ContentHash::from_hex(format!("{:0>64}", i));
             let mut m = meta(if i < 2 { "Canon" } else { "Nikon" });
-            m.model = if i < 2 { "Canon EOS R5".to_string() } else { "Nikon Z9".to_string() };
+            m.make = if i < 2 { "Canon".to_string() } else { "Nikon".to_string() };
+            m.model = if i < 2 { "EOS R5".to_string() } else { "Z9".to_string() };
             let ImportDecision::Inserted(id) = t
                 .catalog
                 .insert_photo(&input(Path::new(&format!("/photo_{}.dng", i)), &hash, &m))
@@ -2824,12 +2963,16 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].file_name, "photo_1.dng");
 
-        // Search by camera model
+        // Search by camera make even when the model string does not contain it
         let f = PhotoFilter { search_text: Some("Canon".to_string()), ..Default::default() };
         let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].file_name, "photo_0.dng");
         assert_eq!(result[1].file_name, "photo_1.dng");
+
+        // A literal % is not a wildcard.
+        let f = PhotoFilter { search_text: Some("%".to_string()), ..Default::default() };
+        assert!(t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap().is_empty());
 
         // Search by keyword
         let f = PhotoFilter { search_text: Some("vacation".to_string()), ..Default::default() };
@@ -2857,6 +3000,18 @@ mod tests {
         let f = PhotoFilter { search_text: Some("nonexistent".to_string()), ..Default::default() };
         let result = t.catalog.photos_filtered(SortOrder::FileNameAsc, &f).unwrap();
         assert_eq!(result.len(), 0);
+    }
+
+    #[test]
+    fn partial_filters_and_unknown_library_ids() {
+        let mut t = TempCatalog::memory("partial-filter");
+        let filter: PhotoFilter = serde_json::from_str(r#"{"min_rating":3}"#).unwrap();
+        assert_eq!(filter.min_rating, Some(3));
+        assert!(filter.any_keyword.is_empty() && !filter.exclude_rejected);
+        assert!(t.catalog.set_rating(&PhotoId::parse(&"0".repeat(32)).unwrap(), 1).is_err());
+        assert!(t.catalog.update_collection(999, "missing", &filter, SortOrder::default()).is_err());
+        assert!(t.catalog.delete_collection(999).is_err());
+        assert!(t.catalog.create_collection("  ", &filter, SortOrder::default()).is_err());
     }
 
     #[test]
@@ -2903,28 +3058,21 @@ mod tests {
     fn duplicate_detection_finds_photos_with_same_content() {
         let mut t = TempCatalog::memory("duplicates");
         
-        // Insert three photos with different content hashes
-        let hash1 = ContentHash::from_hex("aa".repeat(32));
-        let hash2 = ContentHash::from_hex("bb".repeat(32));
-        let hash3 = ContentHash::from_hex("cc".repeat(32));
-        
-        let ImportDecision::Inserted(id1) = t.catalog.insert_photo(&input(Path::new("/a.dng"), &hash1, &meta("A"))).unwrap() else {
-            panic!("expected insert");
+        let hash = ContentHash::from_hex("aa".repeat(32));
+        let mut add = |path: &str, hash: &ContentHash| {
+            let decision = t.catalog.insert_photo_with_duplicates(&input(Path::new(path), hash, &meta("A")), true).unwrap();
+            let ImportDecision::Inserted(id) = decision else { panic!("expected insert") };
+            id
         };
-        let ImportDecision::Inserted(id2) = t.catalog.insert_photo(&input(Path::new("/b.dng"), &hash2, &meta("A"))).unwrap() else {
-            panic!("expected insert");
-        };
-        let ImportDecision::Inserted(id3) = t.catalog.insert_photo(&input(Path::new("/c.dng"), &hash3, &meta("A"))).unwrap() else {
-            panic!("expected insert");
-        };
-        
-        // Manually update two photos to have the same content hash to simulate duplicates
-        // (the catalog normally prevents this, but we're testing the detection logic)
-        t.catalog.conn.execute(
-            "UPDATE photos SET content_hash = ?1 WHERE photo_id IN (?2, ?3)",
-            params![hash1.as_hex(), id1.to_hex(), id2.to_hex()],
-        ).unwrap();
-        
+        let id1 = add("/a.dng", &hash);
+        let id2 = add("/b.dng", &hash);
+        let id3 = add("/c.dng", &ContentHash::from_hex("cc".repeat(32)));
+        assert!(t.catalog.choose_keeper(&id3).is_err());
+        t.catalog.choose_keeper(&id1).unwrap();
+        t.catalog.choose_keeper(&id2).unwrap();
+        assert!(!t.catalog.is_keeper(&id1).unwrap());
+        assert!(t.catalog.is_keeper(&id2).unwrap());
+
         // Find duplicates
         let duplicates = t.catalog.find_duplicates().unwrap();
         assert_eq!(duplicates.len(), 1, "should find one group of duplicates");
@@ -2938,18 +3086,27 @@ mod tests {
     fn relink_photo_updates_the_file_path() {
         let mut t = TempCatalog::memory("relink");
         
-        let hash = ContentHash::from_hex("cc".repeat(32));
+        let new_path = t.dir.join("renamed.dng");
+        fs::write(&new_path, b"raw bytes").unwrap();
+        let hash = latent_core::hash_file(&new_path).unwrap();
         let ImportDecision::Inserted(id) = t.catalog.insert_photo(&input(Path::new("/old/path.dng"), &hash, &meta("A"))).unwrap() else {
             panic!("expected insert");
         };
+        t.catalog.relink_photo(&id, &new_path).unwrap();
         
-        // Relink to new path
-        t.catalog.relink_photo(&id, Path::new("/new/path.dng")).unwrap();
-        
-        // Verify the path was updated
+        // Verify the path, file name and availability were updated
         let photo = t.catalog.photo(&id).unwrap().unwrap();
-        assert_eq!(photo.file_path, PathBuf::from("/new/path.dng"));
-        assert!(photo.online, "relinked photo should be marked online");
+        assert_eq!(photo.file_path, new_path);
+        assert_eq!(photo.file_name, "renamed.dng");
+        assert_eq!(photo.file_size, 9);
+        assert!(photo.file_mtime_unix.is_some());
+        assert!(photo.online, "an existing relinked file should be marked online");
+
+        // A missing path must not be claimed as online.
+        t.catalog.relink_photo(&id, Path::new("/new/missing.dng")).unwrap();
+        let photo = t.catalog.photo(&id).unwrap().unwrap();
+        assert_eq!(photo.file_name, "missing.dng");
+        assert!(!photo.online, "a missing relink target must be marked offline");
         
         // Try to relink to a path already in use
         let hash2 = ContentHash::from_hex("dd".repeat(32));
@@ -2959,6 +3116,7 @@ mod tests {
         
         let err = t.catalog.relink_photo(&id, Path::new("/other.dng")).unwrap_err();
         assert!(err.to_string().contains("already catalogued"));
+        let _ = id2;
     }
 
     #[test]

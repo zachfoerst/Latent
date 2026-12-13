@@ -8,6 +8,7 @@ publish.workspace = true
 description = "GPU-accelerated rendering for Latent: wgpu compute shaders for ACES transform and edit pipeline."
 
 [dependencies]
+latent-color.workspace = true
 latent-core.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true

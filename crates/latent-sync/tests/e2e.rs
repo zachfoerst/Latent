@@ -29,12 +29,16 @@ struct Mac {
 
 impl Mac {
     fn start(name: &str) -> Mac {
+        Self::with_log(name, |_| {})
+    }
+
+    fn with_log(name: &str, log: impl Fn(&str) + Send + Sync + 'static) -> Mac {
         let dir = tmp(name);
         let cfg = Arc::new(ServerConfig {
             identity: Identity::generate(),
             store_path: dir.join("sync.sqlite"),
             pairing_timeout: Duration::from_secs(10),
-            log: Box::new(|_| {}),
+            log: Box::new(log),
             faults: Faults::default(),
         });
         ServerStore::open(&cfg.store_path).unwrap().set_server_name("Test Mac").unwrap();
@@ -113,7 +117,7 @@ fn pair(mac: &Mac, phone: &mut Phone) {
     let session = PairingSession::begin(&mac.addr, &phone.id, "Test iPhone").unwrap();
     let code = session.code().to_string();
     let mut st = mac.store();
-    let approved = st.approve_by_sas(&code).unwrap();
+    let approved = st.approve(session.request_id(), &code).unwrap();
     assert_eq!(approved.device_name, "Test iPhone");
     let info = session.wait().unwrap();
     assert_eq!(info.public_key, hex(&mac.cfg.identity.public), "phone pins the real Mac key");
@@ -147,7 +151,7 @@ fn unpaired_devices_get_nothing_and_a_wrong_code_does_not_authorise() {
     // A pairing request approved with the wrong code stays pending, then times out as denied.
     let session = PairingSession::begin(&mac.addr, &phone.id, "Test iPhone").unwrap();
     let wrong = format!("{:06}", (session.code().parse::<u32>().unwrap() + 1) % 1_000_000);
-    assert!(mac.store().approve_by_sas(&wrong).is_err());
+    assert!(mac.store().approve(session.request_id(), &wrong).is_err());
     assert_eq!(mac.store().pending_pairings().unwrap().len(), 1);
     let id = mac.store().pending_pairings().unwrap()[0].id;
     mac.store().deny(id).unwrap();
@@ -260,6 +264,17 @@ fn a_duplicated_message_is_idempotent() {
     assert!(!first.duplicate && second.duplicate);
     assert_eq!((first.revision, second.revision), (1, 1));
     assert_eq!(st.history(A).unwrap().len(), 1);
+    mac.share(B, 100);
+    assert_eq!(st.apply_op("another-device", &op).unwrap().status, "rejected");
+    let mut reused = op.clone();
+    reused.asset_id = B.into();
+    assert_eq!(st.apply_op(&dev, &reused).unwrap().status, "rejected");
+    for base_revision in [-1, 2] {
+        let invalid = Op { op_id: client::random_id(), base_revision, ..op.clone() };
+        assert_eq!(st.apply_op(&dev, &invalid).unwrap().status, "rejected");
+    }
+    assert_eq!(st.edit_state(A).unwrap().1, 1);
+    assert_eq!(st.edit_state(B).unwrap().1, 0);
 }
 
 #[test]
@@ -312,10 +327,19 @@ fn keep_mac_resolution_adopts_the_mac_value() {
     mac.store().apply_local_edit(A, &[(Field::Saturation, json!(-20))]).unwrap();
     phone.sync(&mac).unwrap();
     let c = phone.store.conflicts().unwrap()[0].conflict_id;
-    phone.store.resolve_conflict(c, false).unwrap();
-    assert_eq!(phone.store.local_params(A).unwrap().saturation, -20.0);
+    let rev = mac.store().apply_local_edit(A, &[(Field::Saturation, json!(-35))]).unwrap();
+    mac.store().apply_local_edit(A, &[(Field::Contrast, json!(15))]).unwrap();
     phone.sync(&mac).unwrap();
-    assert_eq!(mac.store().edit_state(A).unwrap().0.saturation, -20.0);
+    let mut phone = phone.reopen();
+    let updated = phone.store.conflicts().unwrap().remove(0);
+    assert_eq!((updated.conflict_id, updated.mac_revision), (c, rev));
+    assert_eq!(updated.mac_value, json!(-35.0));
+    assert_eq!(updated.device_value, json!(40.0));
+    assert_eq!(phone.store.local_params(A).unwrap().saturation, 40.0);
+    phone.store.resolve_conflict(c, false).unwrap();
+    assert_eq!(phone.store.local_params(A).unwrap().saturation, -35.0);
+    phone.sync(&mac).unwrap();
+    assert_eq!(mac.store().edit_state(A).unwrap().0.saturation, -35.0);
     assert!(mac.store().all_conflicts(true).unwrap().is_empty());
 }
 
@@ -439,6 +463,12 @@ fn culling_metadata_syncs_two_way_merges_and_preserves_conflicts() {
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].field, "culling.rating");
 
+    let rev = mac.store().apply_local_culling(A, Some(4), None, None, None).unwrap();
+    phone.sync(&mac).unwrap();
+    let updated = phone.store.conflicts().unwrap().remove(0);
+    assert_eq!((updated.mac_revision, updated.mac_value), (rev, json!(4)));
+    assert_eq!(phone.store.local_culling(A).unwrap().rating, 2);
+
     // Resolve keeping iPhone's 2 stars.
     phone.store.resolve_conflict(conflicts[0].conflict_id, true).unwrap();
     phone.sync(&mac).unwrap();
@@ -501,4 +531,255 @@ fn phone_undo_and_redo_persist_across_restarts_and_sync_to_mac() {
     phone.sync(&mac).unwrap();
     let (mac_p, _) = mac.store().edit_state(A).unwrap();
     assert_eq!((mac_p.exposure, mac_p.contrast), (1.25, 0.0));
+}
+
+#[test]
+fn same_code_requires_the_exact_request_and_attempts_are_bounded() {
+    let mut st = ServerStore::open(&tmp("sas").join("sync.sqlite")).unwrap();
+    let a = st.create_pairing_request("ka", "a", "phone A", "012345").unwrap();
+    let b = st.create_pairing_request("kb", "b", "phone B", "012345").unwrap();
+    assert!(st.approve(0, "012345").is_err());
+    assert!(st.approve(a, "12345").is_err());
+    assert!(st.approve(a, "012345x").is_err());
+    assert_eq!(st.approve(b, "012345").unwrap().device_id, "b");
+    assert!(!st.is_authorized("ka").unwrap());
+    assert!(st.is_authorized("kb").unwrap());
+    assert!(st.approve(b, "012345").is_err());
+    for i in 0..3 {
+        st.create_pairing_request(&format!("k{i}"), &format!("d{i}"), "phone", "000001").unwrap();
+    }
+    assert!(st.create_pairing_request("extra", "extra", "phone", "111111").is_err());
+    for r in st.pending_pairings().unwrap() {
+        st.deny(r.id).unwrap();
+    }
+    for _ in 0..7 {
+        let id = st.create_pairing_request("key", "id", "phone", "111111").unwrap();
+        st.deny(id).unwrap();
+    }
+    assert!(st.create_pairing_request("new", "new", "phone", "111111").is_err());
+}
+
+#[test]
+fn pairing_again_requires_fresh_approval() {
+    let mac = Mac::start("repair");
+    let mut phone = Phone::new("repair");
+    pair(&mac, &mut phone);
+    let session = PairingSession::begin(&mac.addr, &phone.id, "Test iPhone").unwrap();
+    let st = mac.store();
+    assert_eq!(st.pending_pairings().unwrap()[0].id, session.request_id());
+    st.deny(session.request_id()).unwrap();
+    assert_eq!(session.wait().unwrap_err().kind, "denied");
+    phone.sync(&mac).unwrap();
+}
+
+#[test]
+fn missing_preview_resume_is_rejected_even_for_an_authorized_phone() {
+    use latent_sync::protocol::*;
+    let mac = Mac::start("caps");
+    mac.share(A, 100);
+    let mut phone = Phone::new("caps");
+    pair(&mac, &mut phone);
+    let s = std::net::TcpStream::connect(&mac.addr).unwrap();
+    let mut ch = latent_sync::Channel::connect(s, &phone.id).unwrap();
+    ch.send(&to_bytes(&Request::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        device_name: "limited".into(),
+        capabilities: CAPABILITIES.iter().filter(|&&c| c != "preview-resume/v1").map(|s| s.to_string()).collect(),
+    })).unwrap();
+    let r: Response = serde_json::from_slice(&ch.recv().unwrap()).unwrap();
+    assert!(matches!(r, Response::Error { code, message } if code == "capability_mismatch" && message.contains("preview-resume/v1")));
+}
+
+#[test]
+fn stalled_connections_are_bounded_and_expire() {
+    use latent_sync::server::MAX_CONNECTIONS;
+    use std::io::Read;
+    use std::net::TcpStream;
+    let mac = Mac::start("budget");
+    let mut sockets: Vec<_> = (0..MAX_CONNECTIONS + 4)
+        .map(|_| TcpStream::connect(&mac.addr).unwrap()).collect();
+    let closed = |s: &mut TcpStream, timeout| {
+        s.set_read_timeout(Some(timeout)).unwrap();
+        match s.read(&mut [0]) {
+            Ok(0) => true,
+            Err(e) => matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted),
+            _ => false,
+        }
+    };
+    for s in &mut sockets[MAX_CONNECTIONS..] {
+        assert!(closed(s, Duration::from_secs(2)));
+    }
+    assert!(!closed(&mut sockets[0], Duration::from_millis(100)));
+    assert!(closed(&mut sockets[0], Duration::from_secs(7)));
+    for s in &mut sockets[1..MAX_CONNECTIONS] {
+        assert!(closed(s, Duration::from_secs(1)));
+    }
+    let mut phone = Phone::new("after-budget");
+    pair(&mac, &mut phone);
+}
+
+#[cfg(unix)]
+#[test]
+fn private_state_and_live_wal_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tmp("private");
+    let dir = parent.join("state");
+    let path = dir.join("sync.sqlite");
+    let _store = ServerStore::open(&path).unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700);
+    for name in ["sync.sqlite", "sync.sqlite-wal", "sync.sqlite-shm"] {
+        let file = dir.join(name);
+        assert_eq!(mode(&file), 0o600);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let _second = ServerStore::open(&path).unwrap();
+    assert_eq!(mode(&dir), 0o750);
+    for name in ["sync.sqlite", "sync.sqlite-wal", "sync.sqlite-shm"] {
+        assert_eq!(mode(&dir.join(name)), 0o600);
+    }
+}
+
+#[test]
+fn an_edit_during_push_survives_the_acknowledgement() {
+    let mut phone = Phone::new("concurrent-edit");
+    let dir = phone.dir.clone();
+    let edited = AtomicBool::new(false);
+    // The server logs after applying an op, before writing its acknowledgement.
+    let mac = Mac::with_log("push", move |line| {
+        if line.starts_with("op ") && !edited.swap(true, Ordering::SeqCst) {
+            let mut ui = ClientStore::open(&dir).unwrap();
+            let mut params = ui.local_params(A).unwrap();
+            params.exposure = 1.25;
+            ui.set_local_params(A, &params).unwrap();
+            assert_eq!(ui.outbox_len().unwrap(), 2);
+        }
+    });
+    mac.share(A, 100);
+    pair(&mac, &mut phone);
+    phone.sync(&mac).unwrap();
+    phone.edit(A, |p| p.exposure = 0.5);
+    assert_eq!(phone.sync(&mac).unwrap().pushed, 2);
+    assert_eq!(phone.store.local_params(A).unwrap().exposure, 1.25);
+    assert_eq!(mac.store().edit_state(A).unwrap().0.exposure, 1.25);
+    assert_eq!(phone.store.outbox_len().unwrap(), 0);
+}
+
+#[test]
+fn forgetting_a_mac_does_not_transfer_its_outbox_to_another_mac() {
+    let mac = Mac::start("original");
+    mac.share(A, 100);
+    let mut phone = Phone::new("forget");
+    pair(&mac, &mut phone);
+    phone.sync(&mac).unwrap();
+    phone.edit(A, |p| p.tint = 22.);
+    let owner = phone.store.server().unwrap().unwrap();
+    phone.store.forget_server().unwrap();
+    let mut other = owner.clone();
+    other.public_key = hex(&Identity::generate().public);
+    assert!(phone.store.set_server(&other).is_err());
+    assert!(phone.store.server().unwrap().is_none());
+    assert_eq!(phone.store.outbox_len().unwrap(), 1);
+    phone.store.set_server(&owner).unwrap();
+    phone.sync(&mac).unwrap();
+    assert_eq!(mac.store().edit_state(A).unwrap().0.tint, 22.);
+    phone.store.add_local_asset(&client::NewLocalAsset {
+        asset_id: "local-test".into(), file_name: "local.jpg".into(), camera: String::new(),
+        capture_time_unix: None, preview_hash: "a".repeat(64), preview_size: 10,
+        preview_width: 1, preview_height: 1, source_width: 1, source_height: 1,
+    }).unwrap();
+    phone.store.set_server(&other).unwrap();
+    let remaining = phone.store.assets().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].asset_id, "local-test");
+}
+
+#[test]
+fn unsharing_does_not_erase_a_rejected_local_edit() {
+    let mac = Mac::start("rejected");
+    mac.share(A, 100);
+    let mut phone = Phone::new("rejected");
+    pair(&mac, &mut phone);
+    phone.sync(&mac).unwrap();
+    phone.edit(A, |p| p.exposure = 1.25);
+    mac.store().unshare_asset(A).unwrap();
+    assert_eq!(phone.sync(&mac).unwrap().rejected.len(), 1);
+    assert_eq!(phone.reopen().store.local_params(A).unwrap().exposure, 1.25);
+}
+
+#[test]
+fn old_databases_recover_stale_open_conflicts() {
+    let mac = Mac::start("upgrade");
+    mac.share(A, 100);
+    let mut phone = Phone::new("upgrade");
+    pair(&mac, &mut phone);
+    phone.sync(&mac).unwrap();
+    phone.edit(A, |p| p.contrast = 20.);
+    mac.store().apply_local_edit(A, &[(Field::Contrast, json!(30))]).unwrap();
+    phone.sync(&mac).unwrap();
+    mac.store().apply_local_edit(A, &[(Field::Contrast, json!(45))]).unwrap();
+    // Simulate a pre-upgrade conflict snapshot on the Mac and legacy schema on iOS.
+    rusqlite::Connection::open(&mac.cfg.store_path).unwrap().execute_batch(
+        "DELETE FROM meta WHERE key='conflict_refresh_v1';
+         UPDATE conflicts SET server_revision=1,server_value='30';"
+    ).unwrap();
+    drop(phone.store);
+    rusqlite::Connection::open(phone.dir.join("latent-mobile.sqlite")).unwrap()
+        .execute_batch("ALTER TABLE conflicts DROP COLUMN server_revision").unwrap();
+    phone.store = ClientStore::open(&phone.dir).unwrap();
+    phone.sync(&mac).unwrap();
+    let c = phone.store.conflicts().unwrap().remove(0);
+    assert_eq!((c.mac_revision, c.mac_value, c.device_value), (2, json!(45.0), json!(20.0)));
+}
+
+#[test]
+fn cancelling_pairing_releases_the_pending_request() {
+    let mac = Mac::start("cancel");
+    let session = PairingSession::begin(&mac.addr, &Identity::generate(), "Phone").unwrap();
+    let id = session.request_id();
+    let code = session.code().to_owned();
+    drop(session);
+    let mut st = mac.store();
+    for _ in 0..40 {
+        if st.pairing_state(id).unwrap() == "denied" {
+            assert!(st.approve(id, &code).is_err());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("cancelled pairing request remained active");
+}
+
+#[test]
+fn phone_checks_mac_capabilities_before_sending_edits() {
+    use latent_sync::protocol::*;
+    let mac = Mac::start("limited-mac");
+    mac.share(A, 100);
+    let mut phone = Phone::new("limited-mac");
+    pair(&mac, &mut phone);
+    phone.sync(&mac).unwrap();
+    phone.edit(A, |p| p.tint = 3.);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let cfg = mac.cfg.clone();
+    let peer = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut ch = latent_sync::Channel::accept(socket, &cfg.identity).unwrap();
+        let hello: Request = serde_json::from_slice(&ch.recv().unwrap()).unwrap();
+        assert!(matches!(hello, Request::Hello { .. }));
+        ch.send(&to_bytes(&Response::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            server_name: "limited".into(),
+            server_id: latent_sync::channel::device_id(&cfg.identity.public),
+            capabilities: vec![],
+        })).unwrap();
+        assert!(ch.recv().is_err(), "phone must disconnect before push");
+    });
+    let err = client::sync(&mut phone.store, &phone.id, &addr, "phone").unwrap_err();
+    assert_eq!(err.kind, "capability_mismatch");
+    assert_eq!(phone.store.outbox_len().unwrap(), 1);
+    peer.join().unwrap();
 }

@@ -308,6 +308,33 @@ pub fn render_bands_with<F>(
 where
     F: FnMut(&mut [f32]) -> ToneStats,
 {
+    try_render_bands_with(scene_linear, width, height, display, intent, precision, image, |band| {
+        let mut stats = ToneStats::default();
+        for row in band.chunks_exact_mut(width as usize * 3) {
+            let row_stats = row_to_display_linear(row);
+            stats.total_samples += row_stats.total_samples;
+            stats.clipped_high += row_stats.clipped_high;
+            stats.clipped_low += row_stats.clipped_low;
+        }
+        Ok(stats)
+    })
+}
+
+/// Like [`render_bands_with`], but accepts a fallible transform for a whole band.
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_bands_with<F>(
+    scene_linear: &[f32],
+    width: u32,
+    height: u32,
+    display: &DisplayProfile,
+    intent: RenderIntent,
+    precision: DisplayPrecision,
+    image: &mut ImageRgb8,
+    mut band_to_display_linear: F,
+) -> Result<ToneStats>
+where
+    F: FnMut(&mut [f32]) -> Result<ToneStats>,
+{
     let expected = width as usize * height as usize * 3;
     if scene_linear.len() != expected || image.width() != width || image.height() != height {
         return Err(Error::InvalidArgument(format!(
@@ -343,12 +370,10 @@ where
         let band_start = (y0 as usize) * row_pixels * 3;
         let band = &mut band_buf[..pixels * 3];
         band.copy_from_slice(&scene_linear[band_start..band_start + pixels * 3]);
-        for row in band.chunks_exact_mut(row_pixels * 3) {
-            let row_stats = row_to_display_linear(row);
-            stats.total_samples += row_stats.total_samples;
-            stats.clipped_high += row_stats.clipped_high;
-            stats.clipped_low += row_stats.clipped_low;
-        }
+        let clipped = band_to_display_linear(band)?;
+        stats.total_samples += clipped.total_samples;
+        stats.clipped_high += clipped.clipped_high;
+        stats.clipped_low += clipped.clipped_low;
 
         let out_rows = &mut image.data_mut()[band_start..band_start + pixels * 3];
         if let Some(lut) = lut {

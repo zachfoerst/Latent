@@ -399,3 +399,22 @@ fn batch_rename_updates_disk_sidecars_and_catalog_while_preserving_edits_and_han
     assert_eq!(fs::read(&blocker).unwrap(), b"do not clobber");
     assert!(photos.join("shoot_002.dng").is_file());
 }
+
+#[test]
+fn copy_preview_and_import_agree_on_explicit_duplicates() {
+    let mut env = common::TestLibrary::new("copy-duplicates");
+    let src = env.dir.join("card");
+    let first = write_dng(&src, "first.dng", 8000, "Lumix S9");
+    fs::copy(&first, src.join("second.dng")).unwrap();
+    let mut opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(env.dir.join("destination")),
+        ..Default::default()
+    };
+    assert_eq!(env.library.preview_import(&src, &opts).unwrap().ready_count, 1);
+    opts.allow_duplicates = true;
+    assert_eq!(env.library.preview_import(&src, &opts).unwrap().ready_count, 2);
+    let report = env.library.import_folder(&src, &opts).unwrap();
+    assert_eq!(report.imported.len(), 2, "{}", report.summary());
+    assert_eq!(report.sources_deleted, 0);
+}

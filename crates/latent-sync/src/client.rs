@@ -229,6 +229,8 @@ pub struct LocalConflict {
     pub field: String,
     /// Value on the Mac.
     pub mac_value: Value,
+    /// Field revision corresponding to the displayed Mac value.
+    pub mac_revision: i64,
     /// Value from this device.
     pub device_value: Value,
     /// Who set the Mac value.
@@ -321,14 +323,22 @@ fn params_of(s: &str) -> EditParams {
 impl ClientStore {
     /// Open or create the store in `dir` (database + `previews/`).
     pub fn open(dir: &Path) -> Result<ClientStore> {
+        let path = dir.join("latent-mobile.sqlite");
+        crate::private::prepare(&path)?;
         std::fs::create_dir_all(dir.join("previews"))?;
-        let conn = Connection::open(dir.join("latent-mobile.sqlite"))?;
+        let mut conn = Connection::open(&path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.execute_batch(SCHEMA)?;
-        migrate_client_session_columns(&conn)?;
-        Self::ensure_client_columns(&conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA)?;
+        if !tx.column_exists(None, c"conflicts", c"server_revision")? {
+            tx.execute_batch("ALTER TABLE conflicts ADD COLUMN server_revision INTEGER NOT NULL DEFAULT 0")?;
+        }
+        migrate_client_session_columns(&tx)?;
+        Self::ensure_client_columns(&tx)?;
+        tx.commit()?;
+        crate::private::secure_files(&path)?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('schema','latent-sync-client/1')", [])?;
         Ok(ClientStore { conn, dir: dir.to_path_buf() })
     }
@@ -376,22 +386,29 @@ impl ClientStore {
     /// Record the paired Mac (pins its key). Pairing with a *different* Mac clears the
     /// previous Mac's assets but refuses while unsent edits exist, so nothing is lost.
     pub fn set_server(&mut self, info: &ServerInfo) -> Result<()> {
-        if let Some(old) = self.server()? {
-            if old.public_key != info.public_key {
-                if self.outbox_len()? > 0 {
-                    return Err(SyncError::new("store", "unsent edits exist for the previously paired Mac; sync or discard them first"));
-                }
-                self.conn.execute_batch("DELETE FROM assets WHERE source='synced'; DELETE FROM conflicts; DELETE FROM meta WHERE key='cursor';")?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Forgetting the pin leaves local assets and unsent edits on this phone.
+        // Remember their owner so they can never be pushed to a different Mac.
+        let owner: Option<String> = tx.query_row(
+            "SELECT value FROM meta WHERE key IN ('server_public_key','asset_owner')
+             ORDER BY key='server_public_key' DESC LIMIT 1", [], |r| r.get(0),
+        ).optional()?;
+        if owner.as_ref().is_some_and(|key| key != &info.public_key) {
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox)", [], |r| r.get::<_, bool>(0))? {
+                return Err(SyncError::new("store", "unsent edits exist for the previously paired Mac; sync or discard them first"));
             }
+            tx.execute_batch("DELETE FROM assets WHERE source='synced'; DELETE FROM conflicts; DELETE FROM meta WHERE key='cursor';")?;
         }
         for (k, v) in [
+            ("asset_owner", &info.public_key),
             ("server_public_key", &info.public_key),
             ("server_id", &info.server_id),
             ("server_name", &info.server_name),
             ("server_address", &info.address),
         ] {
-            Self::set_meta(&self.conn, k, v)?;
+            Self::set_meta(&tx, k, v)?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -402,7 +419,10 @@ impl ClientStore {
 
     /// Forget the paired Mac (keeps previews and edits; unsent edits stay in the outbox).
     pub fn forget_server(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM meta WHERE key IN ('server_public_key','server_id','server_name','server_address')", [])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("INSERT OR REPLACE INTO meta(key,value) SELECT 'asset_owner',value FROM meta WHERE key='server_public_key'", [])?;
+        tx.execute("DELETE FROM meta WHERE key IN ('server_public_key','server_id','server_name','server_address')", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -763,7 +783,7 @@ impl ClientStore {
     /// Conflicts (open and resolving).
     pub fn conflicts(&self) -> Result<Vec<LocalConflict>> {
         let mut st = self.conn.prepare(
-            "SELECT conflict_id, asset_id, field, server_value, incoming_value, server_origin, state FROM conflicts WHERE state!='resolved' ORDER BY conflict_id",
+            "SELECT conflict_id, asset_id, field, server_value, incoming_value, server_origin, state, server_revision FROM conflicts WHERE state!='resolved' ORDER BY conflict_id",
         )?;
         let rows = st.query_map([], |r| {
             Ok(LocalConflict {
@@ -773,6 +793,7 @@ impl ClientStore {
                 mac_value: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
                 device_value: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
                 mac_origin: r.get(5)?,
+                mac_revision: r.get(7)?,
                 state: r.get(6)?,
             })
         })?;
@@ -783,42 +804,36 @@ impl ClientStore {
     /// explicit resolution; `false` adopts the Mac's value. Queued in the outbox like any
     /// edit, so it works offline.
     pub fn resolve_conflict(&mut self, conflict_id: i64, keep_device: bool) -> Result<()> {
-        let c = self
-            .conflicts()?
-            .into_iter()
-            .find(|c| c.conflict_id == conflict_id && c.state == "open")
-            .ok_or_else(|| SyncError::new("store", format!("no open conflict {conflict_id}")))?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (local_json, base, r, cl, pf): (String, i64, i64, i64, i64) = tx.query_row(
-            "SELECT local_params, server_revision, local_rating, local_color_label, local_pick_flag FROM assets WHERE asset_id=?1",
-            [&c.asset_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )?;
+        let (asset, name, mac, local_json, base, r, cl, pf): (String, String, String, String, i64, i64, i64, i64) = tx.query_row(
+            "SELECT c.asset_id, c.field, c.server_value, a.local_params, a.server_revision, a.local_rating, a.local_color_label, a.local_pick_flag
+             FROM conflicts c JOIN assets a USING(asset_id) WHERE c.conflict_id=?1 AND c.state='open'",
+            [conflict_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        ).optional()?.ok_or_else(|| SyncError::new("store", format!("no open conflict {conflict_id}")))?;
+        let mac_value: Value = serde_json::from_str(&mac).map_err(|e| SyncError::new("store", e.to_string()))?;
         let mut changes = BTreeMap::new();
-        if let Some(field) = Field::parse(&c.field) {
+        if let Some(field) = Field::parse(&name) {
             let mut local = params_of(&local_json);
             if keep_device {
-                changes.insert(c.field.clone(), c.device_value.clone());
-                local.set_field(field, &c.device_value).ok();
+                changes.insert(name.clone(), local.get_field(field));
             } else {
-                local.set_field(field, &c.mac_value).ok();
+                local.set_field(field, &mac_value).map_err(|e| SyncError::new("store", e.to_string()))?;
             }
-            tx.execute("UPDATE assets SET local_params=?2 WHERE asset_id=?1", params![c.asset_id, local.to_json()])?;
-        } else if let Some(cfield) = CullingField::parse(&c.field) {
+            tx.execute("UPDATE assets SET local_params=?2 WHERE asset_id=?1", params![asset, local.to_json()])?;
+        } else if let Some(cfield) = CullingField::parse(&name) {
             let mut local_c = CullingState {
                 rating: r.clamp(0, 5) as u8,
                 color_label: cl.clamp(0, 5) as u8,
                 pick_flag: pf.clamp(-1, 1) as i8,
             };
             if keep_device {
-                changes.insert(c.field.clone(), c.device_value.clone());
-                local_c.set_field(cfield, &c.device_value).ok();
+                changes.insert(name.clone(), local_c.get_field(cfield));
             } else {
-                local_c.set_field(cfield, &c.mac_value).ok();
+                local_c.set_field(cfield, &mac_value).map_err(|e| SyncError::new("store", e.to_string()))?;
             }
             tx.execute(
                 "UPDATE assets SET local_rating=?2, local_color_label=?3, local_pick_flag=?4 WHERE asset_id=?1",
-                params![c.asset_id, local_c.rating as i64, local_c.color_label as i64, local_c.pick_flag as i64],
+                params![asset, local_c.rating as i64, local_c.color_label as i64, local_c.pick_flag as i64],
             )?;
         } else {
             return Err(SyncError::new("store", "bad field"));
@@ -826,7 +841,7 @@ impl ClientStore {
         tx.execute("UPDATE conflicts SET state='resolving' WHERE conflict_id=?1", [conflict_id])?;
         tx.execute(
             "INSERT INTO outbox(op_id, asset_id, base_revision, changes, resolves, device_time) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![random_id(), c.asset_id, base, serde_json::to_string(&changes).unwrap(), format!("[{conflict_id}]"), now()],
+            params![random_id(), asset, base, serde_json::to_string(&changes).unwrap(), format!("[{conflict_id}]"), now()],
         )?;
         tx.commit()?;
         Ok(())
@@ -892,15 +907,24 @@ impl ClientStore {
             tx.execute("UPDATE conflicts SET state='resolved' WHERE conflict_id=?1", [c.conflict_id])?;
         } else {
             tx.execute(
-                "INSERT OR IGNORE INTO conflicts(conflict_id, asset_id, field, server_value, incoming_value, server_origin, state)
-                 VALUES (?1,?2,?3,?4,?5,?6,'open')",
-                params![c.conflict_id, c.asset_id, c.field, c.server_value.to_string(), c.incoming_value.to_string(), c.server_origin],
+                "INSERT INTO conflicts(conflict_id, asset_id, field, server_value, incoming_value, server_origin, state, server_revision)
+                 VALUES (?1,?2,?3,?4,?5,?6,'open',?7)
+                 ON CONFLICT(conflict_id) DO UPDATE SET server_value=excluded.server_value,
+                   server_origin=excluded.server_origin, server_revision=excluded.server_revision
+                 WHERE conflicts.state!='resolved' AND excluded.server_revision >= conflicts.server_revision",
+                params![c.conflict_id, c.asset_id, c.field, c.server_value.to_string(), c.incoming_value.to_string(), c.server_origin, c.server_revision],
             )?;
         }
         Ok(())
     }
 
     fn apply_record(tx: &Connection, a: &AssetRecord) -> Result<()> {
+        if a.asset_id.len() != 32 || !a.asset_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SyncError::new(
+                "protocol",
+                format!("invalid asset id {:?} from the Mac", a.asset_id),
+            ));
+        }
         let existing: Option<(String, i64)> = tx
             .query_row("SELECT preview_hash, server_revision FROM assets WHERE asset_id=?1", [&a.asset_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
@@ -937,7 +961,10 @@ impl ClientStore {
                         params![a.asset_id, a.revision, a.params, c.rating as i64, c.color_label as i64, c.pick_flag as i64],
                     )?;
                 }
-                Self::rebase_local(tx, &a.asset_id)?;
+                // An unshare can follow a rejected push in this very session.
+                if a.shared {
+                    Self::rebase_local(tx, &a.asset_id)?;
+                }
             }
         }
         Ok(())
@@ -945,9 +972,18 @@ impl ClientStore {
 
     fn apply_result(&mut self, r: &OpResult, report: &mut SyncReport) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let asset: Option<String> = tx.query_row("SELECT asset_id FROM outbox WHERE op_id=?1", [&r.op_id], |row| row.get(0)).optional()?;
-        tx.execute("DELETE FROM outbox WHERE op_id=?1", [&r.op_id])?;
-        if let Some(asset) = asset {
+        let op: Option<(String, String)> = tx.query_row(
+            "DELETE FROM outbox WHERE op_id=?1 RETURNING asset_id, resolves",
+            [&r.op_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        if let Some((asset, resolves)) = op {
+            // Acknowledge only this operation's choices. A rejected choice is
+            // still unresolved and must be available for another decision.
+            tx.execute(
+                "UPDATE conflicts SET state=?3 WHERE asset_id=?1 AND state='resolving'
+                 AND conflict_id IN (SELECT value FROM json_each(?2))",
+                params![asset, resolves, if r.status == "rejected" { "open" } else { "resolved" }],
+            )?;
             if r.status != "rejected" {
                 let rev: i64 = tx.query_row("SELECT server_revision FROM assets WHERE asset_id=?1", [&asset], |row| row.get(0))?;
                 if r.revision >= rev {
@@ -967,13 +1003,12 @@ impl ClientStore {
             for c in &r.conflicts {
                 Self::store_conflict(&tx, c)?;
             }
-            // Resolving conflicts whose op is now acknowledged are done.
-            tx.execute(
-                "UPDATE conflicts SET state='resolved' WHERE state='resolving' AND asset_id=?1 AND conflict_id NOT IN
-                   (SELECT value FROM outbox, json_each(outbox.resolves) WHERE outbox.asset_id=?1)",
-                [&asset],
-            )?;
-            Self::rebase_local(&tx, &asset)?;
+            if r.status != "rejected" {
+                // Only adopt the server state when the op actually applied. A rejected op
+                // (for example, the Mac unshared the photo) must not silently erase the
+                // local edit; the report carries the rejection for the UI to show.
+                Self::rebase_local(&tx, &asset)?;
+            }
         }
         tx.commit()?;
         report.pushed += 1;
@@ -1026,7 +1061,7 @@ pub struct PairingSession {
     ch: Channel,
     sas: String,
     address: String,
-    already: Option<ServerInfo>,
+    request_id: i64,
 }
 
 impl PairingSession {
@@ -1037,33 +1072,24 @@ impl PairingSession {
         // Long read timeout: the Mac holds this connection open until its owner decides.
         stream.set_read_timeout(Some(Duration::from_secs(330))).ok();
         let mut ch = Channel::connect(stream, me)?;
-        let server_key = ch.remote_static().to_vec();
         match hello(&mut ch, device_name)? {
-            Response::Welcome { server_id, server_name, .. } => {
-                let info = ServerInfo {
-                    server_id,
-                    server_name,
-                    fingerprint: crate::channel::fingerprint(&server_key),
-                    public_key: hex(&server_key),
-                    address: addr.into(),
-                };
-                let sas = ch.sas().to_string();
-                Ok(PairingSession { ch, sas, address: addr.into(), already: Some(info) })
-            }
-            Response::NeedsPairing { .. } => {
-                send(&mut ch, &Request::PairRequest { device_name: device_name.into() })?;
-                match recv(&mut ch)? {
-                    Response::PairPending { sas } => {
-                        if sas != ch.sas() {
-                            return Err(SyncError::new("protocol", "Mac reported a different code than this handshake produced"));
-                        }
-                        Ok(PairingSession { ch, sas, address: addr.into(), already: None })
-                    }
-                    other => Err(SyncError::new("protocol", format!("unexpected pairing reply {other:?}"))),
-                }
-            }
-            other => Err(SyncError::new("protocol", format!("unexpected reply {other:?}"))),
+            // Welcome authenticates us to the Mac. It cannot authorise a new pin on the phone.
+            Response::Welcome { .. } | Response::NeedsPairing { .. } => {}
+            other => return Err(SyncError::new("protocol", format!("unexpected reply {other:?}"))),
         }
+        send(&mut ch, &Request::PairRequest { device_name: device_name.into() })?;
+        match recv(&mut ch)? {
+            Response::PairPending { request_id, sas } if request_id > 0 && sas == ch.sas() => {
+                Ok(PairingSession { ch, sas, address: addr.into(), request_id })
+            }
+            Response::Error { code, message } => Err(SyncError::new(&code, message)),
+            _ => Err(SyncError::new("protocol", "expected a pairing request ID and matching handshake code")),
+        }
+    }
+
+    /// Request identifier shown alongside the code.
+    pub fn request_id(&self) -> i64 {
+        self.request_id
     }
 
     /// The six-digit code the owner types on the Mac.
@@ -1071,17 +1097,8 @@ impl PairingSession {
         &self.sas
     }
 
-    /// True when this device was already authorised (no code needed).
-    pub fn already_paired(&self) -> bool {
-        self.already.is_some()
-    }
-
     /// Wait for the Mac owner's decision (up to the Mac's pairing timeout).
     pub fn wait(mut self) -> Result<ServerInfo> {
-        if let Some(info) = self.already.take() {
-            let _ = send(&mut self.ch, &Request::Bye);
-            return Ok(info);
-        }
         let key = self.ch.remote_static().to_vec();
         match recv(&mut self.ch)? {
             Response::PairResult { approved: true, server_id, server_name, .. } => Ok(ServerInfo {
@@ -1113,35 +1130,49 @@ pub fn sync(store: &mut ClientStore, me: &Identity, addr: &str, device_name: &st
     }
     let mut report = SyncReport::default();
     match hello(&mut ch, device_name)? {
-        Response::Welcome { server_name, .. } => report.server_name = server_name,
+        Response::Welcome { server_name, capabilities, .. } => {
+            if let Some(missing) = missing_capability(&capabilities) {
+                return Err(SyncError::new("capability_mismatch", format!("Mac lacks {missing}")));
+            }
+            report.server_name = server_name;
+        }
         Response::NeedsPairing { revoked: true } => return Err(SyncError::new("revoked", "the Mac revoked this iPhone's access; pair again")),
         Response::NeedsPairing { revoked: false } => return Err(SyncError::new("not_paired", "the Mac does not know this iPhone; pair again")),
         other => return Err(SyncError::new("protocol", format!("unexpected reply {other:?}"))),
     }
     store.set_server_address(addr)?;
 
-    // 1. Push the outbox, oldest first, in batches. Attempts are counted *before* sending,
-    //    so a coalescing edit can never rewrite an op that might already be on the Mac.
+    // 1. Push the outbox, oldest first, in batches. Reading the batch and marking the ops
+    //    as attempted happens in one IMMEDIATE transaction: otherwise an edit committed
+    //    between the SELECT and the UPDATE could coalesce into an op that is already on its
+    //    way to the Mac, and the acknowledgement would delete the newer edit.
     loop {
         let batch: Vec<Op> = {
-            let mut st = store.conn.prepare("SELECT op_id, asset_id, base_revision, changes, resolves, device_time FROM outbox ORDER BY seq LIMIT 50")?;
-            let rows = st.query_map([], |r| {
-                Ok(Op {
-                    op_id: r.get(0)?,
-                    asset_id: r.get(1)?,
-                    base_revision: r.get(2)?,
-                    changes: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
-                    resolves: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
-                    device_time_unix: r.get(5)?,
-                })
-            })?;
-            rows.collect::<std::result::Result<_, _>>()?
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let rows: Vec<Op> = {
+                let mut st = tx.prepare("SELECT op_id, asset_id, base_revision, changes, resolves, device_time FROM outbox ORDER BY seq LIMIT 50")?;
+                let rows = st.query_map([], |r| {
+                    Ok(Op {
+                        op_id: r.get(0)?,
+                        asset_id: r.get(1)?,
+                        base_revision: r.get(2)?,
+                        changes: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                        resolves: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                        device_time_unix: r.get(5)?,
+                    })
+                })?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            for op in &rows {
+                tx.execute("UPDATE outbox SET attempts=attempts+1 WHERE op_id=?1", [&op.op_id])?;
+            }
+            tx.commit()?;
+            rows
         };
         if batch.is_empty() {
             break;
-        }
-        for op in &batch {
-            store.conn.execute("UPDATE outbox SET attempts=attempts+1 WHERE op_id=?1", [&op.op_id])?;
         }
         send(&mut ch, &Request::Push { ops: batch.clone() })?;
         match recv(&mut ch)? {

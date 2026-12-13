@@ -38,7 +38,7 @@ public:
     explicit PhotoListModel(QObject *parent = nullptr);
 
     /// Re-read the photo list from the core and (re)load thumbnails.
-    void reload(Core *core, int sort, const LatentPhotoFilter &filter = {});
+    void reload(Core *core, int sort, const LatentPhotoFilter &filter = {}, qint64 collection = 0);
     /// Re-read photos in one Session folder (Capture / Selects / Output / Trash).
     void reloadSessionFolder(Core *core, int folder, int sort);
 

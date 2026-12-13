@@ -8,6 +8,7 @@
 #include <QByteArray>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QFileInfo>
 #include <QMessageBox>
 #include <QString>
 

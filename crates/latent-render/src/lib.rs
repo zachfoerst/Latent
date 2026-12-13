@@ -54,7 +54,7 @@ pub enum RenderMode {
     /// CPU-only rendering (baseline, always available).
     #[default]
     Cpu,
-    /// GPU-accelerated rendering with CPU fallback.
+    /// GPU rendering. Returns an error if unavailable.
     Gpu,
 }
 
@@ -125,6 +125,8 @@ impl Timings {
 /// being able to say where it came from.
 #[derive(Clone, Debug)]
 pub struct RenderReport {
+    /// Backend that performed the ACES transform.
+    pub backend: RenderMode,
     /// The file that was rendered.
     pub path: PathBuf,
     /// Camera and EXIF facts read from the file.
@@ -181,6 +183,7 @@ impl RenderReport {
              EXIF: ISO {iso} | {shutter}s | f/{ap} | {fl}mm\n\
              provenance: {prov}\n\
              {decode}\n\
+             backend: {backend:?}\n\
              working space: {ws} ({wsv})\n\
              scene-linear range before tone map: [{lo:.6}, {hi:.6}]\n\
              {dt}: reference_white {rw:.6} ({rwsrc})\n\
@@ -190,6 +193,7 @@ impl RenderReport {
              {intent_note}\n\
              output: {ow}x{oh}\n\
              timings: {timings}\n",
+            backend = self.backend,
             path = self.path.display(),
             cam = self.metadata.camera(),
             w = self.metadata.width,
@@ -542,23 +546,9 @@ pub fn render_working(
     let t = Instant::now();
     
     let output = match options.mode {
-        RenderMode::Gpu => {
-            // Try GPU rendering, fall back to CPU on failure
-            match try_gpu_render(&working.image, display, &params, options.exposure_mode, options.intent, options.precision) {
-                Ok(out) => out,
-                Err(_) => {
-                    // Fall back to CPU
-                    render_scene_with_edits(
-                        &working.image,
-                        display,
-                        &params,
-                        options.exposure_mode,
-                        options.intent,
-                        options.precision,
-                    )?
-                }
-            }
-        }
+        RenderMode::Gpu => try_gpu_render(
+            &working.image, display, &params, options.exposure_mode, options.intent, options.precision,
+        )?,
         RenderMode::Cpu => {
             render_scene_with_edits(
                 &working.image,
@@ -579,6 +569,7 @@ pub fn render_working(
     timings.total = timings.sum();
 
     let report = RenderReport {
+        backend: options.mode,
         path: path.to_path_buf(),
         metadata: working.metadata,
         decode: working.decode_report,
@@ -622,6 +613,18 @@ pub fn render_scene_with_edits(
     intent: RenderIntent,
     precision: DisplayPrecision,
 ) -> Result<DisplayOutput> {
+    render_scene_on(image, display, params, exposure_mode, intent, precision, None)
+}
+
+fn render_scene_on(
+    image: &ImageRgbF32,
+    display: &DisplayProfile,
+    params: &EditParams,
+    exposure_mode: ExposureMode,
+    intent: RenderIntent,
+    precision: DisplayPrecision,
+    gpu: Option<&latent_gpu::GpuRenderer>,
+) -> Result<DisplayOutput> {
     let params = params.sanitised();
     let (exposure_stats, reference_white) =
         latent_color::display::resolve_reference_white(image, exposure_mode);
@@ -650,16 +653,21 @@ pub fn render_scene_with_edits(
     let mut out = ImageRgb8::new(out_w, out_h);
     let tone_stats = if out_w == 0 || out_h == 0 {
         ToneStats::default()
+    } else if let Some(renderer) = gpu {
+        latent_color::display::try_render_bands_with(
+            scene, out_w, out_h, display, intent, precision, &mut out,
+            |band| {
+                kernel.process_scene_row(band);
+                renderer.process_unclamped(band, 1.0).map_err(Error::gpu)?;
+                let mut stats = ToneStats::default();
+                DisplayTransform::clamp_display(band, &mut stats);
+                Ok(stats)
+            },
+        )?
     } else {
-        let mut scratch: Vec<f32> = Vec::with_capacity(out_w as usize * 3);
+        let mut scratch = Vec::with_capacity(out_w as usize * 3);
         latent_color::display::render_bands_with(
-            scene,
-            out_w,
-            out_h,
-            display,
-            intent,
-            precision,
-            &mut out,
+            scene, out_w, out_h, display, intent, precision, &mut out,
             |row| kernel.process_row(row, &mut scratch),
         )?
     };

@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS pairing_requests (
     created_at INTEGER NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('pending','approved','denied','expired'))
 );
+CREATE INDEX IF NOT EXISTS pairing_created ON pairing_requests(created_at);
 CREATE TABLE IF NOT EXISTS assets (
     asset_id TEXT PRIMARY KEY,
     shared INTEGER NOT NULL,
@@ -138,6 +139,7 @@ CREATE TABLE IF NOT EXISTS conflicts (
     resolution TEXT,
     change_seq INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS open_conflict_fields ON conflicts(asset_id,field) WHERE state='open';
 "#;
 
 /// A device row.
@@ -290,6 +292,7 @@ fn jv(s: &str) -> Value {
 impl ServerStore {
     /// Open or create.
     pub fn open(path: &Path) -> Result<ServerStore> {
+        crate::private::prepare(path).map_err(|e| StoreError::Invalid(e.to_string()))?;
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -301,6 +304,23 @@ impl ServerStore {
         migrate_session_columns(&conn)?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('schema','latent-sync-server/1')", [])?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('change_seq','0')", [])?;
+        // Repair snapshots written before commit_revision refreshed open conflicts.
+        // Pull always includes open conflicts, even when the cursor is up to date.
+        if !conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='conflict_refresh_v1')", [], |r| r.get::<_, bool>(0))? {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "UPDATE conflicts AS c SET server_revision=f.revision, server_origin=f.origin,
+                   server_value=CASE f.field WHEN 'culling.rating' THEN CAST(a.rating AS TEXT)
+                   WHEN 'culling.color_label' THEN CAST(a.color_label AS TEXT) WHEN 'culling.pick_flag' THEN CAST(a.pick_flag AS TEXT)
+                   ELSE a.params -> ('$.' || f.field) END, change_seq=a.change_seq
+                 FROM field_versions AS f JOIN assets AS a ON a.asset_id=f.asset_id
+                 WHERE c.asset_id=f.asset_id AND c.field=f.field AND c.state='open'
+                   AND c.server_revision < f.revision;
+                 INSERT OR IGNORE INTO meta(key,value) VALUES ('conflict_refresh_v1','1');"
+            )?;
+            tx.commit()?;
+        }
+        crate::private::secure_files(path).map_err(|e| StoreError::Invalid(e.to_string()))?;
         Ok(ServerStore { conn })
     }
 
@@ -403,17 +423,26 @@ impl ServerStore {
 
     /// Record a pairing request; returns its id.
     pub fn create_pairing_request(&self, public_hex: &str, device_id: &str, name: &str, sas: &str) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO pairing_requests(public_key, device_id, device_name, sas, created_at, state) VALUES (?1,?2,?3,?4,?5,'pending')",
-            params![public_hex, device_id, name, sas, now_unix()],
+        // One write statement serialises admission across all connection threads.
+        // Count recently denied/approved attempts too, even when the peer rotates keys.
+        let now = now_unix();
+        let inserted = self.conn.execute(
+            "INSERT INTO pairing_requests(public_key, device_id, device_name, sas, created_at, state)
+             SELECT ?1,?2,?3,?4,?5,'pending'
+             WHERE (SELECT count(*) FROM pairing_requests WHERE state='pending' AND created_at > ?6) < 4
+               AND (SELECT count(*) FROM pairing_requests WHERE created_at > ?5-60) < 12",
+            params![public_hex, device_id, name, sas, now, now - PAIRING_TTL_SECS],
         )?;
+        if inserted == 0 {
+            return Err(StoreError::Invalid("too many pairing requests, try again later".into()));
+        }
         Ok(self.conn.last_insert_rowid())
     }
 
     /// Pending (unexpired) requests.
     pub fn pending_pairings(&self) -> Result<Vec<PairingRequest>> {
         self.conn.execute(
-            "UPDATE pairing_requests SET state='expired' WHERE state='pending' AND created_at < ?1",
+            "UPDATE pairing_requests SET state='expired' WHERE state='pending' AND created_at <= ?1",
             [now_unix() - PAIRING_TTL_SECS],
         )?;
         let mut st = self.conn.prepare("SELECT id, device_id, device_name, state, created_at FROM pairing_requests WHERE state='pending' ORDER BY id")?;
@@ -426,25 +455,21 @@ impl ServerStore {
         Ok(self.conn.query_row("SELECT state FROM pairing_requests WHERE id=?1", [id], |r| r.get(0))?)
     }
 
-    /// Approve the pending request whose short authentication string equals `sas` (the
-    /// code the owner reads off the phone). Authorises the device's key.
-    pub fn approve_by_sas(&mut self, sas: &str) -> Result<PairingRequest> {
-        let sas: String = sas.chars().filter(|c| c.is_ascii_digit()).collect();
-        let pending = self.pending_pairings()?;
+    /// Approve only the unexpired request matching both values shown on the phone.
+    pub fn approve(&mut self, id: i64, sas: &str) -> Result<PairingRequest> {
+        if sas.len() != 6 || !sas.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(StoreError::Invalid("expected a six-digit code".into()));
+        }
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(i64, String, String, String)> = tx
+        let (key, device_id, name, created_at): (String, String, String, i64) = tx
             .query_row(
-                "SELECT id, public_key, device_id, device_name FROM pairing_requests WHERE state='pending' AND sas=?1",
-                [&sas],
+                "SELECT public_key, device_id, device_name, created_at FROM pairing_requests
+                 WHERE id=?1 AND state='pending' AND sas=?2 AND created_at > ?3",
+                params![id, sas, now_unix() - PAIRING_TTL_SECS],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .optional()?;
-        let Some((id, key, device_id, name)) = row else {
-            return Err(StoreError::Invalid(format!(
-                "no pending pairing request shows code {sas} ({} pending). Check the code on the iPhone.",
-                pending.len()
-            )));
-        };
+            .optional()?
+            .ok_or_else(|| StoreError::Invalid("no pending request matches that ID and code".into()))?;
         tx.execute("UPDATE pairing_requests SET state='approved' WHERE id=?1", [id])?;
         tx.execute(
             "INSERT INTO devices(device_id, public_key, name, status, paired_at) VALUES (?1,?2,?3,'authorized',?4)
@@ -452,7 +477,7 @@ impl ServerStore {
             params![device_id, key, name, now_unix()],
         )?;
         tx.commit()?;
-        Ok(PairingRequest { id, device_id, device_name: name, state: "approved".into(), created_at: now_unix() })
+        Ok(PairingRequest { id, device_id, device_name: name, state: "approved".into(), created_at })
     }
 
     /// Deny a pending request by id.
@@ -659,17 +684,31 @@ impl ServerStore {
                 "UPDATE assets SET rating=?2, color_label=?3, pick_flag=?4, revision=?5, change_seq=?6 WHERE asset_id=?1",
                 params![asset_id, next.rating as i64, next.color_label as i64, next.pick_flag as i64, new_rev, seq],
             )?;
-            for cf in &changed {
-                tx.execute(
-                    "INSERT INTO field_versions(asset_id, field, revision, origin) VALUES (?1,?2,?3,?4)
-                     ON CONFLICT(asset_id, field) DO UPDATE SET revision=excluded.revision, origin=excluded.origin",
-                    params![asset_id, cf.name(), new_rev, DESKTOP_ORIGIN],
-                )?;
-            }
+            Self::record_culling_versions(&tx, asset_id, &changed, &next, new_rev, DESKTOP_ORIGIN)?;
             new_rev
         };
         tx.commit()?;
         Ok(new_rev)
+    }
+
+    fn record_culling_versions(
+        tx: &Connection, asset_id: &str, fields: &[CullingField], state: &CullingState,
+        revision: i64, origin: &str,
+    ) -> Result<()> {
+        for field in fields {
+            tx.execute(
+                "INSERT INTO field_versions(asset_id, field, revision, origin) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(asset_id, field) DO UPDATE SET revision=excluded.revision, origin=excluded.origin",
+                params![asset_id, field.name(), revision, origin],
+            )?;
+            tx.execute(
+                "UPDATE conflicts SET server_value=?3, server_revision=?4, server_origin=?5,
+                 change_seq=(SELECT change_seq FROM assets WHERE asset_id=?1)
+                 WHERE asset_id=?1 AND field=?2 AND state='open'",
+                params![asset_id, field.name(), state.get_field(*field).to_string(), revision, origin],
+            )?;
+        }
+        Ok(())
     }
 
     /// Apply an edit made on the Mac (authoritative; no conflict check because the Mac edits
@@ -721,6 +760,11 @@ impl ServerStore {
                  ON CONFLICT(asset_id, field) DO UPDATE SET revision=excluded.revision, origin=excluded.origin",
                 params![asset_id, f.name(), new_rev, origin],
             )?;
+            tx.execute(
+                "UPDATE conflicts SET server_value=?3, server_revision=?4, server_origin=?5, change_seq=?6
+                 WHERE asset_id=?1 AND field=?2 AND state='open'",
+                params![asset_id, f.name(), params.get_field(*f).to_string(), new_rev, origin, seq],
+            )?;
         }
         tx.execute(
             "INSERT INTO history(asset_id, revision, params, origin, op_id) VALUES (?1,?2,?3,?4,?5)",
@@ -732,13 +776,34 @@ impl ServerStore {
     /// Apply one device op atomically and idempotently.
     pub fn apply_op(&mut self, device_id: &str, op: &Op) -> Result<OpResult> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(prev) = tx
-            .query_row("SELECT result FROM applied_ops WHERE op_id=?1", [&op.op_id], |r| r.get::<_, String>(0))
+        if let Some((prev, prev_device, prev_asset)) = tx
+            .query_row(
+                "SELECT result, device_id, asset_id FROM applied_ops WHERE op_id=?1",
+                [&op.op_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
             .optional()?
         {
-            let mut res: OpResult = serde_json::from_str(&prev).map_err(|e| StoreError::Invalid(e.to_string()))?;
-            res.duplicate = true;
-            return Ok(res);
+            if prev_device == device_id && prev_asset == op.asset_id {
+                let mut res: OpResult =
+                    serde_json::from_str(&prev).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                res.duplicate = true;
+                return Ok(res);
+            }
+            // An op id must identify one operation from one device on one asset. Reusing it
+            // for another asset/device must never replay the first operation's result.
+            return Ok(OpResult {
+                op_id: op.op_id.clone(),
+                status: "rejected".into(),
+                duplicate: false,
+                revision: 0,
+                params: EditParams::default().to_json(),
+                conflicts: vec![], culling: None,
+                error: Some(format!(
+                    "op id {} was already used by another operation",
+                    op.op_id
+                )),
+            });
         }
         let shared: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM assets WHERE asset_id=?1 AND shared=1)",
@@ -756,9 +821,8 @@ impl ServerStore {
                 duplicate: false,
                 revision: 0,
                 params: EditParams::default().to_json(),
-                conflicts: vec![],
+                conflicts: vec![], culling: None,
                 error: Some(msg),
-                culling: None,
             },
             Err(e) => return Err(e),
             Ok((mut params, rev, mut culling)) => Self::merge(&tx, device_id, op, &mut params, &mut culling, rev)?,
@@ -781,8 +845,38 @@ impl ServerStore {
     ) -> Result<OpResult> {
         let mut applied_edits = vec![];
         let mut applied_culling = vec![];
+        if op.base_revision < 0 || op.base_revision > rev {
+            // A client cannot claim to have seen a future revision; allowing it would make
+            // every field look non-concurrent and silently overwrite the Mac's value.
+            return Ok(OpResult {
+                op_id: op.op_id.clone(),
+                status: "rejected".into(),
+                duplicate: false,
+                revision: rev,
+                params: params.to_json(),
+                conflicts: vec![], culling: None,
+                error: Some(format!(
+                    "invalid base_revision {} (current revision is {rev})",
+                    op.base_revision
+                )),
+            });
+        }
         let mut conflicts = vec![];
         let mut error = None;
+        for id in &op.resolves {
+            let valid: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conflicts WHERE conflict_id=?1 AND asset_id=?2
+                 AND device_id=?3 AND state='open')",
+                params![id, op.asset_id, device_id], |r| r.get(0),
+            )?;
+            if !valid {
+                return Ok(OpResult {
+                    op_id: op.op_id.clone(), status: "rejected".into(), duplicate: false,
+                    revision: rev, params: params.to_json(), conflicts: vec![], culling: None,
+                    error: Some("conflict is closed or belongs to a different asset or device".into()),
+                });
+            }
+        }
         // Conflict resolutions first: the op's changes (if any) express the chosen value.
         for cid in &op.resolves {
             let seq = Self::next_seq(tx)?;
@@ -833,6 +927,7 @@ impl ServerStore {
                         asset_id: op.asset_id.clone(),
                         field: name.clone(),
                         server_value: current,
+                        server_revision: frev,
                         server_origin: origin,
                         incoming_value: incoming,
                         op_id: op.op_id.clone(),
@@ -871,6 +966,7 @@ impl ServerStore {
                         asset_id: op.asset_id.clone(),
                         field: name.clone(),
                         server_value: current,
+                        server_revision: frev,
                         server_origin: origin,
                         incoming_value: incoming,
                         op_id: op.op_id.clone(),
@@ -896,13 +992,7 @@ impl ServerStore {
                     "UPDATE assets SET rating=?2, color_label=?3, pick_flag=?4 WHERE asset_id=?1",
                     params![op.asset_id, culling.rating as i64, culling.color_label as i64, culling.pick_flag as i64],
                 )?;
-                for cf in &applied_culling {
-                    tx.execute(
-                        "INSERT INTO field_versions(asset_id, field, revision, origin) VALUES (?1,?2,?3,?4)
-                         ON CONFLICT(asset_id, field) DO UPDATE SET revision=excluded.revision, origin=excluded.origin",
-                        params![op.asset_id, cf.name(), new_rev, device_id],
-                    )?;
-                }
+                Self::record_culling_versions(tx, &op.asset_id, &applied_culling, culling, new_rev, device_id)?;
             }
             new_rev
         } else {
@@ -912,13 +1002,7 @@ impl ServerStore {
                 "UPDATE assets SET rating=?2, color_label=?3, pick_flag=?4, revision=?5, change_seq=?6 WHERE asset_id=?1",
                 params![op.asset_id, culling.rating as i64, culling.color_label as i64, culling.pick_flag as i64, new_rev, seq],
             )?;
-            for cf in &applied_culling {
-                tx.execute(
-                    "INSERT INTO field_versions(asset_id, field, revision, origin) VALUES (?1,?2,?3,?4)
-                     ON CONFLICT(asset_id, field) DO UPDATE SET revision=excluded.revision, origin=excluded.origin",
-                    params![op.asset_id, cf.name(), new_rev, device_id],
-                )?;
-            }
+            Self::record_culling_versions(tx, &op.asset_id, &applied_culling, culling, new_rev, device_id)?;
             new_rev
         };
         let status = match (!any_applied, conflicts.is_empty()) {
@@ -954,7 +1038,7 @@ impl ServerStore {
     /// Conflicts raised by a device: open ones, plus any resolved after `since`.
     pub fn conflicts_for(&self, device_id: &str, since: i64) -> Result<Vec<ConflictInfo>> {
         let mut st = self.conn.prepare(
-            "SELECT conflict_id, asset_id, field, server_value, server_origin, incoming_value, op_id, state FROM conflicts
+            "SELECT conflict_id, asset_id, field, server_value, server_origin, incoming_value, op_id, state, server_revision FROM conflicts
              WHERE device_id=?1 AND (state='open' OR change_seq > ?2) ORDER BY conflict_id",
         )?;
         let rows = st.query_map(params![device_id, since], Self::conflict_row)?;
@@ -971,13 +1055,14 @@ impl ServerStore {
             incoming_value: jv(&r.get::<_, String>(5)?),
             op_id: r.get(6)?,
             state: r.get(7)?,
+            server_revision: r.get(8)?,
         })
     }
 
     /// All conflicts (for the Mac CLI).
     pub fn all_conflicts(&self, open_only: bool) -> Result<Vec<ConflictInfo>> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT conflict_id, asset_id, field, server_value, server_origin, incoming_value, op_id, state FROM conflicts {} ORDER BY conflict_id",
+            "SELECT conflict_id, asset_id, field, server_value, server_origin, incoming_value, op_id, state, server_revision FROM conflicts {} ORDER BY conflict_id",
             if open_only { "WHERE state='open'" } else { "" }
         ))?;
         let rows = st.query_map([], Self::conflict_row)?;

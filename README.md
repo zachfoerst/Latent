@@ -30,7 +30,7 @@ Everything below is built, tested, and exercised on both synthetic DNG fixtures 
 | Scene-linear working space (`ACEScg` / AP1, D60) | **Real** | Matrices derived from published primaries and pinned against reference constants |
 | ACES 1.3.1 display transform (`RRT.a1.0.3` + `ODT.Academy.RGBmonitor_100nits_dim.a1.0.3`) | **Real** | Validated against 33 independent CTL transcription vectors and published spline knots ([ADR 0007](docs/decisions/0007-aces-display-transform.md)) |
 | Color-managed output via Little CMS 2 to the panel's ICC profile | **Real** | Reads macOS display ICC via AppKit; falls back to built-in sRGB and reports it explicitly |
-| Tile-based GPU rendering via `wgpu` compute shaders (`--gpu`) | **Real (unoptimized)** | 2M-pixel tiles for ACES transform with automatic CPU fallback; see [Performance](#measured-performance) |
+| Tile-based GPU rendering via `wgpu` compute shaders (`--gpu`) | **Real (unoptimized)** | 2M-pixel tiles for ACES transform with explicit GPU error reporting; see [Performance](#measured-performance) |
 | Originals never modified, moved, or renamed | **Real, tested** | [`originals_untouched.rs`](crates/latent-app/tests/originals_untouched.rs) checks hashes, sizes, mtimes, permissions, directory listings, and `chmod 444` files |
 
 ### Desktop App, Catalog & Editing (macOS)
@@ -137,6 +137,53 @@ cargo build --release --workspace
 
 For building the iOS companion app (`LatentCore.xcframework` + XcodeGen), see [`ios/README.md`](ios/README.md).
 
+### Library management
+
+Use **Smart collections** above the grid to save a query, select a saved view, or
+edit its filters and sort order. Choose **All photos** to return to the ordinary
+filter bar. Deleting a collection leaves the matching photos and edits intact.
+
+Normal import skips identical files. **Library → Import Folder Including Duplicates**
+adds each distinct path once. In **Library → Review Duplicates**, select a file
+and click **Set as keeper** to mark the preferred copy for that content hash.
+All copies remain visible with independent edits. **Library → Relink Missing Files**
+checks availability, lists missing originals and verifies the selected replacement
+against the original content hash before updating the catalog.
+
+The CLI emits one JSON value per line for collection lists, matching photos,
+duplicate groups and relink results. Substitute the IDs returned by your catalog.
+
+```sh
+latent import /tmp/photos --allow-duplicates
+latent duplicates
+latent duplicates --keep /tmp/photos/fixture-neutral-ramp.dng
+latent collections create Favorites --filter '{"min_rating":4,"exclude_rejected":true}' --sort rating-desc
+latent collections list
+latent collections update 1 --name Picks --filter '{"pick_flag":1}'
+latent collections show 1
+latent collections delete 1
+latent relink --missing
+latent relink <photo-id> /Volumes/Photos/renamed.dng
+```
+
+`--filter` replaces the saved filter. Omitted options retain the current settings
+on update. Filter fields include `min_rating`, `color_label`, `pick_flag`,
+`exclude_rejected`, `search_text` and `any_keyword` (an array of strings).
+Sort choices are `capture-desc`, `capture-asc`, `name`, `import`, `camera`,
+`rating-desc`, `rating-asc` and `label`.
+
+Opening a catalog upgrades its schema to version 7. Older binaries may refuse
+the upgraded catalog. Rebuild the desktop app and Rust core together for C ABI 4.
+
+To exercise the Qt dialogs with generated DNGs and a temporary catalog on macOS,
+run the following from the repository root.
+
+```sh
+cmake -S desktop -B desktop/build -G Ninja -DLATENT_DESKTOP_TESTS=ON
+cmake --build desktop/build --parallel 1
+ctest --test-dir desktop/build --output-on-failure
+```
+
 ### Test
 
 ```sh
@@ -228,8 +275,8 @@ Latent pairs your Mac and iPhone over the local network with zero cloud involvem
 ./target/release/latent-syncd share <photo>     # or: share-all
 ./target/release/latent-syncd serve
 
-# 2. In a second terminal, approve the 6-digit code displayed on the iPhone
-./target/release/latent-syncd approve <6-digit-code>
+# 2. In a second terminal, approve the request ID and 6-digit code displayed on the iPhone
+./target/release/latent-syncd approve <request-id> <6-digit-code>
 ```
 
 When the iPhone sends a new revision, the Mac Qt app refreshes the active photo automatically, displays the originating device and revision in the Adjustments dock, and uses the synced parameters for full-resolution RAW exports.
@@ -242,7 +289,9 @@ For custom libraries, pass the same catalog path to both Qt and `latent-syncd` (
 
 All numbers below are real measurements on an **Apple M6 (`Mac18,5`), 12 cores, 24 GB unified memory, macOS 27.2.1** (`cargo build --release`, `-O3`, thin LTO).
 
-### Current ACES 1.3.1 Pipeline — Real 44.3 MP Panasonic S1R II `.RW2` (8152×5432)
+The GPU figures predate the colour corrections and have not been remeasured.
+
+### ACES 1.3.1 Pipeline — Real 44.3 MP Panasonic S1R II `.RW2` (8152×5432)
 
 | Backend | `tone + lcms` | Total Render | Peak RSS | Clipped Samples |
 |---|---:|---:|---:|---:|
@@ -298,7 +347,7 @@ crates/
   latent-edit/              Shared `latent-edit/v1` parameter model & portable CPU EditKernel
   latent-gpu/               `wgpu` compute shaders & tile-based GPU pipeline for ACES transform
   latent-render/            Full RAW-to-display pipeline, CPU/GPU dispatch, render reports, timings
-  latent-catalog/           SQLite schema, checksummed migrations (v1–v6), culling & collections
+  latent-catalog/           SQLite schema, checksummed migrations (v1–v7), culling & collections
   latent-app/               Shared application API (import, catalog, render, edit, export, prefs)
   latent-capi/              Narrow versioned C ABI over `latent-app` for the Qt shell
   latent-cli/               `latent` headless driver, exporter, diagnostics, and benchmark CLI

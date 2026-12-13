@@ -14,6 +14,8 @@
  *     are borrowed and stay valid only until that handle is freed.
  *   - `const char *` returned by the core points at memory owned by the handle and is
  *     valid until the next call on that handle, or until the handle is freed.
+ *   - A plain `char *` returned by the core is caller-owned; free it with
+ *     latent_string_free() exactly once.
  *   - Every function is safe to call with a NULL handle; it reports an error rather than
  *     crashing. No Rust panic can cross this boundary.
  */
@@ -29,7 +31,7 @@ extern "C" {
 #endif
 
 /* ABI version. Must match LATENT_ABI_VERSION checked by the shell at startup. */
-#define LATENT_ABI_VERSION 3
+#define LATENT_ABI_VERSION 4
 
 /* Status codes. */
 #define LATENT_OK 0
@@ -115,6 +117,7 @@ typedef struct LatentImportOptions {
     const char *client;
     const char *project;
     const char *session;
+    int32_t allow_duplicates; /* distinct paths only */
 } LatentImportOptions;
 
 typedef struct LatentImportCounts {
@@ -227,15 +230,15 @@ typedef struct LatentPhotoFilter {
     /* Keywords: comma-separated UTF-8 string, or NULL for no keyword filter.
      * A photo matches if it has *any* of the listed keywords (OR). */
     const char *any_keyword_csv;
-    /* Text search: matches against filename, camera model, and keywords.
+    /* Text search: matches against filename, camera make/model, and keywords.
      * Case-insensitive substring match. NULL or empty string means no search. */
     const char *search_text;
 } LatentPhotoFilter;
 
-/* latent-edit/v1 units (ABI 2): exposure in stops -5..+5; temperature, tint, contrast and
- * saturation -100..+100 (temperature = mireds relative to the as-shot balance, + warmer;
- * tint + more magenta; saturation -100 = monochrome). Crop in fractions of the oriented
- * frame; crop_enabled = 0 means the full frame. */
+/* latent-edit/v1 units (ABI 2 and later): exposure in stops -5..+5; temperature, tint,
+ * contrast and saturation -100..+100 (temperature = mireds relative to the as-shot balance,
+ * + warmer; tint + more magenta; saturation -100 = monochrome). Crop in fractions of the
+ * oriented frame; crop_enabled = 0 means the full frame. */
 typedef struct LatentEditState {
     float exposure_stops;
     float temperature;
@@ -306,6 +309,7 @@ typedef struct LatentAvailability {
 int32_t latent_abi_version(void);
 const char *latent_version(void);
 int32_t latent_last_error(char *buf, size_t buf_len);
+void latent_string_free(char *s);
 int32_t latent_default_catalog_path(char *buf, size_t buf_len);
 int32_t latent_default_asset_dir(char *buf, size_t buf_len);
 int32_t latent_default_sessions_root(char *buf, size_t buf_len);
@@ -402,6 +406,7 @@ int32_t latent_collection_list_at(void *list, int32_t index, LatentCollectionSum
 void latent_collection_list_free(void *list);
 char *latent_collection_filter_json(void *handle, int64_t collection_id);
 int64_t latent_library_create_collection(void *handle, const char *name, const char *filter_json, int32_t sort_order);
+int32_t latent_library_update_collection(void *handle, int64_t collection_id, const char *name, const char *filter_json, int32_t sort_order);
 int32_t latent_library_delete_collection(void *handle, int64_t collection_id);
 void *latent_library_collection_photos(void *handle, int64_t collection_id);
 
@@ -409,8 +414,9 @@ void *latent_library_collection_photos(void *handle, int64_t collection_id);
 void *latent_library_find_duplicates(void *handle);
 const char *latent_duplicate_groups_string(void *handle);
 void latent_duplicate_groups_free(void *handle);
+int32_t latent_library_choose_keeper(void *handle, const char *photo_id);
+int32_t latent_library_is_keeper(void *handle, const char *photo_id);
 int32_t latent_library_relink_photo(void *handle, const char *photo_id, const char *new_path);
-
 /* ---- thumbnails (embedded camera previews) ---- */
 void *latent_library_thumbnail(void *handle, const char *photo_id);
 int32_t latent_thumbnail_info(void *thumb, int32_t *width, int32_t *height, char *format_buf,
@@ -445,7 +451,6 @@ int32_t latent_library_as_shot_kelvin(void *handle, const char *photo_id, double
 double latent_kelvin_label(double as_shot_kelvin, double temperature);
 
 /* ---- metadata & XMP sidecars ---- */
-void latent_string_free(char *s);
 char *latent_library_metadata_json(void *handle, const char *photo_id);
 int32_t latent_library_set_descriptive_metadata_json(void *handle, const char *photo_id,
                                                      const char *iptc_json);

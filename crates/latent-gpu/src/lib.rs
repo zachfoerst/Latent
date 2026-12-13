@@ -1,13 +1,7 @@
 //! GPU-accelerated rendering for Latent.
 //!
-//! This crate provides wgpu-based compute shaders for the ACES display transform and
-//! edit pipeline, replacing the CPU-bound per-band processing in `latent-color::display`.
-//!
-//! ## Architecture
-//!
-//! The GPU renderer processes images in tiles to bound memory usage. Each tile is uploaded
-//! to a storage buffer, processed by compute shaders implementing the ACES RRT/ODT and
-//! edit operations, then read back and assembled into the final image.
+//! The host applies edits and sends scene-linear AP1 tiles to wgpu.
+//! Little CMS converts the returned display-linear AP1 to the destination profile.
 //!
 //! ## Pipeline
 //!
@@ -22,7 +16,7 @@
 //!     |  ACES ODT front (c9 spline, cinema scaling, dim-surround, ODT desat)
 //!     v
 //!   display-linear AP1 (f32)
-//!     |  sRGB OETF + 8-bit quantization
+//!     |  counted clamp + Little CMS (host)
 //!     v
 //!   display-referred 8-bit RGB
 //! ```
