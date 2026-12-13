@@ -80,13 +80,16 @@ RGB ICC profiles via Little CMS (leaving the active profile intact on corrupt by
 tests, and `latent-render`'s GPU path now also runs the Little CMS display-profile transform
 so both CPU and GPU renders honour wide-gamut and per-monitor ICC profiles.
 
-### P2-7 Performance preferences and diagnostics panel — partially done (phase 2)
-Shipped: preferences persisted in the catalog (memory budget, thumbnail edge and quality,
-render-thumbnails-on-import) with a CLI (`latent prefs`) and a Settings dialog in the shell;
-cache statistics and clear (`latent cache`, Settings menu); the diagnostics report already
-exists from phase 1 and now includes preferences and cache state. Remaining: the memory budget
-is stored and reported but only enforced once the bounded cache lands (P2-5), and disk-cache
-limits plus background concurrency limits are still missing.
+### P2-7 Performance preferences and diagnostics panel — done
+Shipped: preferences persisted in the catalog (memory budget, disk cache limit, background
+concurrency, thumbnail edge/quality, render-thumbnails-on-import) with CLI (`latent prefs`),
+C ABI v5, and the Qt Settings dialog. The memory budget bounds an in-memory LRU render cache
+(automatic default 2048 MB; best-effort — a single interactive render is never refused). The
+disk cache limit prunes least-recently-accessed preview payloads (schema v8
+`accessed_at_unix`) after import and when prefs change. Background concurrency caps the
+shared gate and is mirrored onto `QThreadPool`. Diagnostics report preferences, preview cache,
+render-cache usage, and concurrency. Covered by `prefs_and_limits` and unit tests in
+`memory_cache` / `concurrency`.
 
 ### P2-8 Import modes beyond add-in-place — done
 Shipped: `ImportMode` now supports `AddInPlace` (default), `Copy`, `Move`, and `Managed`

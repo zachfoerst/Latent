@@ -13,15 +13,18 @@
 #![warn(clippy::all)]
 
 pub mod backup;
+pub mod concurrency;
 pub mod editing;
 pub mod exporting;
 pub mod importing;
+pub mod memory_cache;
 pub mod metadata;
 pub mod prefs;
 pub mod sessions;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use latent_catalog::{Catalog, ImportDecision, ImportLogEntry, PhotoInput, PhotoRecord};
@@ -65,6 +68,13 @@ pub use backup::{
     BackupVerification, HealthReport, RestoreReport, BACKUP_FORMAT_VERSION,
 };
 pub use exporting::ExportReport;
+pub use concurrency::{
+    clamp_concurrency, ConcurrencyLimit, DEFAULT_BACKGROUND_CONCURRENCY,
+    MAX_BACKGROUND_CONCURRENCY, MIN_BACKGROUND_CONCURRENCY,
+};
+pub use memory_cache::{
+    effective_memory_budget_bytes, MemoryCacheStats, AUTOMATIC_MEMORY_BUDGET_MB,
+};
 pub use prefs::Preferences;
 pub use latent_render::{
     camera_count, camera_list, decoder_summary, dng_version_text, libraw_version, DecodeOptions,
@@ -499,6 +509,10 @@ pub struct Library {
     edit_store_path: PathBuf,
     /// Set when opened via [`Library::open_session`].
     session: Option<SessionContext>,
+    /// Bounded in-memory render cache (P2-7 memory budget).
+    render_cache: Mutex<memory_cache::RenderCache>,
+    /// Shared background-task concurrency gate (P2-7).
+    background_limit: Arc<ConcurrencyLimit>,
 }
 
 impl Library {
@@ -551,8 +565,14 @@ impl Library {
             edit_store,
             edit_store_path: edit_store_path.to_path_buf(),
             session: None,
+            render_cache: Mutex::new(memory_cache::RenderCache::new(
+                u64::from(AUTOMATIC_MEMORY_BUDGET_MB) * 1024 * 1024,
+            )),
+            background_limit: ConcurrencyLimit::new(DEFAULT_BACKGROUND_CONCURRENCY),
         };
         lib.import_legacy_edits()?;
+        let prefs = prefs::Preferences::load(&lib)?;
+        lib.apply_resource_limits(&prefs)?;
         Ok(lib)
     }
 
@@ -1293,6 +1313,7 @@ impl Library {
             &jpeg,
             ENGINE_VERSION,
         )?;
+        self.enforce_disk_cache_from_prefs()?;
         Ok(true)
     }
 
@@ -1315,6 +1336,7 @@ impl Library {
             &preview.bytes,
             ENGINE_VERSION,
         )?;
+        self.enforce_disk_cache_from_prefs()?;
         Ok(true)
     }
 
@@ -1354,8 +1376,9 @@ impl Library {
 
     /// Decode a photo through the real pipeline and render it to the display profile.
     ///
-    /// This is the only path that produces a [`PreviewKind::LatentRender`] image, and it
-    /// always reads the original again rather than reusing a cached preview.
+    /// This is the only path that produces a [`PreviewKind::LatentRender`] image. Results are
+    /// retained in the bounded in-memory render cache when the request matches; a cache miss
+    /// always re-reads the original rather than promoting a camera JPEG preview.
     pub fn render(&self, id: &PhotoId, request: &RenderRequest) -> Result<RenderedPhoto> {
         let record = self
             .catalog
@@ -1370,14 +1393,88 @@ impl Library {
 
     /// Render a file that is not necessarily in the catalog. Used by the CLI and by tests.
     pub fn render_path(&self, path: &Path, request: &RenderRequest) -> Result<RenderedPhoto> {
+        let key = memory_cache::render_cache_key(path, request, &self.display);
+        if let Ok(mut cache) = self.render_cache.lock() {
+            if let Some((image, provenance, report)) = cache.get(&key) {
+                return Ok(RenderedPhoto {
+                    image,
+                    provenance,
+                    report,
+                });
+            }
+        }
+
         let mut options = request.to_render_options();
         options.edits = request.edits_override.unwrap_or_default();
         let RenderResult { image, report } = render(path, &self.display, &options)?;
-        Ok(RenderedPhoto {
+        let rendered = RenderedPhoto {
             image,
             provenance: report.provenance,
             report,
-        })
+        };
+        if let Ok(mut cache) = self.render_cache.lock() {
+            cache.insert(
+                key,
+                rendered.image.clone(),
+                rendered.provenance,
+                rendered.report.clone(),
+            );
+        }
+        Ok(rendered)
+    }
+
+    /// Apply memory / disk / concurrency limits from preferences.
+    pub(crate) fn apply_resource_limits(&mut self, prefs: &prefs::Preferences) -> Result<()> {
+        let budget = effective_memory_budget_bytes(prefs);
+        if let Ok(mut cache) = self.render_cache.lock() {
+            cache.set_budget_bytes(budget);
+        }
+        self.background_limit
+            .set_max(prefs.background_concurrency);
+        if let Some(mb) = prefs.disk_cache_limit_mb {
+            self.catalog
+                .enforce_disk_cache_limit(u64::from(mb) * 1024 * 1024)?;
+        }
+        Ok(())
+    }
+
+    fn enforce_disk_cache_from_prefs(&mut self) -> Result<()> {
+        let prefs = prefs::Preferences::load(self)?;
+        if let Some(mb) = prefs.disk_cache_limit_mb {
+            self.catalog
+                .enforce_disk_cache_limit(u64::from(mb) * 1024 * 1024)?;
+        }
+        Ok(())
+    }
+
+    /// Empty the in-memory render cache without touching disk previews.
+    pub fn clear_render_cache(&self) {
+        if let Ok(mut cache) = self.render_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    /// In-memory render cache accounting for diagnostics.
+    pub fn memory_cache_stats(&self) -> MemoryCacheStats {
+        self.render_cache
+            .lock()
+            .map(|c| c.stats())
+            .unwrap_or_default()
+    }
+
+    /// Current background concurrency limit.
+    pub fn background_concurrency(&self) -> u32 {
+        self.background_limit.max()
+    }
+
+    /// Shared background concurrency gate (for CLI/shell workers).
+    pub fn background_limit(&self) -> Arc<ConcurrencyLimit> {
+        Arc::clone(&self.background_limit)
+    }
+
+    /// Run `f` under the background concurrency limit.
+    pub fn with_background_slot<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.background_limit.run(f)
     }
 
     /// Re-check which catalogued originals are currently reachable, and update the catalog.
@@ -1543,6 +1640,7 @@ impl Library {
         let integrity = &health.catalog;
         let prefs = prefs::Preferences::load(self)?;
         let cache = self.catalog.cache_stats()?;
+        let mem = self.memory_cache_stats();
         let (major, minor) = latent_color::lcms_version();
         Ok(format!(
             "Latent {engine}\n\
@@ -1557,6 +1655,8 @@ impl Library {
              schema version: {schema}\n\
              preferences: {prefs}\n\
              preview cache: {cache}\n\
+             render cache: {mem}\n\
+             background concurrency: {bg}\n\
              {integrity}\n\
              {edit_health}\n",
             edit_store = self.edit_store_path.display(),
@@ -1575,6 +1675,8 @@ impl Library {
             schema = integrity.schema_version,
             prefs = prefs.describe(),
             cache = cache.summary(),
+            mem = mem.summary(),
+            bg = self.background_concurrency(),
             integrity = integrity.summary(),
             edit_health = health.edit_store.summary(),
         ))

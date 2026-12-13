@@ -228,6 +228,8 @@ pub struct PreviewRecord {
     pub content_hash: String,
     /// When it was written, in Unix seconds.
     pub created_at_unix: i64,
+    /// Last time the payload was read, in Unix seconds (LRU for disk-cache limits).
+    pub accessed_at_unix: i64,
     /// Engine version that produced it.
     pub engine_version: String,
 }
@@ -1859,6 +1861,7 @@ impl Catalog {
         fs::write(&absolute, bytes)
             .map_err(|e| Error::io(&absolute, format!("cannot write preview payload: {e}")))?;
 
+        let now = now_unix();
         let record = PreviewRecord {
             photo_id: *photo_id,
             kind: kind.to_string(),
@@ -1868,19 +1871,22 @@ impl Catalog {
             relative_path: relative.clone(),
             byte_size: bytes.len() as u64,
             content_hash: hash.as_hex().to_string(),
-            created_at_unix: now_unix(),
+            created_at_unix: now,
+            accessed_at_unix: now,
             engine_version: engine_version.to_string(),
         };
 
         let result = self.conn.execute(
             "INSERT INTO previews (photo_id, kind, format, width, height, relative_path,
-                                    byte_size, content_hash, created_at_unix, engine_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                                    byte_size, content_hash, created_at_unix, accessed_at_unix,
+                                    engine_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(photo_id) DO UPDATE SET
                 kind = excluded.kind, format = excluded.format, width = excluded.width,
                 height = excluded.height, relative_path = excluded.relative_path,
                 byte_size = excluded.byte_size, content_hash = excluded.content_hash,
                 created_at_unix = excluded.created_at_unix,
+                accessed_at_unix = excluded.accessed_at_unix,
                 engine_version = excluded.engine_version",
             params![
                 photo_id.to_hex(),
@@ -1892,6 +1898,7 @@ impl Catalog {
                 record.byte_size as i64,
                 record.content_hash,
                 record.created_at_unix,
+                record.accessed_at_unix,
                 record.engine_version,
             ],
         );
@@ -1908,7 +1915,7 @@ impl Catalog {
             .conn
             .prepare(
                 "SELECT photo_id, kind, format, width, height, relative_path, byte_size,
-                        content_hash, created_at_unix, engine_version
+                        content_hash, created_at_unix, accessed_at_unix, engine_version
                    FROM previews WHERE photo_id = ?1",
             )
             .map_err(map_sqlite)?;
@@ -1923,7 +1930,8 @@ impl Catalog {
                 byte_size: row.get::<_, i64>(6)? as u64,
                 content_hash: row.get(7)?,
                 created_at_unix: row.get(8)?,
-                engine_version: row.get(9)?,
+                accessed_at_unix: row.get(9)?,
+                engine_version: row.get(10)?,
             })
         })
         .optional()
@@ -1933,6 +1941,8 @@ impl Catalog {
     /// Load a preview payload. Returns `Ok(None)` when no row exists, and also when the
     /// row exists but the payload has gone missing from the asset directory — a cache miss
     /// is recoverable by re-extracting, and must not look like a catalog failure.
+    ///
+    /// Successful reads refresh `accessed_at_unix` so disk-cache eviction is LRU.
     pub fn load_preview(&self, photo_id: &PhotoId) -> Result<Option<Vec<u8>>> {
         let Some(record) = self.preview(photo_id)? else {
             return Ok(None);
@@ -1947,11 +1957,76 @@ impl Catalog {
                          the cache is corrupt and should be rebuilt"
                     )));
                 }
+                let _ = self.conn.execute(
+                    "UPDATE previews SET accessed_at_unix = ?1 WHERE photo_id = ?2",
+                    params![now_unix(), photo_id.to_hex()],
+                );
                 Ok(Some(bytes))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(Error::io(&absolute, e)),
         }
+    }
+
+    /// Remove one preview row and its payload. Missing payloads are ignored.
+    pub fn delete_preview(&mut self, photo_id: &PhotoId) -> Result<()> {
+        let rel: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT relative_path FROM previews WHERE photo_id = ?1",
+                params![photo_id.to_hex()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite)?;
+        self.conn
+            .execute(
+                "DELETE FROM previews WHERE photo_id = ?1",
+                params![photo_id.to_hex()],
+            )
+            .map_err(map_sqlite)?;
+        if let Some(rel) = rel {
+            let _ = fs::remove_file(self.asset_dir.join(rel));
+        }
+        Ok(())
+    }
+
+    /// Evict least-recently-accessed preview payloads until the cache is at or under
+    /// `max_bytes`. Returns how many previews were removed. Best-effort: a single payload
+    /// larger than the limit is left in place rather than leaving the cache empty.
+    pub fn enforce_disk_cache_limit(&mut self, max_bytes: u64) -> Result<usize> {
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+        let mut evicted = 0usize;
+        loop {
+            let stats = self.cache_stats()?;
+            if stats.bytes <= max_bytes {
+                break;
+            }
+            if stats.rows <= 1 {
+                // Keep the sole remaining entry even if it alone exceeds the limit.
+                break;
+            }
+            let victim: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT photo_id FROM previews
+                      ORDER BY accessed_at_unix ASC, created_at_unix ASC, photo_id ASC
+                      LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite)?;
+            let Some(id_hex) = victim else {
+                break;
+            };
+            let id = parse_id(id_hex).map_err(map_sqlite)?;
+            self.delete_preview(&id)?;
+            evicted += 1;
+        }
+        Ok(evicted)
     }
 
     /// Number of preview rows.
@@ -3199,6 +3274,9 @@ mod tests {
                      DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; DROP INDEX IF EXISTS photos_pick_flag;
                      ALTER TABLE photos DROP COLUMN rating; ALTER TABLE photos DROP COLUMN color_label; ALTER TABLE photos DROP COLUMN pick_flag;
                      DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; DROP TABLE IF EXISTS collections; DROP TABLE IF EXISTS photo_metadata;
+                     DROP TABLE IF EXISTS duplicate_keepers;
+                     DROP INDEX IF EXISTS previews_accessed_at;
+                     ALTER TABLE previews DROP COLUMN accessed_at_unix;
                      {}
                      INSERT INTO edit_history (photo_id, revision, schema_version, exposure_stops, temperature, tint,
                          contrast, saturation, crop_x, crop_y, crop_width, crop_height, crop_enabled, created_at_unix)
@@ -3297,7 +3375,20 @@ mod tests {
             let hash = ContentHash::from_hex("12".repeat(32));
             c.insert_photo(&input(Path::new("/a.dng"), &hash, &meta("A"))).unwrap();
             c.conn
-                .execute_batch("DROP TABLE edits; DROP TABLE edit_history; DROP TABLE preferences; DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; DROP TABLE IF EXISTS collections; DROP TABLE IF EXISTS photo_metadata; DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; DROP INDEX IF EXISTS photos_pick_flag; ALTER TABLE photos DROP COLUMN rating; ALTER TABLE photos DROP COLUMN color_label; ALTER TABLE photos DROP COLUMN pick_flag; DELETE FROM schema_migrations WHERE version >= 2;")
+                .execute_batch(
+                    "DROP TABLE edits; DROP TABLE edit_history; DROP TABLE preferences; \
+                     DROP TABLE IF EXISTS keywords; DROP TABLE IF EXISTS photo_keywords; \
+                     DROP TABLE IF EXISTS collections; DROP TABLE IF EXISTS photo_metadata; \
+                     DROP TABLE IF EXISTS duplicate_keepers; \
+                     DROP INDEX IF EXISTS photos_rating; DROP INDEX IF EXISTS photos_color_label; \
+                     DROP INDEX IF EXISTS photos_pick_flag; \
+                     ALTER TABLE photos DROP COLUMN rating; \
+                     ALTER TABLE photos DROP COLUMN color_label; \
+                     ALTER TABLE photos DROP COLUMN pick_flag; \
+                     DROP INDEX IF EXISTS previews_accessed_at; \
+                     ALTER TABLE previews DROP COLUMN accessed_at_unix; \
+                     DELETE FROM schema_migrations WHERE version >= 2;",
+                )
                 .unwrap();
         }
         let mut c = Catalog::open(&db, &assets).unwrap();

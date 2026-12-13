@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* ABI version. Must match LATENT_ABI_VERSION checked by the shell at startup. */
-#define LATENT_ABI_VERSION 4
+#define LATENT_ABI_VERSION 5
 
 /* Status codes. */
 #define LATENT_OK 0
@@ -291,6 +291,8 @@ typedef struct LatentPreferences {
     int32_t thumbnail_max_edge;
     int32_t thumbnail_quality;
     int32_t render_thumbnails_on_import;
+    int32_t disk_cache_limit_mb;   /* 0 = unlimited */
+    int32_t background_concurrency; /* 1–32 */
 } LatentPreferences;
 
 typedef struct LatentCacheStats {

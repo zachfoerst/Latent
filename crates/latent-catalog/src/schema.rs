@@ -16,7 +16,7 @@
 use latent_core::error::{Error, Result};
 
 /// Schema version this build of Latent writes.
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 /// One schema migration.
 pub struct Migration {
@@ -172,10 +172,12 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     Migration {
         version: 7,
         description: "non-destructive duplicate keeper choices",
-        sql: "CREATE TABLE IF NOT EXISTS duplicate_keepers (
-            content_hash TEXT PRIMARY KEY,
-            photo_id TEXT NOT NULL UNIQUE REFERENCES photos(photo_id) ON DELETE CASCADE
-        );",
+        sql: MIGRATION_7_SQL,
+    },
+    Migration {
+        version: 8,
+        description: "preview cache LRU access time for disk-cache limit eviction (P2-7)",
+        sql: MIGRATION_8_SQL,
     },
 ];
 
@@ -344,6 +346,21 @@ CREATE INDEX IF NOT EXISTS photo_metadata_copyright ON photo_metadata(copyright)
 CREATE INDEX IF NOT EXISTS photo_metadata_city ON photo_metadata(city);
 CREATE INDEX IF NOT EXISTS photo_metadata_country ON photo_metadata(country);
 CREATE INDEX IF NOT EXISTS photo_metadata_gps ON photo_metadata(gps_latitude, gps_longitude);
+"#;
+
+/// Non-destructive duplicate keeper choices (which photo to keep for a content hash).
+pub static MIGRATION_7_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS duplicate_keepers (
+    content_hash TEXT PRIMARY KEY,
+    photo_id TEXT NOT NULL UNIQUE REFERENCES photos(photo_id) ON DELETE CASCADE
+);
+"#;
+
+/// P2-7: track last preview access so disk-cache limits can evict LRU payloads.
+pub static MIGRATION_8_SQL: &str = r#"
+ALTER TABLE previews ADD COLUMN accessed_at_unix INTEGER NOT NULL DEFAULT 0;
+UPDATE previews SET accessed_at_unix = created_at_unix WHERE accessed_at_unix = 0;
+CREATE INDEX IF NOT EXISTS previews_accessed_at ON previews(accessed_at_unix);
 "#;
 
 /// Phase 2: non-destructive edit state, its history, and performance preferences.

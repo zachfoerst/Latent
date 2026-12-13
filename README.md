@@ -255,7 +255,7 @@ The `latent` binary exercises the exact same `latent-app` API as the desktop she
 ./target/release/latent export <id|file> -o out.tif --tiff-bits 16
 
 # Preferences, cache, and catalog diagnostics
-./target/release/latent prefs --memory-budget 2048 --thumb-edge 320
+./target/release/latent prefs --memory-budget 2048 --disk-cache-limit 4096 --background-concurrency 2 --thumb-edge 320
 ./target/release/latent cache stats|clear
 ./target/release/latent list
 ./target/release/latent failures
@@ -322,14 +322,13 @@ The initial float32 full-frame Little CMS pass measured **3.65 s total / 2.30 Gi
 
 ## Known Limitations
 
-1. **GPU rendering is functional but not yet faster than CPU.** `latent-gpu` runs the ACES 1.3.1 transform in 2M-pixel tiles via `wgpu`, while `EditKernel` remains on the CPU and memory-budget cache enforcement is still pending.
+1. **GPU rendering is functional but not yet faster than CPU.** `latent-gpu` runs the ACES 1.3.1 transform in 2M-pixel tiles via `wgpu`, while `EditKernel` remains on the CPU. Memory/disk cache limits and background concurrency are enforced (`P2-7`); further GPU speedups are still open.
 2. **Export targets sRGB only.** The display transform can target wider gamuts, but `latent export` and the desktop Export menu currently offer sRGB only (16-bit TIFF zero-extends 8-bit display-encoded values and states so in its report).
-3. **Display profile is read once at startup (main screen).** Moving the desktop window to another monitor does not yet re-read that panel's ICC profile (`P2-6`).
-4. **Render intent has no visible effect on matrix/TRC profiles.** Little CMS resolves relative colorimetric, perceptual, and absolute colorimetric identically for matrix/shaper profiles; `RenderReport` states this explicitly rather than implying a change took effect.
-5. **Import validates headers only by default.** Files truncated after their IFD are catalogued and fail on first render unless imported with `--verify` (or via the desktop Import dialog).
-6. **Basic editing controls only.** Exposure, white balance, contrast, saturation, and crop are implemented; looks, curves, HSL, local adjustments, and lens corrections remain on the backlog (`P4`–`P5`).
-7. **Mobile & sync gaps for 0.1.** Physical iPhone + 16 GB Mac acceptance testing (`P3-4`), Qt UI for pairing approval and conflict management (`P3-5`), iPhone Kelvin labels (`P3-6`), smaller lossy smart previews (`P3-7`), and phone undo/redo (`P3-11`) are still open.
-8. **Synthetic fixtures do not prove camera model coverage.** They validate the decode and color pipeline, not proprietary maker notes or compressed sensor layouts. Run `latent capabilities --cameras` to inspect what the linked LibRaw build supports, and test with real camera RAWs.
+3. **Render intent has no visible effect on matrix/TRC profiles.** Little CMS resolves relative colorimetric, perceptual, and absolute colorimetric identically for matrix/shaper profiles; `RenderReport` states this explicitly rather than implying a change took effect.
+4. **Import validates headers only by default.** Files truncated after their IFD are catalogued and fail on first render unless imported with `--verify` (or via the desktop Import dialog).
+5. **Basic editing controls only.** Exposure, white balance, contrast, saturation, and crop are implemented; looks, curves, HSL, local adjustments, and lens corrections remain on the backlog (`P4`–`P5`).
+6. **Mobile & sync gaps for 0.1.** Physical iPhone + 16 GB Mac acceptance testing (`P3-4`), Qt UI for pairing approval and conflict management (`P3-5`), iPhone Kelvin labels (`P3-6`), smaller lossy smart previews (`P3-7`), and phone undo/redo (`P3-11`) are still open.
+7. **Synthetic fixtures do not prove camera model coverage.** They validate the decode and color pipeline, not proprietary maker notes or compressed sensor layouts. Run `latent capabilities --cameras` to inspect what the linked LibRaw build supports, and test with real camera RAWs.
 
 ---
 
@@ -409,8 +408,7 @@ tools/
 
 Tracked in [`docs/BACKLOG.md`](docs/BACKLOG.md):
 
-1. **GPU & cache optimization (`P2-5` / `P2-7` follow-up)** — Move `EditKernel` into WGSL shaders, cut tile transfer overhead, and enforce bounded memory/disk caches.
+1. **GPU optimization (`P2-5` follow-up)** — Move `EditKernel` into WGSL shaders and cut tile transfer overhead.
 2. **Wide-gamut export profiles (`P2-3` remainder)** — Expose Adobe RGB, Display P3, and ProPhoto RGB output profiles in `latent export` and the desktop Export menu.
-3. **Per-monitor display profiles (`P2-6`)** — Re-read the active display's ICC profile when the desktop window moves between monitors.
-4. **Physical hardware acceptance & Qt sync UI (`P3-4` / `P3-5`)** — Complete the 7-step acceptance walkthrough on a physical iPhone + 16 GB Mac and surface pairing/conflict controls in Qt.
-5. **Quality & workflow (`P4`)** — Demosaic benchmarking, calibrated camera profiles, Neutral/Standard/Portrait/Vivid looks, highlights/shadows, curves, HSL, and LUT/preset support.
+3. **Physical hardware acceptance & Qt sync UI (`P3-4` / `P3-5`)** — Complete the 7-step acceptance walkthrough on a physical iPhone + 16 GB Mac and surface pairing/conflict controls in Qt.
+4. **Quality & workflow (`P4`)** — Demosaic benchmarking, calibrated camera profiles, Neutral/Standard/Portrait/Vivid looks, highlights/shadows, curves, HSL, and LUT/preset support.

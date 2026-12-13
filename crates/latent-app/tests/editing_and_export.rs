@@ -612,6 +612,8 @@ fn preferences_round_trip_and_cache_accounting_works() {
         thumbnail_max_edge: 512,
         thumbnail_quality: 70,
         render_thumbnails_on_import: false,
+        disk_cache_limit_mb: Some(256),
+        background_concurrency: 4,
     };
     t.library.set_preferences(&prefs).unwrap();
     assert_eq!(t.library.preferences().unwrap(), prefs);

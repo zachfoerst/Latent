@@ -43,7 +43,7 @@ use latent_core::PhotoId;
 
 /// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
 /// against a core whose version does not match.
-pub const ABI_VERSION: i32 = 4;
+pub const ABI_VERSION: i32 = 5;
 
 /// Success.
 pub const LATENT_OK: i32 = 0;
@@ -3533,6 +3533,10 @@ pub struct LatentPreferences {
     pub thumbnail_quality: i32,
     /// Generate render thumbnails at import for files with no embedded preview.
     pub render_thumbnails_on_import: i32,
+    /// Disk preview-cache limit in MB; 0 means unlimited.
+    pub disk_cache_limit_mb: i32,
+    /// Maximum concurrent background tasks (1–32).
+    pub background_concurrency: i32,
 }
 
 /// Cache accounting.
@@ -3553,6 +3557,8 @@ fn prefs_to_c(p: &latent_app::Preferences) -> LatentPreferences {
         thumbnail_max_edge: p.thumbnail_max_edge as i32,
         thumbnail_quality: i32::from(p.thumbnail_quality),
         render_thumbnails_on_import: i32::from(p.render_thumbnails_on_import),
+        disk_cache_limit_mb: p.disk_cache_limit_mb.map(|v| v as i32).unwrap_or(0),
+        background_concurrency: p.background_concurrency as i32,
     }
 }
 
@@ -3597,6 +3603,14 @@ pub unsafe extern "C" fn latent_library_set_preferences(
             thumbnail_max_edge: c.thumbnail_max_edge.max(64) as u32,
             thumbnail_quality: c.thumbnail_quality.clamp(1, 100) as u8,
             render_thumbnails_on_import: c.render_thumbnails_on_import != 0,
+            disk_cache_limit_mb: if c.disk_cache_limit_mb > 0 {
+                Some(c.disk_cache_limit_mb as u32)
+            } else {
+                None
+            },
+            background_concurrency: latent_app::clamp_concurrency(
+                c.background_concurrency.max(0) as u32,
+            ),
         };
         lib.set_preferences(&p).map_err(|e| e.to_string())
     }) {

@@ -37,6 +37,7 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTableWidget>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -71,6 +72,7 @@ MainWindow::MainWindow(const QString &catalogPath, const QString &assetDir,
         showFatal(QStringLiteral("Could not open the Latent catalog"), error);
         return;
     }
+    applyThreadPoolFromPrefs();
 
     buildUi();
     buildActions();
@@ -721,6 +723,7 @@ bool MainWindow::reopenWithCore(Core &&core, const QString &catalogPath, const Q
     if (m_folderList) {
         m_folderList->setCurrentRow(0);
     }
+    applyThreadPoolFromPrefs();
     updateSessionSidebar();
     reloadGrid();
     return true;
@@ -1690,6 +1693,14 @@ void MainWindow::onPreferences() {
     memory->setSuffix(QStringLiteral(" MB"));
     memory->setSpecialValueText(QStringLiteral("Automatic"));
     memory->setValue(prefs.memory_budget_mb);
+    auto *diskLimit = new QSpinBox(&dialog);
+    diskLimit->setRange(0, 1024 * 1024);
+    diskLimit->setSuffix(QStringLiteral(" MB"));
+    diskLimit->setSpecialValueText(QStringLiteral("Unlimited"));
+    diskLimit->setValue(prefs.disk_cache_limit_mb);
+    auto *concurrency = new QSpinBox(&dialog);
+    concurrency->setRange(1, 32);
+    concurrency->setValue(prefs.background_concurrency > 0 ? prefs.background_concurrency : 2);
     auto *edge = new QSpinBox(&dialog);
     edge->setRange(64, 4096);
     edge->setSuffix(QStringLiteral(" px"));
@@ -1707,7 +1718,9 @@ void MainWindow::onPreferences() {
         QStringLiteral("Automatically write companion .xmp sidecars on metadata/culling edits"),
         &dialog);
     autoXmpCheck->setChecked(autoXmp);
-    form->addRow(QStringLiteral("Decode memory budget:"), memory);
+    form->addRow(QStringLiteral("Render memory budget:"), memory);
+    form->addRow(QStringLiteral("Disk preview cache limit:"), diskLimit);
+    form->addRow(QStringLiteral("Background concurrency:"), concurrency);
     form->addRow(QStringLiteral("Thumbnail longest edge:"), edge);
     form->addRow(QStringLiteral("Thumbnail JPEG quality:"), quality);
     form->addRow(QString(), renderThumbs);
@@ -1726,6 +1739,8 @@ void MainWindow::onPreferences() {
     next.thumbnail_max_edge = edge->value();
     next.thumbnail_quality = quality->value();
     next.render_thumbnails_on_import = renderThumbs->isChecked() ? 1 : 0;
+    next.disk_cache_limit_mb = diskLimit->value();
+    next.background_concurrency = concurrency->value();
     if (!m_core.setPreferences(next, &error)) {
         QMessageBox::warning(this, QStringLiteral("Preferences"),
                              QStringLiteral("Could not save preferences: %1").arg(error));
@@ -1736,7 +1751,20 @@ void MainWindow::onPreferences() {
                              QStringLiteral("Could not save XMP preference: %1").arg(error));
         return;
     }
+    applyThreadPoolFromPrefs();
     setStatus(QStringLiteral("Preferences saved"));
+}
+
+void MainWindow::applyThreadPoolFromPrefs() {
+    if (!m_core.isValid()) {
+        return;
+    }
+    LatentPreferences prefs{};
+    if (!m_core.preferences(&prefs, nullptr)) {
+        return;
+    }
+    const int n = prefs.background_concurrency > 0 ? prefs.background_concurrency : 2;
+    QThreadPool::globalInstance()->setMaxThreadCount(n);
 }
 
 void MainWindow::onCacheStats() {

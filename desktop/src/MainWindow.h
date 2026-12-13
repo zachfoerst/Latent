@@ -102,6 +102,8 @@ private:
     QString activeDisplaySummary() const;
     void showFatal(const QString &what, const QString &detail);
     void exportCurrent(int formatCode, const QString &filter, const QString &defaultSuffix);
+    /// Mirror the catalog's background_concurrency preference onto QThreadPool.
+    void applyThreadPoolFromPrefs();
 
     Core m_core;
     QString m_catalogPath;

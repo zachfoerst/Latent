@@ -90,7 +90,9 @@ EDIT COMMANDS
 
 SETTINGS COMMANDS
     prefs [show]                 Show or set preferences
-                                 (--memory-budget MB --thumb-edge PX --thumb-quality Q
+                                 (--memory-budget MB --disk-cache-limit MB
+                                  --background-concurrency N
+                                  --thumb-edge PX --thumb-quality Q
                                   --no-thumbs-on-import --auto-xmp --no-auto-xmp)
     cache stats|clear            Report or empty the disposable preview cache
 
@@ -1353,6 +1355,18 @@ fn cmd_prefs(args: &Args) -> Result<(), String> {
     let mut changed = false;
     if let Some(v) = args.flag(&["memory-budget"]) {
         prefs.memory_budget_mb = Some(v.parse().map_err(|_| "--memory-budget expects MB")?);
+        changed = true;
+    }
+    if let Some(v) = args.flag(&["disk-cache-limit"]) {
+        let mb: u32 = v.parse().map_err(|_| "--disk-cache-limit expects MB (0 = unlimited)")?;
+        prefs.disk_cache_limit_mb = if mb == 0 { None } else { Some(mb) };
+        changed = true;
+    }
+    if let Some(v) = args.flag(&["background-concurrency"]) {
+        let n: u32 = v
+            .parse()
+            .map_err(|_| "--background-concurrency expects an integer")?;
+        prefs.background_concurrency = latent_app::clamp_concurrency(n);
         changed = true;
     }
     if let Some(v) = args.flag(&["thumb-edge"]) {
