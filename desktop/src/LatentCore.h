@@ -12,6 +12,7 @@
 
 #include <QByteArray>
 #include <QImage>
+#include <QStringList>
 #include <QPair>
 #include <QString>
 #include <QVector>
@@ -118,8 +119,16 @@ public:
     QString displayProfileLabel() const;
 
     QVector<PhotoEntry> photos(int sort) const;
-    QVector<PhotoEntry> photosFiltered(int sort, const LatentPhotoFilter &filter) const;
-    bool importFolder(const QString &dir, bool verifyDecode, ImportResult *out, QString *error);
+    QVector<PhotoEntry> photosFiltered(int sort, const LatentPhotoFilter &filter, qint64 collection = 0) const;
+    QVector<LatentCollectionSummary> collections(QString *error) const;
+    QByteArray collectionFilter(qint64 id) const;
+    qint64 saveCollection(qint64 id, const QString &name, const QByteArray &filter, int sort);
+    bool deleteCollection(qint64 id);
+    QVector<QStringList> duplicates(QString *error) const;
+    int keeperState(const QString &id) const;
+    bool chooseKeeper(const QString &id);
+    bool relink(const QString &id, const QString &path);
+    bool importFolder(const QString &dir, bool verifyDecode, ImportResult *out, QString *error, bool allowDuplicates = false);
     bool thumbnail(const QString &photoId, Thumbnail *out);
     bool render(const QString &photoId, const LatentRenderRequest &request, RenderedImage *out,
                 QString *error);

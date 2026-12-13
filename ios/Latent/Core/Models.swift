@@ -67,6 +67,7 @@ struct Conflict: Codable, Identifiable, Equatable, Sendable {
     let asset_id: String
     let field: String
     let mac_value: JSONValue
+    let mac_revision: Int64
     let device_value: JSONValue
     let mac_origin: String
     let state: String

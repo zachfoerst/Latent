@@ -1,7 +1,6 @@
 //! GPU context initialization and device management.
 
 use std::sync::Arc;
-use wgpu::util::DeviceExt;
 
 /// Errors from GPU operations.
 #[derive(Debug, thiserror::Error)]

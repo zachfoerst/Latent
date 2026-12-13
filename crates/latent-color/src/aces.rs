@@ -105,7 +105,8 @@ const DIM_SURROUND_GAMMA: f32 = 0.9811;
 const ODT_SAT_FACTOR: f32 = 0.93;
 
 /// CTL `segmented_spline_c5_fwd` coefficient table for the RRT (`RRT_PARAMS`).
-const RRT_COEFS_LOW: [f32; 6] = [
+/// CTL spline coefficients shared with the GPU implementation.
+pub const RRT_COEFS_LOW: [f32; 6] = [
     -4.0,
     -4.0,
     -3.1573765773,
@@ -113,7 +114,8 @@ const RRT_COEFS_LOW: [f32; 6] = [
     1.8477324706,
     1.8477324706,
 ];
-const RRT_COEFS_HIGH: [f32; 6] = [
+/// CTL spline coefficients shared with the GPU implementation.
+pub const RRT_COEFS_HIGH: [f32; 6] = [
     -0.7185482425,
     2.0810307172,
     3.6681241237,
@@ -123,7 +125,8 @@ const RRT_COEFS_HIGH: [f32; 6] = [
 ];
 
 /// CTL `segmented_spline_c9_fwd` coefficient table for the 48-nit ODT (`ODT_48nits`).
-const ODT_COEFS_LOW: [f32; 10] = [
+/// CTL spline coefficients shared with the GPU implementation.
+pub const ODT_COEFS_LOW: [f32; 10] = [
     -1.6989700043,
     -1.6989700043,
     -1.4779,
@@ -135,7 +138,8 @@ const ODT_COEFS_LOW: [f32; 10] = [
     0.9113744414,
     0.9113744414,
 ];
-const ODT_COEFS_HIGH: [f32; 10] = [
+/// CTL spline coefficients shared with the GPU implementation.
+pub const ODT_COEFS_HIGH: [f32; 10] = [
     0.5154386965,
     0.8470437783,
     1.1358,

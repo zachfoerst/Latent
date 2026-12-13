@@ -12,6 +12,7 @@ name = "latent"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
 latent-app.workspace = true
 latent-core.workspace = true
 latent-catalog.workspace = true

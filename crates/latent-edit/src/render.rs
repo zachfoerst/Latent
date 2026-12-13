@@ -129,6 +129,14 @@ impl EditKernel {
     /// Returns the tone/clamp statistics for the row, so a caller that bands its
     /// Little CMS transform can still report what clipped.
     pub fn process_row(&self, row: &mut [f32], scratch: &mut Vec<f32>) -> ToneStats {
+        self.process_scene_row(row);
+        scratch.clear();
+        scratch.extend_from_slice(row);
+        self.tone.apply_slice(scratch, row)
+    }
+
+    /// Apply edits including exposure and reference white, leaving scene-linear AP1.
+    pub fn process_scene_row(&self, row: &mut [f32]) {
         let l = self.luma;
         for px in row.chunks_exact_mut(3) {
             let mut p = self.wb.transform([px[0], px[1], px[2]]);
@@ -153,9 +161,6 @@ impl EditKernel {
             }
             px.copy_from_slice(&p);
         }
-        scratch.clear();
-        scratch.extend_from_slice(row);
-        self.tone.apply_slice(scratch, row)
     }
 }
 

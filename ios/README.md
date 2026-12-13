@@ -58,7 +58,7 @@ $B import ~/Pictures/SomeShoot           # add originals to the catalog (read-on
 $B share-all                             # build 2048 px smart previews and share them
 $B serve                                 # LAN endpoint + Bonjour; Ctrl-C to stop
 # Then, in a second terminal:
-$B approve 476353                        # the code the iPhone shows
+$B approve 17 476353                     # use the request ID and code shown on the iPhone
 $B devices | revoke <id> | edits <asset> | edit <asset> exposure=0.5 | conflicts | render-full <asset> -o out.png
 ```
 
@@ -87,7 +87,7 @@ for local networks.
 
 These are compiled only in Debug builds and used to drive the simulator from scripts. They
 call the same model methods as the UI. They cannot bypass approval: pairing still needs
-`latent-syncd approve <code>` on the Mac.
+`latent-syncd approve <request-id> <code>` on the Mac.
 
 | Launch argument | Effect |
 |---|---|

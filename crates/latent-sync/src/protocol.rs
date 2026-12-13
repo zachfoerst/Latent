@@ -16,6 +16,13 @@ pub const MIN_PROTOCOL_VERSION: u32 = 1;
 /// Capabilities advertised by this build. A peer must not use a capability the other side
 /// did not advertise.
 pub const CAPABILITIES: &[&str] = &["edit/latent-edit/v1", "preview/lsp1", "conflicts/v1", "preview-resume/v1"];
+
+/// Version one always exchanges edit documents, conflicts and chunked previews.
+/// Reject incomplete peers before any of these messages are exchanged.
+pub(crate) fn missing_capability(peer: &[String]) -> Option<&'static str> {
+    CAPABILITIES.iter().copied().find(|required| !peer.iter().any(|s| s == required))
+}
+
 /// Bonjour service type.
 pub const BONJOUR_SERVICE: &str = "_latent-sync._tcp";
 /// Default TCP port (any free port works; Bonjour advertises the real one).
@@ -76,6 +83,9 @@ pub struct ConflictInfo {
     pub field: String,
     /// The value the server kept (current).
     pub server_value: Value,
+    /// Field revision on the Mac. Zero for legacy stored acknowledgements.
+    #[serde(default)]
+    pub server_revision: i64,
     /// Who last set the server value ("desktop" or a device id).
     pub server_origin: String,
     /// The value that arrived and was not applied.
@@ -134,7 +144,7 @@ pub enum Request {
         /// Client capabilities.
         capabilities: Vec<String>,
     },
-    /// Ask to be authorised. Only valid after [`Response::NeedsPairing`].
+    /// Ask to be authorised. Also used for explicit re-pairing after Welcome.
     PairRequest {
         /// Display name.
         device_name: String,
@@ -187,6 +197,8 @@ pub enum Response {
     /// Pairing request recorded; waiting for the owner to approve on the Mac by typing the
     /// code shown on the device.
     PairPending {
+        /// Owner must supply this id alongside the code.
+        request_id: i64,
         /// Six-digit short authentication string (derived from the Noise handshake hash).
         sas: String,
     },

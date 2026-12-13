@@ -16,7 +16,7 @@
 use latent_core::error::{Error, Result};
 
 /// Schema version this build of Latent writes.
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// One schema migration.
 pub struct Migration {
@@ -163,6 +163,14 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         version: 5,
         description: "smart collections: saved filter criteria as named collections",
         sql: MIGRATION_5_SQL,
+    },
+    Migration {
+        version: 6,
+        description: "non-destructive duplicate keeper choices",
+        sql: "CREATE TABLE IF NOT EXISTS duplicate_keepers (
+            content_hash TEXT PRIMARY KEY,
+            photo_id TEXT NOT NULL UNIQUE REFERENCES photos(photo_id) ON DELETE CASCADE
+        );",
     },
 ];
 

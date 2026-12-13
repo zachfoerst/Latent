@@ -8,6 +8,12 @@
 namespace latent {
 namespace {
 
+// Keep the hand-maintained C header and the Rust #[repr(C)] struct in lockstep. The ABI
+// version check turns a mismatch into a clear refusal at startup, but this catches a
+// forgotten field at compile time on the C++ side.
+static_assert(sizeof(LatentImportOptions) == 7 * sizeof(int32_t),
+              "LatentImportOptions must match crates/latent-capi/src/lib.rs");
+
 /// Read a fixed-size C string buffer written by the core.
 QString fromFixed(const char *buf, int maxLen) {
     if (buf == nullptr) {
@@ -141,9 +147,10 @@ static void readSummary(const LatentPhotoSummary &s, PhotoEntry &e) {
     e.pickFlag = s.pick_flag;
 }
 
-QVector<PhotoEntry> Core::photosFiltered(int sort, const LatentPhotoFilter &filter) const {
+QVector<PhotoEntry> Core::photosFiltered(int sort, const LatentPhotoFilter &filter, qint64 collection) const {
     QVector<PhotoEntry> out;
-    ListHandle list(latent_library_photos_filtered(m_handle.get(), sort, &filter));
+    ListHandle list(collection ? latent_library_collection_photos(m_handle.get(), collection)
+                               : latent_library_photos_filtered(m_handle.get(), sort, &filter));
     if (!list) {
         return out;
     }
@@ -161,13 +168,77 @@ QVector<PhotoEntry> Core::photosFiltered(int sort, const LatentPhotoFilter &filt
     return out;
 }
 
-bool Core::importFolder(const QString &dir, bool verifyDecode, ImportResult *out, QString *error) {
+QVector<LatentCollectionSummary> Core::collections(QString *error) const {
+    std::unique_ptr<void, decltype(&latent_collection_list_free)> list(
+        latent_library_collections(m_handle.get()), latent_collection_list_free);
+    QVector<LatentCollectionSummary> out;
+    const int count = list ? latent_collection_list_count(list.get()) : -1;
+    if (count < 0) *error = lastError();
+    for (int i = 0; i < count; ++i) {
+        LatentCollectionSummary item{};
+        if (latent_collection_list_at(list.get(), i, &item) != LATENT_OK) {
+            *error = lastError();
+            return {};
+        }
+        out.append(item);
+    }
+    return out;
+}
+
+QByteArray Core::collectionFilter(qint64 id) const {
+    std::unique_ptr<char, decltype(&latent_string_free)> json(
+        latent_collection_filter_json(m_handle.get(), id), latent_string_free);
+    return QByteArray(json.get());
+}
+
+qint64 Core::saveCollection(qint64 id, const QString &name, const QByteArray &filter, int sort) {
+    const auto utf8 = name.toUtf8();
+    if (!id) return latent_library_create_collection(m_handle.get(), utf8, filter, sort);
+    return latent_library_update_collection(m_handle.get(), id, utf8, filter, sort) == LATENT_OK ? id : -1;
+}
+
+bool Core::deleteCollection(qint64 id) {
+    return latent_library_delete_collection(m_handle.get(), id) == LATENT_OK;
+}
+
+QVector<QStringList> Core::duplicates(QString *error) const {
+    std::unique_ptr<void, decltype(&latent_duplicate_groups_free)> groups(
+        latent_library_find_duplicates(m_handle.get()), latent_duplicate_groups_free);
+    const char *text = groups ? latent_duplicate_groups_string(groups.get()) : nullptr;
+    QVector<QStringList> result;
+    if (!text) *error = lastError();
+    else for (const auto &group : QString::fromUtf8(text).split(';', Qt::SkipEmptyParts))
+        result.append(group.split(','));
+    return result;
+}
+
+int Core::keeperState(const QString &id) const {
+    return latent_library_is_keeper(m_handle.get(), id.toUtf8());
+}
+
+bool Core::chooseKeeper(const QString &id) {
+    return latent_library_choose_keeper(m_handle.get(), id.toUtf8()) == LATENT_OK;
+}
+
+bool Core::relink(const QString &id, const QString &path) {
+    return latent_library_relink_photo(m_handle.get(), id.toUtf8(), QFile::encodeName(path)) == LATENT_OK;
+}
+
+bool Core::importFolder(const QString &dir, bool verifyDecode, ImportResult *out, QString *error, bool allowDuplicates) {
     LatentImportOptions opts{};
     opts.recursive = 1;
+    opts.allow_duplicates = allowDuplicates;
     opts.include_hidden = 0;
     opts.extract_previews = 1;
     opts.attempt_unknown_extensions = 0;
     opts.verify_decode = verifyDecode ? 1 : 0;
+    // Honor the stored preference. The CLI has its own --no-thumbs switch; the app's
+    // import dialog has no per-run control, so this is where the setting takes effect.
+    opts.render_missing_thumbnails = 1;
+    LatentPreferences prefs{};
+    if (latent_library_preferences(m_handle.get(), &prefs) == LATENT_OK) {
+        opts.render_missing_thumbnails = prefs.render_thumbnails_on_import != 0 ? 1 : 0;
+    }
 
     const QByteArray encoded = QFile::encodeName(dir);
     ReportHandle report(
@@ -493,11 +564,15 @@ QStringList Core::keywords(const QString &photoId, QString *error) const {
         return QStringList();
     }
     QString keywordsStr = QString::fromUtf8(result);
-    free(result);
+    latent_string_free(result);
     if (keywordsStr.isEmpty()) {
         return QStringList();
     }
-    return keywordsStr.split(',', Qt::SkipEmptyParts);
+    QStringList parts = keywordsStr.split(',', Qt::SkipEmptyParts);
+    for (QString &part : parts) {
+        part = part.trimmed();
+    }
+    return parts;
 }
 
 bool Core::exportImage(const QString &photoId, const QString &dest, int format, int jpegQuality,

@@ -279,14 +279,14 @@ pub unsafe extern "C" fn latent_m_image_free(img: *mut LatentMImage) {
 }
 
 /// Start pairing with the Mac at `address` ("host:port"). On success returns a session and
-/// sets `*code_out` to the six-digit code to display (or "" when already paired).
+/// sets `*code_out` to the request ID and six-digit code separated by a space.
 #[no_mangle]
 pub extern "C" fn latent_m_pair_begin(h: *const LatentMobile, address: *const c_char, code_out: *mut *mut c_char, err: *mut *mut c_char) -> *mut LatentMPairing {
     guard(err, std::ptr::null_mut(), || {
         let m = handle(h)?;
         let s = PairingSession::begin(&cstr(address)?, &m.identity, &m.device_name).map_err(|e| e.to_string())?;
         if !code_out.is_null() {
-            let code = if s.already_paired() { String::new() } else { s.code().to_string() };
+            let code = format!("{} {}", s.request_id(), s.code());
             // SAFETY: caller-provided out-param.
             unsafe { *code_out = out_string(code) };
         }

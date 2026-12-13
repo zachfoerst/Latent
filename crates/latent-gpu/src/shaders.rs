@@ -10,15 +10,7 @@
 /// - c9 segmented spline (ODT)
 /// - Dim-surround gamma
 /// - ODT desaturation (0.93)
-pub const ACES_RRT_ODT_SHADER: &str = r#"
-struct Params {
-    gain: f32,
-    reference_white: f32,
-    _pad0: f32,
-    _pad1: f32,
-}
-
-@group(0) @binding(0) var<uniform> params: Params;
+const ACES_RRT_ODT_SHADER: &str = r#"
 @group(0) @binding(1) var<storage, read> input: array<f32>;
 @group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
@@ -42,7 +34,7 @@ const ODT_SAT_FACTOR: f32 = 0.93;
 // AP1 RGB to Y coefficients (ACEScg luminance)
 const AP1_RGB2Y: vec3<f32> = vec3<f32>(0.2722287, 0.6740818, 0.0536895);
 
-// AP1 <-> AP0 matrices (column-major)
+// AP1 <-> AP0 matrices (CPU rows stored as WGSL columns, multiply on the left by RGB)
 const AP1_2_AP0: mat3x3<f32> = mat3x3<f32>(
     0.6954522, 0.1406787, 0.1638690,
     0.0447946, 0.8596711, 0.0955343,
@@ -109,20 +101,9 @@ fn cubic_basis_shaper(x: f32, w: f32) -> f32 {
     let m2 = vec4<f32>(-3.0/6.0, 0.0, 3.0/6.0, 0.0);
     let m3 = vec4<f32>(1.0/6.0, 4.0/6.0, 1.0/6.0, 0.0);
     
-    var col = 0;
-    if (j == 3) { col = 0; }
-    else if (j == 2) { col = 1; }
-    else if (j == 1) { col = 2; }
-    else if (j == 0) { col = 3; }
-    else { return 0.0; }
-    
-    let mono = vec4<f32>(t*t*t, t*t, t, 1.0);
-    var y = 0.0;
-    if (col == 0) { y = dot(mono, m0); }
-    else if (col == 1) { y = dot(mono, m1); }
-    else if (col == 2) { y = dot(mono, m2); }
-    else { y = dot(mono, m3); }
-    
+    if (j < 0 || j > 3) { return 0.0; }
+    let col = 3 - j;
+    let y = t*t*t*m0[col] + t*t*m1[col] + t*m2[col] + m3[col];
     return y * 3.0 / 2.0;
 }
 
@@ -138,44 +119,9 @@ fn sat_adjust(v: vec3<f32>, sat: f32) -> vec3<f32> {
     return sat * v + (1.0 - sat) * lum;
 }
 
-// Simplified c5 spline (RRT) - using polynomial approximation
-fn segmented_spline_c5(x: f32) -> f32 {
-    let logx = log2(max(x, HALF_MIN)) / log2(10.0);
-    let lmin = log2(0.18 * pow(2.0, -15.0)) / log2(10.0);
-    let lmid = log2(0.18) / log2(10.0);
-    let lmax = log2(0.18 * pow(2.0, 18.0)) / log2(10.0);
-    
-    if (logx <= lmin) {
-        return 0.0001;
-    }
-    if (logx >= lmax) {
-        return 10000.0;
-    }
-    
-    // Simplified: use a filmic curve approximation
-    // This is a placeholder - the full implementation would use the exact knot tables
-    let t = (logx - lmin) / (lmax - lmin);
-    let y = 0.0001 * pow(10000.0 / 0.0001, pow(t, 0.9));
-    return y;
-}
-
-// Simplified c9 spline (ODT)
-fn segmented_spline_c9(x: f32) -> f32 {
-    let logx = log2(max(x, HALF_MIN)) / log2(10.0);
-    let lmin = log2(0.00288) / log2(10.0);
-    let lmid = log2(4.8) / log2(10.0);
-    let lmax = log2(1005.7) / log2(10.0);
-    
-    if (logx <= lmin) {
-        return 0.02;
-    }
-    if (logx >= lmax) {
-        return 48.0;
-    }
-    
-    let t = (logx - lmin) / (lmax - lmin);
-    let y = 0.02 * pow(48.0 / 0.02, pow(t, 0.95));
-    return y;
+// CTL quadratic segments. CPU-derived knots and coefficients are appended at creation.
+fn segment(c: vec3f, t: f32) -> f32 {
+    return t*t * (0.5*c.x - c.y + 0.5*c.z) + t*(c.y-c.x) + 0.5*(c.x+c.y);
 }
 
 fn rrt(aces_in: vec3<f32>) -> vec3<f32> {
@@ -196,7 +142,7 @@ fn rrt(aces_in: vec3<f32>) -> vec3<f32> {
     
     // Clamp and convert to AP1
     aces = max(aces, vec3<f32>(0.0));
-    var rgb_pre = AP0_2_AP1 * aces;
+    var rgb_pre = aces * AP0_2_AP1;
     rgb_pre = clamp(rgb_pre, vec3<f32>(0.0), vec3<f32>(HALF_MAX));
     
     // Global desaturation
@@ -210,12 +156,12 @@ fn rrt(aces_in: vec3<f32>) -> vec3<f32> {
     );
     
     // Convert back to AP0 (OCES)
-    return AP1_2_AP0 * rgb_post;
+    return rgb_post * AP1_2_AP0;
 }
 
 fn odt_front(oces: vec3<f32>) -> vec3<f32> {
     // Convert to AP1
-    var rgb_pre = AP0_2_AP1 * oces;
+    var rgb_pre = oces * AP0_2_AP1;
     
     // c9 spline per channel
     let rgb_post = vec3<f32>(
@@ -227,9 +173,12 @@ fn odt_front(oces: vec3<f32>) -> vec3<f32> {
     // Scale to linear code value
     var linear_cv = (rgb_post - vec3<f32>(CINEMA_BLACK)) / (CINEMA_WHITE - CINEMA_BLACK);
     
-    // Dim-surround gamma (simplified - skip xyY conversion for now)
-    linear_cv = pow(max(linear_cv, vec3<f32>(0.0)), vec3<f32>(DIM_SURROUND_GAMMA));
-    
+    // Preserve xy while raising Y to the surround gamma. Scaling XYZ by
+    // Y_new/Y commutes with the linear AP1 matrix.
+    let luminance = dot(linear_cv, AP1_RGB2Y);
+    if (luminance <= 0.0) { return vec3f(0.0); }
+    linear_cv *= pow(luminance, DIM_SURROUND_GAMMA) / luminance;
+
     // ODT desaturation
     return sat_adjust(linear_cv, ODT_SAT_FACTOR);
 }
@@ -248,28 +197,14 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         input[idx * 3u + 2u]
     );
     
-    // Apply gain
-    let gained = scene_ap1 * params.gain;
-    
-    // Sanitize non-finite values
-    var sanitized = gained;
-    for (var i = 0u; i < 3u; i = i + 1u) {
-        if (sanitized[i] != sanitized[i] || sanitized[i] > HALF_MAX || sanitized[i] < -HALF_MAX) {
-            sanitized[i] = select(0.0, HALF_MAX, sanitized[i] > 0.0);
-        }
-    }
-    
     // AP1 -> AP0
-    let aces = AP1_2_AP0 * sanitized;
+    let aces = scene_ap1 * AP1_2_AP0;
     
     // RRT
     let oces = rrt(aces);
     
     // ODT front
     var display_ap1 = odt_front(oces);
-    
-    // Clamp to [0, 1]
-    display_ap1 = clamp(display_ap1, vec3<f32>(0.0), vec3<f32>(1.0));
     
     // Write output
     output[idx * 3u] = display_ap1.r;
@@ -309,3 +244,66 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     output[idx] = ri | (gi << 8u) | (bi << 16u);
 }
 "#;
+
+/// Use the reference transform's coefficients and c5-derived ODT breakpoints.
+pub fn aces_shader() -> String {
+    use latent_color::aces::{
+        segmented_spline_c5_fwd as c5, ODT_COEFS_HIGH, ODT_COEFS_LOW, RRT_COEFS_HIGH, RRT_COEFS_LOW,
+    };
+    let mut source = ACES_RRT_ODT_SHADER.to_owned();
+    for (name, low, high, points, floor, ceiling, slope) in [
+        (
+            "c5",
+            &RRT_COEFS_LOW[..],
+            &RRT_COEFS_HIGH[..],
+            [0.18 * 2f32.powi(-15), 0.18, 0.18 * 2f32.powi(18)],
+            0.0001f32,
+            10000f32,
+            0.0f32,
+        ),
+        (
+            "c9",
+            &ODT_COEFS_LOW[..],
+            &ODT_COEFS_HIGH[..],
+            [-6.5f32, 0., 6.5].map(|e| c5(0.18 * 2f32.powf(e))),
+            0.02,
+            48.,
+            0.04,
+        ),
+    ] {
+        let [a, b, c] = points.map(f32::log10);
+        let n = low.len();
+        let scale = (n - 3) as f32;
+        let coefficients = |values: &[f32]| {
+            values
+                .iter()
+                .map(|v| format!("{v:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        source.push_str(&format!(
+            r#"
+fn segmented_spline_{name}(x: f32) -> f32 {{
+    let lx = log2(max(x, HALF_MIN)) * 0.30102999566;
+    if (lx <= {a:?}) {{ return {floor:?}; }}
+    if (lx >= {c:?}) {{ return pow(10.0, lx * {slope:?} + {intercept:?}); }}
+    var table = array<f32, {n}>({lo});
+    var k = {scale:?} * (lx - {a:?}) * {inv_lo:?};
+    if (lx >= {b:?}) {{
+        table = array<f32, {n}>({hi});
+        k = {scale:?} * (lx - {b:?}) * {inv_hi:?};
+    }}
+    let j = min(u32(k), {last}u);
+    return pow(10.0, segment(vec3f(table[j], table[j+1u], table[j+2u]), k - f32(j)));
+}}
+"#,
+            intercept = ceiling.log10() - slope * c,
+            lo = coefficients(low),
+            hi = coefficients(high),
+            inv_lo = 1.0 / (b - a),
+            inv_hi = 1.0 / (c - b),
+            last = n - 3
+        ));
+    }
+    source
+}

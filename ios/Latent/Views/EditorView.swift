@@ -235,7 +235,7 @@ struct ConflictBanner: View {
         VStack(alignment: .leading, spacing: 6) {
             Label("\(conflict.field.capitalized) was changed on the Mac and on this iPhone", systemImage: "exclamationmark.triangle.fill")
                 .font(.footnote.weight(.semibold))
-            Text("Mac: \(conflict.mac_value.description)   iPhone: \(conflict.device_value.description)")
+            Text("Mac: \(conflict.mac_value.description) (rev \(conflict.mac_revision))   iPhone: \(conflict.device_value.description)")
                 .font(.footnote.monospacedDigit())
             HStack {
                 Button("Keep Mac") { model.resolve(conflict, keepDevice: false) }

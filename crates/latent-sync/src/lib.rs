@@ -12,6 +12,8 @@
 
 pub mod channel;
 pub mod client;
+mod private;
+pub use private::create_state_dir;
 pub mod protocol;
 pub mod server;
 pub mod server_store;

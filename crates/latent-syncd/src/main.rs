@@ -30,7 +30,7 @@ Pairing and devices
   serve [--port N] [--name NAME] [--no-bonjour]
                                         run the endpoint (Ctrl-C to stop)
   pending                               list pairing requests waiting for approval
-  approve <code>                        approve the request showing this 6-digit code ON THE IPHONE
+  approve <request-id> <code>           enter both values shown on the iPhone
   deny <request-id>                     refuse a pairing request
   devices                               list devices (authorized / revoked)
   revoke <device>                       revoke a device (id or prefix); effective immediately
@@ -71,7 +71,7 @@ fn main() -> ExitCode {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    if let Err(e) = std::fs::create_dir_all(&paths.state) {
+    if let Err(e) = latent_sync::create_state_dir(&paths.state) {
         eprintln!("error: cannot create {}: {e}", paths.state.display());
         return ExitCode::FAILURE;
     }
@@ -259,8 +259,11 @@ fn run(p: &Paths, args: &mut Vec<String>, take: impl Fn(&mut Vec<String>, &str) 
             }
         }
         "approve" => {
-            let code = args.first().ok_or("approve <code shown on the iPhone>")?;
-            let r = store(p)?.approve_by_sas(code).map_err(|e| e.to_string())?;
+            let [request, code] = args.as_slice() else {
+                return Err("approve <request-id> <six-digit code shown on the iPhone>".into());
+            };
+            let id = request.trim_start_matches('#').parse().map_err(|_| "invalid request ID")?;
+            let r = store(p)?.approve(id, code).map_err(|e| e.to_string())?;
             println!("approved \"{}\" (device {})", r.device_name, &r.device_id[..8]);
         }
         "deny" => {
@@ -302,8 +305,8 @@ fn run(p: &Paths, args: &mut Vec<String>, take: impl Fn(&mut Vec<String>, &str) 
             }
             for c in v {
                 println!(
-                    "#{}  {}  asset {}  {}: Mac {} (by {})  vs device {}",
-                    c.conflict_id, c.state, &c.asset_id[..12], c.field, c.server_value, c.server_origin, c.incoming_value
+                    "#{}  {}  asset {}  {}: Mac {} (rev {}, by {})  vs device {}",
+                    c.conflict_id, c.state, &c.asset_id[..12], c.field, c.server_value, c.server_revision, c.server_origin, c.incoming_value
                 );
             }
         }

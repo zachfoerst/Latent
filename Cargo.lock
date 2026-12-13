@@ -902,6 +902,7 @@ dependencies = [
  "latent-raw",
  "latent-render",
  "png",
+ "serde_json",
 ]
 
 [[package]]
@@ -941,6 +942,7 @@ name = "latent-gpu"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "latent-color",
  "latent-core",
  "latent-dng-fixture",
  "thiserror 2.0.21",

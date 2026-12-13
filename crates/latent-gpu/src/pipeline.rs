@@ -6,9 +6,6 @@ use wgpu::util::DeviceExt;
 use crate::context::{GpuContext, GpuError};
 use crate::shaders;
 
-/// Maximum buffer binding size for GPU operations (128 MB, wgpu limit).
-const MAX_BUFFER_BINDING_SIZE: u64 = 128 * 1024 * 1024;
-
 /// Maximum pixels per tile (conservative limit to stay within dispatch workgroup count).
 /// 65535 workgroups * 64 threads = ~4M pixels max, but we use 2M for safety.
 const MAX_PIXELS_PER_TILE: usize = 2_000_000;
@@ -22,34 +19,13 @@ pub struct GpuRenderer {
     srgb_bind_group_layout: wgpu::BindGroupLayout,
 }
 
-/// Parameters for the ACES display transform.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-struct AcesParams {
-    gain: f32,
-    reference_white: f32,
-    _pad0: f32,
-    _pad1: f32,
-}
-
 impl GpuRenderer {
     /// Create a new GPU renderer.
     pub fn new(context: Arc<GpuContext>) -> Result<Self, GpuError> {
-        // Create ACES bind group layout (with params uniform)
+        // Create ACES bind group layout
         let aces_bind_group_layout = context.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ACES Bind Group Layout"),
             entries: &[
-                // Uniform buffer for params
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
                 // Storage buffer for input
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
@@ -107,7 +83,7 @@ impl GpuRenderer {
         // Create ACES RRT/ODT pipeline
         let aces_shader = context.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ACES RRT/ODT Shader"),
-            source: wgpu::ShaderSource::Wgsl(shaders::ACES_RRT_ODT_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(shaders::aces_shader().into()),
         });
 
         let aces_pipeline_layout = context.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -162,7 +138,7 @@ impl GpuRenderer {
     /// * `width` - Image width in pixels
     /// * `height` - Image height in pixels
     /// * `gain` - Exposure gain (2^exposure_stops / reference_white)
-    /// * `reference_white` - Reference white for exposure normalization
+    /// * `reference_white` - Already included in gain, retained for API compatibility
     ///
     /// # Returns
     /// Display-linear AP1 f32 RGB data, clamped to [0, 1]
@@ -172,55 +148,40 @@ impl GpuRenderer {
         width: u32,
         height: u32,
         gain: f32,
-        reference_white: f32,
+        _reference_white: f32,
     ) -> Result<Vec<f32>, GpuError> {
         let pixel_count = (width as usize) * (height as usize);
-        if pixel_count == 0 {
-            return Ok(Vec::new());
+        if pixel_count.checked_mul(3) != Some(input.len()) {
+            return Err(GpuError::ComputeDispatch("invalid RGB dimensions".into()));
         }
-
-        // Calculate tile dimensions
-        let tile_pixels = MAX_PIXELS_PER_TILE.min(pixel_count);
-        let tile_height = (tile_pixels / width as usize).max(1);
-        let tile_width = width as usize;
-
-        let mut output = vec![0.0f32; pixel_count * 3];
-
-        // Process in tiles
-        for y in (0..height as usize).step_by(tile_height) {
-            let tile_h = tile_height.min(height as usize - y);
-            let tile_pixel_count = tile_width * tile_h;
-
-            // Extract tile from input
-            let mut tile_input = Vec::with_capacity(tile_pixel_count * 3);
-            for row in y..y + tile_h {
-                let start = row * width as usize * 3;
-                let end = start + width as usize * 3;
-                tile_input.extend_from_slice(&input[start..end]);
-            }
-
-            // Process tile on GPU
-            let tile_output = self.process_aces_tile(&tile_input, gain, reference_white)?;
-
-            // Copy tile to output
-            for row in y..y + tile_h {
-                let src_start = (row - y) * tile_width * 3;
-                let dst_start = row * width as usize * 3;
-                output[dst_start..dst_start + tile_width * 3]
-                    .copy_from_slice(&tile_output[src_start..src_start + tile_width * 3]);
-            }
+        let mut output = input.to_vec();
+        self.process_unclamped(&mut output, gain)?;
+        for sample in &mut output {
+            *sample = sample.clamp(0.0, 1.0);
         }
-
         Ok(output)
     }
 
+    /// Transform in place, leaving the final clamp to callers collecting clipping stats.
+    pub fn process_unclamped(&self, rgb: &mut [f32], gain: f32) -> Result<(), GpuError> {
+        if rgb.len() % 3 != 0 {
+            return Err(GpuError::ComputeDispatch("incomplete RGB pixel".into()));
+        }
+        for tile in rgb.chunks_mut(MAX_PIXELS_PER_TILE * 3) {
+            // Match CPU sanitisation before upload. WGSL may assume finite arithmetic.
+            for value in tile.iter_mut() {
+                *value *= gain;
+                if !value.is_finite() {
+                    *value = if *value > 0.0 { latent_color::aces::HALF_MAX } else { 0.0 };
+                }
+            }
+            tile.copy_from_slice(&self.process_aces_tile(tile)?);
+        }
+        Ok(())
+    }
+
     /// Process a single tile through the ACES transform.
-    fn process_aces_tile(
-        &self,
-        input: &[f32],
-        gain: f32,
-        reference_white: f32,
-    ) -> Result<Vec<f32>, GpuError> {
+    fn process_aces_tile(&self, input: &[f32]) -> Result<Vec<f32>, GpuError> {
         let pixel_count = input.len() / 3;
         if pixel_count == 0 {
             return Ok(Vec::new());
@@ -241,28 +202,11 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
 
-        // Create uniform buffer for params
-        let params = AcesParams {
-            gain,
-            reference_white,
-            _pad0: 0.0,
-            _pad1: 0.0,
-        };
-        let params_buffer = self.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Params Buffer"),
-            contents: bytemuck::cast_slice(&[params]),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
         // Create bind group
         let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ACES Bind Group"),
             layout: &self.aces_bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buffer.as_entire_binding(),
-                },
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: input_buffer.as_entire_binding(),
@@ -312,7 +256,7 @@ impl GpuRenderer {
         });
         
         // Poll device to make progress on GPU operations
-        self.context.device.poll(wgpu::PollType::wait());
+        self.context.device.poll(wgpu::PollType::wait()).map_err(|e| GpuError::ComputeDispatch(e.to_string()))?;
         
         receiver.recv().map_err(|e| GpuError::ComputeDispatch(e.to_string()))?.map_err(|e| {
             GpuError::ComputeDispatch(format!("buffer mapping failed: {:?}", e))
@@ -331,7 +275,7 @@ impl GpuRenderer {
     /// # Arguments
     /// * `input` - Scene-linear AP1 f32 RGB data (3 floats per pixel)
     /// * `gain` - Exposure gain (2^exposure_stops / reference_white)
-    /// * `reference_white` - Reference white for exposure normalization
+    /// * `reference_white` - Already included in gain, retained for API compatibility
     ///
     /// # Returns
     /// Display-linear AP1 f32 RGB data, clamped to [0, 1]
@@ -341,46 +285,18 @@ impl GpuRenderer {
         gain: f32,
         reference_white: f32,
     ) -> Result<Vec<f32>, GpuError> {
-        // For backwards compatibility, assume square image
-        let pixel_count = input.len() / 3;
-        let width = (pixel_count as f64).sqrt() as u32;
-        let height = pixel_count as u32 / width;
-        self.process_aces_tiled(input, width, height, gain, reference_white)
+        let pixels = u32::try_from(input.len() / 3)
+            .map_err(|_| GpuError::ComputeDispatch("too many pixels".into()))?;
+        self.process_aces_tiled(input, pixels, 1, gain, reference_white)
     }
 
-    /// Encode display-linear AP1 to sRGB 8-bit (tiled version).
+    /// Apply only the sRGB transfer function. Input must already use sRGB primaries.
     pub fn encode_srgb_tiled(&self, input: &[f32], width: u32, height: u32) -> Result<Vec<u8>, GpuError> {
-        let pixel_count = (width as usize) * (height as usize);
-        if pixel_count == 0 {
-            return Ok(Vec::new());
+        let pixels = width as usize * height as usize;
+        if pixels.checked_mul(3) != Some(input.len()) {
+            return Err(GpuError::ComputeDispatch("invalid RGB dimensions".into()));
         }
-
-        // Calculate tile dimensions
-        let tile_pixels = MAX_PIXELS_PER_TILE.min(pixel_count);
-        let tile_height = (tile_pixels / width as usize).max(1);
-        let tile_width = width as usize;
-
-        let mut output = Vec::with_capacity(pixel_count * 3);
-
-        // Process in tiles
-        for y in (0..height as usize).step_by(tile_height) {
-            let tile_h = tile_height.min(height as usize - y);
-            let tile_pixel_count = tile_width * tile_h;
-
-            // Extract tile from input
-            let mut tile_input = Vec::with_capacity(tile_pixel_count * 3);
-            for row in y..y + tile_h {
-                let start = row * width as usize * 3;
-                let end = start + width as usize * 3;
-                tile_input.extend_from_slice(&input[start..end]);
-            }
-
-            // Process tile on GPU
-            let tile_output = self.encode_srgb_tile(&tile_input)?;
-            output.extend_from_slice(&tile_output);
-        }
-
-        Ok(output)
+        self.encode_srgb(input)
     }
 
     /// Encode a single tile to sRGB.
@@ -459,7 +375,7 @@ impl GpuRenderer {
         });
         
         // Poll device to make progress on GPU operations
-        self.context.device.poll(wgpu::PollType::wait());
+        self.context.device.poll(wgpu::PollType::wait()).map_err(|e| GpuError::ComputeDispatch(e.to_string()))?;
         
         receiver.recv().map_err(|e| GpuError::ComputeDispatch(e.to_string()))?.map_err(|e| {
             GpuError::ComputeDispatch(format!("buffer mapping failed: {:?}", e))
@@ -481,12 +397,15 @@ impl GpuRenderer {
         Ok(result)
     }
 
-    /// Encode display-linear AP1 to sRGB 8-bit (non-tiled version for backwards compatibility).
+    /// Encode linear sRGB samples to 8-bit sRGB without converting primaries.
     pub fn encode_srgb(&self, input: &[f32]) -> Result<Vec<u8>, GpuError> {
-        // For backwards compatibility, assume square image
-        let pixel_count = input.len() / 3;
-        let width = (pixel_count as f64).sqrt() as u32;
-        let height = pixel_count as u32 / width;
-        self.encode_srgb_tiled(input, width, height)
+        if input.len() % 3 != 0 {
+            return Err(GpuError::ComputeDispatch("incomplete RGB pixel".into()));
+        }
+        let mut output = Vec::with_capacity(input.len());
+        for tile in input.chunks(MAX_PIXELS_PER_TILE * 3) {
+            output.extend(self.encode_srgb_tile(tile)?);
+        }
+        Ok(output)
     }
 }

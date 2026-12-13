@@ -30,7 +30,7 @@ tests, not promised in prose.
 | Full-resolution JPEG / TIFF export with an embedded sRGB profile | **Real** | `latent export`; ICC read-back tests plus an independent parser check against real-camera exports |
 | Real Latent-render thumbnails for files with no embedded preview | **Real** | Preference `render_thumbnails_on_import`; stored as `previews.kind='latent-render'` and labelled as such in the grid |
 | Paired iPhone edits in Qt and full-resolution exports | **Real** | The Mac app reloads the selected photo when the sync endpoint receives a new revision. See [edit-store ownership](docs/decisions/0006-one-edit-store.md). |
-| AI, GPU rendering, output profiles beyond sRGB | **Not built** | `docs/BACKLOG.md` |
+| AI, export profiles beyond sRGB | **Not built** | `docs/BACKLOG.md` |
 
 ### The one number that proves the colour pipeline
 
@@ -140,6 +140,55 @@ open desktop/build/Latent.app
 desktop/build/Latent.app/Contents/MacOS/Latent --catalog /tmp/demo.latent --assets /tmp/previews
 ```
 
+### Library management
+
+Use **Smart collections** above the grid to save a query, select a saved view, or
+edit its filters and sort order. Choose **All photos** to return to the ordinary
+filter bar. Deleting a collection leaves the matching photos and edits intact.
+
+Normal import skips identical files. **Library → Import Folder Including Duplicates**
+adds each distinct path once. In **Library → Review Duplicates**, select a file
+and click **Set as keeper** to mark the preferred copy for that content hash.
+All copies remain visible with independent edits. **Library → Relink Missing Files**
+checks availability, lists missing originals and verifies the selected replacement
+against the original content hash before updating the catalog.
+
+The CLI emits one JSON value per line for collection lists, matching photos,
+duplicate groups and relink results. Substitute the IDs returned by your catalog.
+
+```sh
+latent import /tmp/photos --allow-duplicates
+latent duplicates
+latent duplicates --keep /tmp/photos/fixture-neutral-ramp.dng
+latent collections create Favorites --filter '{"min_rating":4,"exclude_rejected":true}' --sort rating-desc
+latent collections list
+latent collections update 1 --name Picks --filter '{"pick_flag":1}'
+latent collections show 1
+latent collections delete 1
+latent relink --missing
+latent relink <photo-id> /Volumes/Photos/renamed.dng
+```
+
+`--filter` replaces the saved filter. Omitted options retain the current settings
+on update. Filter fields include `min_rating`, `color_label`, `pick_flag`,
+`exclude_rejected`, `search_text` and `any_keyword` (an array of strings).
+Sort choices are `capture-desc`, `capture-asc`, `name`, `import`, `camera`,
+`rating-desc`, `rating-asc` and `label`.
+
+Opening a catalog upgrades its schema to version 6. Older binaries may refuse
+the upgraded catalog. Rebuild the desktop app and Rust core together for C ABI 4.
+
+To exercise the Qt dialogs with generated DNGs and a temporary catalog on macOS,
+run the following from the repository root.
+
+```sh
+cmake -S desktop -B desktop/build -G Ninja -DLATENT_DESKTOP_TESTS=ON
+cmake --build desktop/build --parallel 1
+ctest --test-dir desktop/build --output-on-failure
+```
+
+### Catalog location and sync
+
 Default catalog location: `~/Library/Application Support/Latent/default.latent`, with previews
 in `default.previews/` and edit state in `sync/sync.sqlite`. Override with `--catalog` / `--assets`, or `LATENT_DATA_DIR`.
 
@@ -224,8 +273,8 @@ expected and is the first target for the tile/GPU work in the backlog.
 4. **Import validates headers by default.** A file truncated after its IFD is catalogued and
    fails on first render. `--verify` (and the app's Import dialog) decodes every file at preview
    quality during import and reports undecodable files in the import report and log.
-5. **Rendering is single-threaded and full-frame.** No tiles, no GPU, no preview pyramids.
-   The 48 MP numbers above are what a single core-ish pipeline achieves today.
+5. **Rendering still requires a full-frame decode.** The optional `--gpu` path runs ACES
+   in tiles and requires a working GPU adapter. CPU rendering remains the default.
 6. **Display profile is read once, for the main screen.** Moving the window to another monitor
    does not re-read that monitor's profile (P2-6).
 7. **Edits adjust, they do not yet grade.** The phase-2 controls are parameter adjustments on
