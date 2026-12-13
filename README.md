@@ -1,279 +1,367 @@
-# Latent — phase 2 (non-destructive editing on the Foundation milestone)
+# Latent
 
-An offline-first RAW photo catalog, viewer and non-destructive editor for Apple Silicon
-macOS, built against `docs/SPEC.md` (a verbatim copy of the owner's product specification).
-Phase 1 implemented **section 13, step 1** (import/view foundation, `docs/PHASE1_REPORT.md`);
-phase 2 implements **section 13, step 2** (editing, undo/redo, export — `docs/PHASE2_REPORT.md`).
-Everything else is written up as explicit backlog items in `docs/BACKLOG.md` and is *not* built.
+**An offline-first RAW photo catalog, viewer, and non-destructive editor for Apple Silicon macOS — with a native iPhone companion app.**
 
-There is no account, no cloud, no network access and no telemetry anywhere in this code.
-Originals are opened read-only and are never modified, moved or renamed; that is asserted by
-tests, not promised in prose.
+[Features](#what-is-real-in-this-build) · [Architecture](#architecture-at-a-glance) · [Getting Started](#getting-started) · [Usage](#usage) · [iPhone Companion](#iphone-companion-and-lan-sync) · [Performance](#measured-performance) · [Known Limitations](#known-limitations) · [Documentation](#documentation)
+
+---
+
+Latent is built against [`docs/SPEC.md`](docs/SPEC.md) with a strict set of core invariants:
+
+- **Offline-first & private by construction.** No accounts, no cloud storage, no telemetry, and no internet access anywhere in the codebase. LAN sync pairs directly between your Mac and iPhone with Noise XX mutual authentication.
+- **Originals are immutable.** Source RAW files are opened read-only and never modified, moved, or renamed — enforced by automated integration tests (including `chmod 444` originals), not just promised in prose.
+- **Honest rendering & explicit provenance.** Every rendered image travels with a `RenderReport` and a typed provenance label (`EmbeddedCameraPreview` vs. `LatentRender`). Nothing is silently faked or substituted.
+- **Shared Rust imaging core.** The macOS Qt desktop shell, the headless `latent` CLI, the `latent-syncd` endpoint, and the iOS SwiftUI app share the same `latent-edit/v1` parameter semantics and ACES 1.3.1 display transform.
+
+![Latent desktop shell showing a decoded RAW image, the Adjustments dock, and the live Render Report](docs/screenshots/desktop-phase2-adjustments.png)
+*Latent desktop shell (Qt Widgets over the Rust core) displaying a 44.3 MP Panasonic S1R II RAW with non-destructive adjustments and the live render provenance report.*
 
 ---
 
 ## What is real in this build
 
-| Capability | Status | How it is verified |
+Everything below is built, tested, and exercised on both synthetic DNG fixtures and real camera files. Anything not listed here is tracked explicitly in [`docs/BACKLOG.md`](docs/BACKLOG.md).
+
+### Core Imaging & Color Pipeline
+
+| Capability | Status | Verification |
 |---|---|---|
-| Import real RAW files (add in place) into a SQLite catalog | **Real** | `latent import`; `tests/originals_untouched.rs` |
-| Stable photo IDs, file refs, basic EXIF, content hash | **Real** | `latent list`, `latent info`; catalog unit tests |
-| Thumbnail grid | **Real**, with a caveat | Grid tiles use the camera's *embedded preview* when the file has one, labelled as such; files without one show an honest placeholder tile. See "Known limitations". |
-| Selected image with zoom and pan | **Real** | `PhotoView`: wheel zoom about the cursor, drag pan, double-click fit/100% |
-| RAW decode via LibRaw: real demosaic, black/white levels, camera matrix | **Real** | `tests/decoder_pipeline.rs` asserts the decoder reports linear output, camera matrix applied, auto-bright off |
-| Scene-linear working space (ACEScg / AP1, D60) | **Real** | Matrices derived from published primaries and checked against published constants; `tests/` |
-| Colour-managed output through Little CMS to the display profile | **Real** | Reads the panel's ICC profile from macOS; falls back to sRGB and *says so* |
-| Unsupported / malformed files reported clearly | **Real** | `tests/decoder_pipeline.rs`, `tests/originals_untouched.rs` |
-| Originals never modified | **Real, tested** | Hashes, sizes, mtimes, permissions and the *containing directory listing* compared before/after; also tested against a `chmod 444` original |
-| Non-destructive edits: exposure, white balance, contrast, saturation, crop | **Real** | `latent edit`; Adjustments dock; `latent-app/tests/editing_and_export.rs` |
-| Reset, undo/redo, before/after, edits persisted with a processing version | **Real** | Shared `latent-edit/v1` state, revision log and persisted desktop cursor in `sync.sqlite` |
-| Full-resolution JPEG / TIFF export with an embedded sRGB profile | **Real** | `latent export`; ICC read-back tests plus an independent parser check against real-camera exports |
-| Real Latent-render thumbnails for files with no embedded preview | **Real** | Preference `render_thumbnails_on_import`; stored as `previews.kind='latent-render'` and labelled as such in the grid |
-| Paired iPhone edits in Qt and full-resolution exports | **Real** | The Mac app reloads the selected photo when the sync endpoint receives a new revision. See [edit-store ownership](docs/decisions/0006-one-edit-store.md). |
-| AI, GPU rendering, output profiles beyond sRGB | **Not built** | `docs/BACKLOG.md` |
+| RAW decode via LibRaw (AHD demosaic, black/white levels, camera matrix) | **Real** | [`decoder_pipeline.rs`](crates/latent-app/tests/decoder_pipeline.rs) verifies linear output, camera matrix applied, auto-bright off |
+| Scene-linear working space (`ACEScg` / AP1, D60) | **Real** | Matrices derived from published primaries and pinned against reference constants |
+| ACES 1.3.1 display transform (`RRT.a1.0.3` + `ODT.Academy.RGBmonitor_100nits_dim.a1.0.3`) | **Real** | Validated against 33 independent CTL transcription vectors and published spline knots ([ADR 0007](docs/decisions/0007-aces-display-transform.md)) |
+| Color-managed output via Little CMS 2 to the panel's ICC profile | **Real** | Reads macOS display ICC via AppKit; falls back to built-in sRGB and reports it explicitly |
+| Tile-based GPU rendering via `wgpu` compute shaders (`--gpu`) | **Real (unoptimized)** | 2M-pixel tiles for ACES transform with automatic CPU fallback; see [Performance](#measured-performance) |
+| Originals never modified, moved, or renamed | **Real, tested** | [`originals_untouched.rs`](crates/latent-app/tests/originals_untouched.rs) checks hashes, sizes, mtimes, permissions, directory listings, and `chmod 444` files |
 
-### The one number that proves the colour pipeline
+### Desktop App, Catalog & Editing (macOS)
 
-A fixture written at exactly 18% of the sensor white level renders, through LibRaw demosaic →
-linear ProPhoto → ACEScg → the Academy's RRT/ODT display transform → Little CMS → sRGB, to
-**RGB (91, 91, 91)**. That is the ACES design point: the RRT maps scene 0.18 to ~10.4% display
-luminance (4.8 of the cinema's 48 nits), which encodes to `1.055·0.104^(1/2.4) − 0.055 = 0.356
-→ 90.8`. (Phase 1's colorimetric transform rendered the textbook 118 here; the darker mid
-grey is the Academy curve's deliberate design point, see [decision 0007](docs/decisions/0007-aces-display-transform.md).)
-It is asserted by `eighteen_percent_grey_renders_to_the_aces_srgb_anchor` in
-`crates/latent-app/tests/decoder_pipeline.rs`. Getting it requires every stage to be correct at
-once; a wrong white point or a stray gamma curve shows up as a different number.
+| Capability | Status | Verification |
+|---|---|---|
+| Add-in-place SQLite catalog with deterministic BLAKE3 IDs & checksummed migrations | **Real** | `latent import`, `latent list`, `latent integrity`, catalog unit tests |
+| Provenance-labelled thumbnail grid + zoom/pan detail view | **Real** | Embedded camera previews and `latent-render` thumbnails are explicitly labelled; `PhotoView` supports cursor zoom, drag pan, fit/100% |
+| Non-destructive editing: exposure, WB (temperature/tint), contrast, saturation, crop | **Real** | `latent edit`, Qt Adjustments dock, [`editing_and_export.rs`](crates/latent-app/tests/editing_and_export.rs) |
+| Persistent undo/redo, reset, hold-to-compare before/after, live Kelvin estimate | **Real** | Shared `latent-edit/v1` store & revision log in `sync.sqlite` ([ADR 0006](docs/decisions/0006-one-edit-store.md)) |
+| Culling & library management: ratings, color labels, pick/reject, keywords, search, smart collections | **Real** | Schema migrations v4–v5, Qt filter bar & shortcuts (`0`–`5`, `6`–`9`, `P`/`X`/`U`), duplicate detection, missing-file relinking |
+| Metadata: EXIF/GPS/IPTC/XMP reading, XMP sidecars, export metadata policies | **Real** | `latent meta`, Qt Metadata panel, [`metadata_and_xmp.rs`](crates/latent-app/tests/metadata_and_xmp.rs) |
+| Capture One–style Sessions (`Capture/`, `Selects/`, `Output/`, `Trash/`) | **Real** | `latent session`, File menu, [`sessions.rs`](crates/latent-app/tests/sessions.rs) ([ADR 0008](docs/decisions/0008-sessions.md)) |
+| Full-resolution JPEG & 8/16-bit TIFF export with embedded sRGB ICC profile | **Real** | `latent export`, Export menu, ICC read-back & independent decoder pixel tests |
+| Unsupported / malformed file reporting & diagnostics | **Real** | `latent failures`, `latent diagnostics`, `latent capabilities --cameras` |
+
+### iPhone Companion & Local Sync
+
+| Capability | Status | Verification |
+|---|---|---|
+| Native SwiftUI iPhone app over shared Rust core (`LatentCore.xcframework`) | **Real** | Cross-compiled to `aarch64-apple-ios` & `aarch64-apple-ios-sim` ([ADR 0002](docs/decisions/0002-ios-core.md)) |
+| Scene-linear ACEScg smart previews (`.lsp` v1, 2048 px default) | **Real** | `latent-smartpreview`; matched-profile render consistency tests ([ADR 0003](docs/decisions/0003-smart-preview-format.md)) |
+| Encrypted LAN pairing (Bonjour + Noise XX + 6-digit approval code, Keychain device key) | **Real** | `latent-sync` end-to-end suite (wrong code, revocation, impostor Mac, clock skew) ([ADR 0004](docs/decisions/0004-sync-and-pairing.md)) |
+| Offline editing & two-way per-field revision sync with Qt live reload & full-res export | **Real** | Durable outbox, resumable transfers, conflict preservation ([Phase 3 report](docs/PHASE3_REPORT.md), [Phase 2 report](docs/PHASE2_REPORT.md)) |
+
+### Not Built Yet
+
+Local AI (denoise / masking), export profiles beyond sRGB (Adobe RGB, Display P3, ProPhoto), looks/curves/HSL, layers/masks, Windows support, and remote sync are **not built** and are tracked as explicit items in [`docs/BACKLOG.md`](docs/BACKLOG.md).
+
+> [!TIP]
+> **The one number that proves the colour pipeline:**
+> A synthetic fixture written at exactly 18% of sensor white renders — through LibRaw demosaic → linear ProPhoto → ACEScg → ACES 1.3.1 RRT/ODT → Little CMS → sRGB — to **RGB `(91, 91, 91)`**. That is the Academy's exact design point: the RRT maps scene `0.18` to ~10.4% display luminance (`4.8 / 48` nits), encoding to `1.055 × 0.104^(1/2.4) − 0.055 = 0.356 → 90.8`. Getting `91` requires every stage (demosaic, camera matrix, white point, chromatic adaptation, splines, and ICC transfer function) to be right simultaneously; it is pinned by `eighteen_percent_grey_renders_to_the_aces_srgb_anchor` in [`crates/latent-app/tests/decoder_pipeline.rs`](crates/latent-app/tests/decoder_pipeline.rs).
 
 ---
 
-## Prerequisites (Apple Silicon macOS)
+## Architecture at a Glance
 
-Verified on macOS 27.2.1 (Darwin 27.2.0), Apple M6 (Mac18,5), 24 GB RAM.
+```text
+RAW file ─▶ latent-raw (LibRaw C++ shim)   ─▶ linear 16-bit ProPhoto RGB (D50)
+         ─▶ latent-render                  ─▶ ACEScg scene-linear (AP1, D60, f32)
+         ─▶ latent-edit (EditKernel)       ─▶ crop, exposure, WB, contrast, saturation
+         ─▶ latent-color / latent-gpu      ─▶ ACES 1.3.1 RRT + ODT (CPU banded or wgpu tiles)
+         ─▶ Little CMS 2                   ─▶ display ICC or sRGB export profile
+         ─▶ RenderResult { image, report }
+```
+
+Crate boundaries are enforced by Cargo's dependency graph (see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)):
+
+- `desktop/` (Qt Widgets, C++ / Objective-C++) only talks to `latent-capi` — zero imaging logic and zero SQL live in the UI.
+- `ios/` (SwiftUI) only links `latent-mobile` (`LatentCore.xcframework`) — LibRaw, Little CMS, and Qt are never linked on iOS.
+- `latent-catalog` never touches `latent-raw` or `latent-render`; `latent-color` never depends on `latent-raw`.
+
+---
+
+## Getting Started
+
+### Prerequisites (Apple Silicon macOS)
+
+Developed and verified on macOS 27.2.1 (Darwin 27.2.0), Apple M6 (`Mac18,5`), 24 GB unified memory.
 
 ```sh
-# Rust toolchain (Homebrew or rustup; the code needs >= 1.85, verified with 1.100.0)
+# Rust toolchain (>= 1.85 required; verified with 1.100.0)
 brew install rust            # or: rustup toolchain install stable
 
-# Native libraries and build tools
+# Native libraries and desktop build tools
 brew install libraw little-cms2 qtbase cmake ninja
 
-# Xcode command line tools (clang); the full Xcode is used here for the macOS SDK
+# Xcode Command Line Tools (full Xcode is required for the iOS app)
 xcode-select --install
 ```
 
-Versions this build was developed and measured against:
+<details>
+<summary>Verified component versions &amp; build notes</summary>
 
-| Component | Version |
-|---|---|
-| Rust / cargo | 1.100.0 (Homebrew) |
-| clang (Apple) | 21.0.0 (Xcode 21) |
-| CMake / Ninja | 4.5.1 / 1.13.2 |
-| LibRaw | 0.22.3 (1258 cameras in its table) |
-| Little CMS 2 | 2.19 as linked (`LCMS_VERSION` 2190) |
-| Qt | 6.12.1 (qtbase only: Widgets, Concurrent, Gui, Core) |
-| SQLite | 3.55.0 (bundled, compiled from source by `libsqlite3-sys`) |
+| Component | Verified Version | Linking |
+|---|---|---|
+| Rust / Cargo | 1.100.0 (Homebrew; rustup for iOS targets) | Static (`rlib` / `staticlib`) |
+| Apple `clang` | 21.0.0 (Xcode 21) | Build tool |
+| CMake / Ninja | 4.5.1 / 1.13.2 | Build tools |
+| LibRaw | 0.22.3 (1,258 cameras in table) | Dynamic (`libraw.25.dylib`) |
+| Little CMS 2 | 2.19 (`LCMS_VERSION` 2190) | Dynamic (`liblcms2.2.dylib`) |
+| Qt 6 (`qtbase`) | 6.12.1 (Widgets, Concurrent, Gui, Core) | Dynamic (Homebrew frameworks) |
+| SQLite | 3.55.0 | Static (bundled via `libsqlite3-sys`) |
+| `wgpu` | 26.0.1 (Metal backend on macOS) | Static (`rlib`) |
 
-No other system packages are required. `latent-build` locates LibRaw and Little CMS through
-`pkg-config`, with `LIBRAW_LIB_DIR` / `LCMS2_LIB_DIR` overrides if you install them elsewhere.
+`latent-build` discovers LibRaw and Little CMS via `pkg-config` and honors `LIBRAW_LIB_DIR` / `LCMS2_LIB_DIR` overrides for custom prefixes. Full license and linking details are audited in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
 
-> **Homebrew quirk, handled:** Homebrew's `libraw.pc` advertises `-lstdc++`, which does not
-> exist on Apple platforms. `crates/latent-build` filters it and links `libc++` instead, and
-> prints a build warning when it does. If you see a link error mentioning `stdc++`, that
-> filter has stopped working.
+</details>
 
----
+> [!NOTE]
+> **Homebrew `libraw.pc` quirk (handled automatically):** Homebrew's `libraw.pc` advertises `-lstdc++`, which does not exist on Apple platforms. `crates/latent-build` filters it out, links `libc++` instead, and emits a build warning when doing so.
 
-## Build
+### Build
 
 ```sh
-# Rust core + CLI (release)
+# 1. Rust workspace (core crates, `latent` CLI, `latent-syncd` daemon)
 cargo build --release --workspace
 
-# Desktop shell (Qt). Builds the Rust staticlib first, then CMake + Ninja.
+# 2. macOS Desktop app (builds the Rust staticlib, then Qt via CMake + Ninja)
 ./desktop/build.sh
 ```
 
-The shell is produced as `desktop/build/Latent.app`. It links Qt, LibRaw and Little CMS
-**dynamically** (see `docs/decisions/qt.md` for why that matters for licensing) and the Rust
-core statically.
+`./desktop/build.sh` produces `desktop/build/Latent.app`. It links the Rust core statically and links Qt, LibRaw, and Little CMS **dynamically** (see [`docs/decisions/qt.md`](docs/decisions/qt.md) for the LGPL analysis).
 
-## Run
+For building the iOS companion app (`LatentCore.xcframework` + XcodeGen), see [`ios/README.md`](ios/README.md).
 
-```sh
-# Headless: generate synthetic DNG test files (Latent's own work; no camera data)
-./target/release/latent fixtures /tmp/photos
-
-# Import a folder in place (add-in-place only; originals untouched)
-./target/release/latent import /tmp/photos --verify
-
-# Inspect what the decoder reports about a file, and decode it
-./target/release/latent info /tmp/photos/fixture-hue-sweep.dng --decode
-
-# Render through the real pipeline to a PNG
-./target/release/latent render /tmp/photos/fixture-hue-sweep.dng -o /tmp/out.png
-
-# Benchmark one RAW: per-stage timings and resident memory
-./target/release/latent bench /tmp/photos/fixture-hue-sweep.dng --iterations 3
-
-# Edits use the shared edit store. Temperature is a relative mired offset.
-./target/release/latent edit <id|file> set --exposure 0.75 --temperature 25 --crop 0.1,0.1,0.8,0.8
-./target/release/latent edit <id|file> show|history|undo|redo|reset
-
-# Full-resolution export with the embedded sRGB profile (container from flags or extension)
-./target/release/latent export <id|file> -o out.jpg --quality 90
-./target/release/latent export <id|file> -o out.tif --tiff-bits 16
-
-# Preferences and the disposable preview cache
-./target/release/latent prefs --memory-budget 2048 --thumb-edge 320
-./target/release/latent cache stats|clear
-
-# Catalog inspection
-./target/release/latent list
-./target/release/latent failures
-./target/release/latent integrity
-./target/release/latent diagnostics
-./target/release/latent capabilities --cameras
-
-# Desktop app
-open desktop/build/Latent.app
-# or, pointed at a specific catalog:
-desktop/build/Latent.app/Contents/MacOS/Latent --catalog /tmp/demo.latent --assets /tmp/previews
-```
-
-Default catalog location: `~/Library/Application Support/Latent/default.latent`, with previews
-in `default.previews/` and edit state in `sync/sync.sqlite`. Override with `--catalog` / `--assets`, or `LATENT_DATA_DIR`.
-
-Run `target/release/latent-syncd share <photo>` and `target/release/latent-syncd serve` for a paired iPhone. For a custom library, give Qt and the daemon the same catalog path in its own directory. Set `LATENT_SYNC_STATE_DIR` in both environments when using a custom sync state directory. The Adjustments dock shows the incoming revision and device, and the Export menu uses that state on the original RAW. [Pairing instructions](ios/README.md) · [Desktop verification](docs/PHASE2_REPORT.md)
-
-
-The catalog file must live on a **local disk**. Originals may live anywhere Latent can read,
-including a NAS; they are referenced, never copied into the catalog.
-
-## Test
+### Test
 
 ```sh
 cargo test --release --workspace
 ```
 
-The release workspace suite includes unit tests for the colour transforms, catalog migrations and
-FFI struct layouts; integration tests that decode real (synthetic) DNG files through LibRaw and
-assert the originals are byte-identical afterwards; edit/export tests that commit, undo, redo,
-reopen and decode exported pixels back with an independent decoder. See `docs/TEST_FIXTURES.md`
-for what the fixtures are and are not.
+The workspace test suite (**274 tests**) covers:
+- Color math, ACES 1.3.1 CTL vectors/knot points, and banded vs. single-pass agreement
+- SQLite schema migrations, checksum verification, culling/filtering/smart collections, and C ABI struct layouts
+- End-to-end LibRaw decoding of synthetic DNG fixtures asserting byte-identical originals afterwards
+- Edit commit, undo/redo, restart persistence, and independent JPEG/TIFF/ICC read-back verification
+- `wgpu` GPU tile pipeline tests and Noise XX pairing/offline sync/conflict-resolution tests
+
+See [`docs/TEST_FIXTURES.md`](docs/TEST_FIXTURES.md) for what the synthetic fixtures prove and what requires real camera files.
 
 ---
 
-## Measured performance on this Mac
+## Usage
 
-Machine: Apple M6 (Mac18,5), 12 cores, 24 GB unified memory, macOS 27.2.1. Release build
-(`cargo build --release`, `-O3`, thin LTO). Input: a synthetic uncompressed DNG, 8000×6000
-(48.0 MP, GRBG Bayer, 14-bit levels in a 16-bit container, 92 MB on disk) — comparable in
-pixel count to the Panasonic S1R II benchmark target in spec section 6.
+### Desktop App
 
-```
-$ /usr/bin/time -l latent bench <48 MP DNG> --iterations 3
-run 1: wall   980.7ms | identify 154µs | libraw decode+demosaic 401.2ms | to-working-space 37.3ms | tone+lcms 477.2ms | total 916.0ms
-run 2: wall   936.5ms | identify  63µs | libraw decode+demosaic 381.3ms | to-working-space 22.0ms | tone+lcms 472.8ms | total 876.2ms
-run 3: wall   934.9ms | identify  63µs | libraw decode+demosaic 379.3ms | to-working-space 23.7ms | tone+lcms 471.5ms | total 874.5ms
-mean 950.7ms | best 934.9ms | worst 980.7ms over 3 run(s)
-maximum resident set size: 1758773248 bytes  (1.64 GiB)
-peak memory footprint:     1756137152 bytes  (1.63 GiB)
+```sh
+# Launch against the default catalog
+open desktop/build/Latent.app
+
+# Or point at an isolated catalog and preview directory
+desktop/build/Latent.app/Contents/MacOS/Latent \
+  --catalog /tmp/demo.latent \
+  --assets /tmp/previews
 ```
 
-Smaller images, same pipeline (shell-side wall clock, includes catalog lookup):
+**Default storage paths:**
+- Catalog: `~/Library/Application Support/Latent/default.latent`
+- Disposable preview cache: `~/Library/Application Support/Latent/default.previews/`
+- Shared edit & sync store: `~/Library/Application Support/Latent/sync/sync.sqlite`
 
-| Image | Pixels | Render |
-|---|---|---|
+Override paths with `--catalog` / `--assets`, `LATENT_DATA_DIR`, or `LATENT_SYNC_STATE_DIR`.
+
+> [!IMPORTANT]
+> Keep the SQLite catalog file on a **local disk**. Original RAW files may live anywhere readable (including external drives or a NAS); they are referenced in place and never copied into the catalog.
+
+**Desktop culling shortcuts:** `0`–`5` star ratings · `6`–`9` color labels · `P` pick · `X` reject · `U` unflag.
+
+### Headless CLI (`latent`)
+
+The `latent` binary exercises the exact same `latent-app` API as the desktop shell.
+
+```sh
+# Generate legally clean synthetic DNG test files (no camera data)
+./target/release/latent fixtures /tmp/photos
+
+# Import a folder in place (originals untouched; --verify decodes every file at preview quality)
+./target/release/latent import /tmp/photos --verify
+
+# Inspect decoder metadata and render a RAW through the pipeline (add --gpu for wgpu tiles)
+./target/release/latent info /tmp/photos/fixture-hue-sweep.dng --decode
+./target/release/latent render /tmp/photos/fixture-hue-sweep.dng -o /tmp/out.png
+./target/release/latent render /tmp/photos/fixture-hue-sweep.dng -o /tmp/out-gpu.png --gpu
+
+# Benchmark decode + render timings and memory
+./target/release/latent bench /tmp/photos/fixture-hue-sweep.dng --iterations 3
+
+# Non-destructive edits (shared edit store; temperature is a relative mired offset)
+./target/release/latent edit <id|file> set --exposure 0.75 --temperature 25 --crop 0.1,0.1,0.8,0.8
+./target/release/latent edit <id|file> show|history|undo|redo|reset
+
+# Full-resolution export with embedded sRGB profile (format inferred from flags or extension)
+./target/release/latent export <id|file> -o out.jpg --quality 90
+./target/release/latent export <id|file> -o out.tif --tiff-bits 16
+
+# Preferences, cache, and catalog diagnostics
+./target/release/latent prefs --memory-budget 2048 --thumb-edge 320
+./target/release/latent cache stats|clear
+./target/release/latent list
+./target/release/latent failures
+./target/release/latent integrity
+./target/release/latent diagnostics
+./target/release/latent capabilities --cameras
+```
+
+---
+
+## iPhone Companion and LAN Sync
+
+Latent pairs your Mac and iPhone over the local network with zero cloud involvement. The Mac owns the originals and generates scene-linear ACEScg smart previews (`.lsp`, 2048 px default, ~5–8 MB for 44 MP RAWs); the iPhone edits offline and syncs revisions back over an authenticated Noise XX channel.
+
+```sh
+# 1. Share one photo or the whole catalog and start the LAN endpoint
+./target/release/latent-syncd share <photo>     # or: share-all
+./target/release/latent-syncd serve
+
+# 2. In a second terminal, approve the 6-digit code displayed on the iPhone
+./target/release/latent-syncd approve <6-digit-code>
+```
+
+When the iPhone sends a new revision, the Mac Qt app refreshes the active photo automatically, displays the originating device and revision in the Adjustments dock, and uses the synced parameters for full-resolution RAW exports.
+
+For custom libraries, pass the same catalog path to both Qt and `latent-syncd` (and set `LATENT_SYNC_STATE_DIR` if overriding the sync directory). See [`ios/README.md`](ios/README.md) for XcodeGen setup, iOS Simulator steps, and physical iPhone signing instructions.
+
+---
+
+## Measured Performance
+
+All numbers below are real measurements on an **Apple M6 (`Mac18,5`), 12 cores, 24 GB unified memory, macOS 27.2.1** (`cargo build --release`, `-O3`, thin LTO).
+
+### Current ACES 1.3.1 Pipeline — Real 44.3 MP Panasonic S1R II `.RW2` (8152×5432)
+
+| Backend | `tone + lcms` | Total Render | Peak RSS | Clipped Samples |
+|---|---:|---:|---:|---:|
+| **CPU** (default, banded 16-bit lcms2) | 4.2 s | 4.95 s | 1.66 GiB | **0** (0.0000%) |
+| **GPU** (`--gpu`, `wgpu` 2M-px tiles) | 4.5 s | 5.23 s | 2.78 GiB | **0** (0.0000%) |
+
+- **Why ACES costs more per pixel than Phase 1:** Replacing the simple Phase 1 shoulder (`0.33 s` tone+lcms, `0.015%` clipped samples) with the full Academy ACES 1.3.1 RRT/ODT splines eliminated highlight/gamut clipping on real photos at a higher per-pixel math cost.
+- **Why GPU is not faster than CPU yet:** The `wgpu` tile infrastructure is complete and functional, but `EditKernel` still runs on the CPU, and tile dispatch plus CPU↔GPU buffer copies currently outweigh the compute speedup. Moving `EditKernel` to WGSL and optimizing tile transfers is the primary next performance step.
+
+### Synthetic Fixtures & Little CMS Banding History
+
+Smaller synthetic DNGs (shell-side wall clock including catalog lookup):
+
+| Fixture | Resolution | Render Time |
+|---|---|---:|
 | `fixture-mid-grey.dng` | 128×96 (0.01 MP) | 4.1 ms |
 | `fixture-colour-patches.dng` | 384×256 (0.1 MP) | 15.2 ms |
 | `fixture-hue-sweep.dng` | 800×532 (0.4 MP) | 47 ms |
 
-### What the 48 MP numbers mean, and one change they drove
+<details>
+<summary>Banding optimization note (Phase 1 neutral shoulder on 48 MP synthetic DNG)</summary>
 
-The first implementation ran the Little CMS transform on 32-bit float over the whole image.
-That measured **3.65 s total with 2.30 GiB peak RSS**, of which **3.07 s was Little CMS alone** —
-lcms2's float path is not its optimised one, and the float intermediate is the ~576 MB buffer
-spec section 6 warns about by name.
+The initial float32 full-frame Little CMS pass measured **3.65 s total / 2.30 GiB peak RSS** on an 8000×6000 (48 MP, 92 MB) synthetic DNG — with **3.07 s in Little CMS alone** because lcms2's float path is unoptimized. Processing display-referred values in 256-row 16-bit bands into lcms2's fast integer path dropped that same workload to **0.95 s mean / 1.64 GiB peak RSS** while staying within one 8-bit level of single-pass float (pinned by `banding_produces_the_same_image_as_a_single_pass_would`). Scene-linear values are never quantized.
 
-The display path now processes the image in 256-row bands, quantising *display-referred* values
-to 16 bits and letting Little CMS run its optimised integer path straight into the 8-bit output.
-Result: **0.95 s and 1.64 GiB**, with the tone curve and the profile transform provably producing
-the same pixels as the single-pass float version (asserted to within one 8-bit level by
-`banding_produces_the_same_image_as_a_single_pass_would`). Scene-linear data is never quantised;
-only the display-referred values are, at ~1.5e-5 relative precision against an 8-bit output.
-
-Remaining cost at 48 MP: LibRaw's AHD demosaic (~380-400 ms) is now the dominant stage. That is
-expected and is the first target for the tile/GPU work in the backlog.
+</details>
 
 ---
 
-## Known limitations (honest list)
+## Known Limitations
 
-1. **Grid thumbnails are labelled by what they are.** A tile is either the camera's embedded
-   preview or a real Latent render, and every tile carries the core's own provenance string
-   saying which; the detail view always shows a real decode. Files with no embedded preview get
-   a Latent-render thumbnail at import when `render_thumbnails_on_import` is on (the default),
-   and an honest text placeholder tile when it is off or the render fails.
-2. **No gamut mapping.** Out-of-gamut colours are clipped per channel after the tone curve.
-   Saturated fixture primaries clip visibly (the render report counts them). A real gamut
-   mapping is part of the ACES RRT/ODT work (P2-4).
-3. **Render intent has no visible effect yet.** With matrix/TRC ("shaper") profiles on both
-   sides — which is all phase 1 has — Little CMS resolves relative colorimetric, perceptual and
-   absolute colorimetric to the same matrix. The render report *says this* rather than implying
-   a choice took effect. It becomes meaningful with display profiles carrying AToB/BToA tags.
-4. **Import validates headers by default.** A file truncated after its IFD is catalogued and
-   fails on first render. `--verify` (and the app's Import dialog) decodes every file at preview
-   quality during import and reports undecodable files in the import report and log.
-5. **Rendering is single-threaded and full-frame.** No tiles, no GPU, no preview pyramids.
-   The 48 MP numbers above are what a single core-ish pipeline achieves today.
-6. **Display profile is read once, for the main screen.** Moving the window to another monitor
-   does not re-read that monitor's profile (P2-6).
-7. **Edits adjust, they do not yet grade.** The phase-2 controls are parameter adjustments on
-   the phase-1 display transform; there are no looks, curves or HSL (P4-2), and export offers
-   sRGB only. AI and Windows support remain on the backlog.
-8. **Synthetic fixtures cannot validate camera coverage.** They exercise the decode path; they
-   say nothing about whether a Lumix S9 or a Ricoh GR IV decodes correctly. That needs the
-   owner's own files (spec section 12). `latent capabilities --cameras` prints what the linked
-   LibRaw build claims to know.
+1. **GPU rendering is functional but not yet faster than CPU.** `latent-gpu` runs the ACES 1.3.1 transform in 2M-pixel tiles via `wgpu`, while `EditKernel` remains on the CPU and memory-budget cache enforcement is still pending.
+2. **Export targets sRGB only.** The display transform can target wider gamuts, but `latent export` and the desktop Export menu currently offer sRGB only (16-bit TIFF zero-extends 8-bit display-encoded values and states so in its report).
+3. **Display profile is read once at startup (main screen).** Moving the desktop window to another monitor does not yet re-read that panel's ICC profile (`P2-6`).
+4. **Render intent has no visible effect on matrix/TRC profiles.** Little CMS resolves relative colorimetric, perceptual, and absolute colorimetric identically for matrix/shaper profiles; `RenderReport` states this explicitly rather than implying a change took effect.
+5. **Import validates headers only by default.** Files truncated after their IFD are catalogued and fail on first render unless imported with `--verify` (or via the desktop Import dialog).
+6. **Basic editing controls only.** Exposure, white balance, contrast, saturation, and crop are implemented; looks, curves, HSL, local adjustments, and lens corrections remain on the backlog (`P4`–`P5`).
+7. **Mobile & sync gaps for 0.1.** Physical iPhone + 16 GB Mac acceptance testing (`P3-4`), Qt UI for pairing approval and conflict management (`P3-5`), iPhone Kelvin labels (`P3-6`), smaller lossy smart previews (`P3-7`), and phone undo/redo (`P3-11`) are still open.
+8. **Synthetic fixtures do not prove camera model coverage.** They validate the decode and color pipeline, not proprietary maker notes or compressed sensor layouts. Run `latent capabilities --cameras` to inspect what the linked LibRaw build supports, and test with real camera RAWs.
 
 ---
 
-## Repository layout
+## Repository Layout
 
-```
-Cargo.toml                  workspace; all dependency versions pinned here
+```text
+Cargo.toml                  Workspace root; all third-party dependency versions pinned (`=`)
+THIRD_PARTY_LICENSES.md     Audited inventory of every native library and Rust crate + linking model
 crates/
-  latent-build/             build-time helper: locates LibRaw / Little CMS (never linked)
-  latent-core/              value types, image buffers, BLAKE3 hashing, deterministic IDs
-  latent-color/             matrices, chromatic adaptation, tone curve, Little CMS wrapper
-  latent-raw/               C++ shim over LibRaw + safe Rust wrapper (the only C++ boundary)
-  latent-render/            the pipeline: file -> working space -> display image
-  latent-catalog/           SQLite schema, checksummed migrations, transactional writes
-  latent-app/               the shared application API (import, list, render, availability)
-  latent-capi/              narrow versioned C ABI over latent-app, for the Qt shell
-  latent-cli/               the `latent` binary: import, render, bench, diagnostics
-  latent-dng-fixture/       generator for synthetic, legally clean DNG test files
-desktop/                    Qt Widgets shell (C++ / Objective-C++), CMake build
+  latent-build/             Build-time pkg-config helper for LibRaw & Little CMS (never linked)
+  latent-core/              Value types, image buffers, BLAKE3 hashing, deterministic IDs
+  latent-color/             Working-space matrices, ACES 1.3.1 RRT/ODT, Little CMS C shim
+  latent-raw/               LibRaw C++ shim + safe Rust wrapper (the only C++ crate boundary)
+  latent-meta/              EXIF/GPS/IPTC/XMP parsing, XMP sidecars & export metadata payloads
+  latent-edit/              Shared `latent-edit/v1` parameter model & portable CPU EditKernel
+  latent-gpu/               `wgpu` compute shaders & tile-based GPU pipeline for ACES transform
+  latent-render/            Full RAW-to-display pipeline, CPU/GPU dispatch, render reports, timings
+  latent-catalog/           SQLite schema, checksummed migrations (v1–v6), culling & collections
+  latent-app/               Shared application API (import, catalog, render, edit, export, prefs)
+  latent-capi/              Narrow versioned C ABI over `latent-app` for the Qt shell
+  latent-cli/               `latent` headless driver, exporter, diagnostics, and benchmark CLI
+  latent-smartpreview/      `.lsp` v1 scene-linear ACEScg half-float proxy encoder/decoder
+  latent-sync/              Noise XX encrypted LAN transport, pairing, outbox & per-field merge
+  latent-syncd/             Mac sync endpoint daemon + CLI (`share`, `serve`, `approve`, `devices`)
+  latent-mobile/            iOS C ABI staticlib packaged into `LatentCore.xcframework`
+  latent-dng-fixture/       Generator for synthetic, legally clean DNG 1.4 test fixtures
+desktop/                    macOS Qt Widgets shell (C++ / Objective-C++), CMake + Ninja build
+ios/                        Native SwiftUI iPhone companion app, XcodeGen spec & build script
 docs/
-  SPEC.md                   verbatim copy of the product specification
-  BACKLOG.md                everything not built, as explicit items, with done-items marked
-  PHASE1_REPORT.md          foundation milestone report + real-camera validation addendum
-  PHASE2_REPORT.md          editing milestone report: what shipped, how it was verified
-  TEST_FIXTURES.md          what the synthetic DNGs are, their licence, their limits
-  ARCHITECTURE.md           crate boundaries and the data flow between them
-  decisions/qt.md           the Qt/Rust spike result and the LGPL analysis
-  decisions/0001-*.md       working space, display transform, exposure normalisation
-  screenshots/              captures of the running app
-tools/inspect_png.py        stdlib-only PNG reader used to check rendered output
-THIRD_PARTY_LICENSES.md     every third-party component, its licence and how it is linked
+  SPEC.md                   Verbatim product specification
+  ARCHITECTURE.md           Crate dependency rules, data flow, provenance & durability invariants
+  BACKLOG.md                Authoritative tracker of completed items and remaining roadmap work
+  PHASE1_REPORT.md          Foundation milestone report + real-camera validation
+  PHASE2_REPORT.md          Desktop editing, shared edit store, and ACES 1.3.1 report
+  PHASE3_REPORT.md          iOS companion, smart previews, and LAN sync milestone report
+  TEST_FIXTURES.md          What synthetic DNG fixtures prove, their license, and their limits
+  decisions/                Architecture Decision Records (0001–0008 + qt.md)
+  screenshots/              Captures of the running desktop application
+tools/
+  inspect_png.py            Stdlib-only PNG inspector used to verify rendered output
 ```
 
-## Next actionable tasks
+---
 
-See `docs/BACKLOG.md`. The first three, in order:
+## Documentation
 
-1. **P2-4** Real gamut mapping and a proper display transform (ACES RRT/ODT or documented
-   equivalent) — the item that makes the look photographic instead of honest-but-simple.
-2. **P2-5** Tile-based, GPU-accelerated rendering with bounded caches and an enforced memory
-   budget (the preference for it already persists).
-3. **P2-3 remainder** Output profiles beyond sRGB for export (Adobe RGB, Display P3, ProPhoto).
+| Document | Purpose |
+|---|---|
+| [`docs/SPEC.md`](docs/SPEC.md) | Verbatim product specification and milestone plan |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Crate dependency graph, data flow, provenance rules, and threading model |
+| [`docs/BACKLOG.md`](docs/BACKLOG.md) | Explicit status of completed items and remaining P2–P7 roadmap items |
+| [`docs/PHASE1_REPORT.md`](docs/PHASE1_REPORT.md) | Phase 1 (Foundation) verification and real-camera validation |
+| [`docs/PHASE2_REPORT.md`](docs/PHASE2_REPORT.md) | Phase 2 (Desktop editing, shared store, export, ACES 1.3.1) report |
+| [`docs/PHASE3_REPORT.md`](docs/PHASE3_REPORT.md) | Phase 3 (iOS app, `.lsp` smart previews, Noise XX LAN sync) report |
+| [`ios/README.md`](ios/README.md) | iOS build, simulator launch, LAN pairing, and physical-device signing guide |
+| [`docs/TEST_FIXTURES.md`](docs/TEST_FIXTURES.md) | Synthetic DNG generator design, licensing, and coverage boundaries |
+| [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) | Complete dependency license and dynamic/static linking audit |
+
+<details>
+<summary>Architecture Decision Records (<code>docs/decisions/</code>)</summary>
+
+- [`0001-working-space-and-display-transform.md`](docs/decisions/0001-working-space-and-display-transform.md) — ACEScg working space, LibRaw hand-off, and Phase 1 display transform
+- [`0002-ios-core.md`](docs/decisions/0002-ios-core.md) — Rust core on iOS (rustup targets, C ABI vs. UniFFI, no LibRaw/LCMS on device)
+- [`0003-smart-preview-format.md`](docs/decisions/0003-smart-preview-format.md) — `.lsp` v1 scene-linear half-float smart preview format
+- [`0004-sync-and-pairing.md`](docs/decisions/0004-sync-and-pairing.md) — LAN pairing, Noise XX encryption, and per-field revision sync
+- [`0005-edit-params-v1.md`](docs/decisions/0005-edit-params-v1.md) — Shared `latent-edit/v1` parameter model
+- [`0006-one-edit-store.md`](docs/decisions/0006-one-edit-store.md) — Unified edit store for Qt, CLI, and `latent-syncd`
+- [`0007-aces-display-transform.md`](docs/decisions/0007-aces-display-transform.md) — ACES 1.3.1 RRT/ODT display transform port and validation
+- [`0008-sessions.md`](docs/decisions/0008-sessions.md) — Capture One–style Sessions and sync protocol v2
+- [`qt.md`](docs/decisions/qt.md) — Qt / Rust desktop shell spike and LGPL dynamic-linking analysis
+
+</details>
+
+---
+
+## Next Actionable Tasks
+
+Tracked in [`docs/BACKLOG.md`](docs/BACKLOG.md):
+
+1. **GPU & cache optimization (`P2-5` / `P2-7` follow-up)** — Move `EditKernel` into WGSL shaders, cut tile transfer overhead, and enforce bounded memory/disk caches.
+2. **Wide-gamut export profiles (`P2-3` remainder)** — Expose Adobe RGB, Display P3, and ProPhoto RGB output profiles in `latent export` and the desktop Export menu.
+3. **Per-monitor display profiles (`P2-6`)** — Re-read the active display's ICC profile when the desktop window moves between monitors.
+4. **Physical hardware acceptance & Qt sync UI (`P3-4` / `P3-5`)** — Complete the 7-step acceptance walkthrough on a physical iPhone + 16 GB Mac and surface pairing/conflict controls in Qt.
+5. **Quality & workflow (`P4`)** — Demosaic benchmarking, calibrated camera profiles, Neutral/Standard/Portrait/Vivid looks, highlights/shadows, curves, HSL, and LUT/preset support.
