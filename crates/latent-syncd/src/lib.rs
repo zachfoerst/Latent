@@ -94,8 +94,13 @@ pub fn build_smart_preview(path: &Path, asset_id: &str, long_edge: u32) -> Resul
         produced_by: format!("{} | {} | latent-syncd {}", working.decode_report.summary(), latent_color::WORKING_SPACE_VERSION, env!("CARGO_PKG_VERSION")),
         working_space: latent_color::WORKING_SPACE_NAME.into(),
         working_space_version: latent_color::WORKING_SPACE_VERSION.into(),
-        mantissa_bits: 0, // the format default, see latent_smartpreview::DEFAULT_MANTISSA_BITS
+        mantissa_bits: 0, // v1 only; ignored for default v2
         as_shot_kelvin: working.as_shot_kelvin(),
+        // Default is lossy log/Haar v2 (P3-7). Set LATENT_SMARTPREVIEW_FORCE_V1=1 for near-lossless v1.
+        force_v1: std::env::var_os("LATENT_SMARTPREVIEW_FORCE_V1").is_some(),
+        log_steps_per_stop: 0,
+        detail_qstep: 0,
+        dwt_levels: 0,
     };
     let t = Instant::now();
     let (w, h) = (working.image.width(), working.image.height());

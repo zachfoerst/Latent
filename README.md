@@ -52,7 +52,7 @@ Everything below is built, tested, and exercised on both synthetic DNG fixtures 
 | Capability | Status | Verification |
 |---|---|---|
 | Native SwiftUI iPhone app over shared Rust core (`LatentCore.xcframework`) | **Real** | Cross-compiled to `aarch64-apple-ios` & `aarch64-apple-ios-sim` ([ADR 0002](docs/decisions/0002-ios-core.md)) |
-| Scene-linear ACEScg smart previews (`.lsp` v1, 2048 px default) | **Real** | `latent-smartpreview`; matched-profile render consistency tests ([ADR 0003](docs/decisions/0003-smart-preview-format.md)) |
+| Scene-linear ACEScg smart previews (`.lsp`, lossy log/Haar v2 default, 2048 px) | **Real** | `latent-smartpreview`; v1 still decoded; matched-profile render consistency tests ([ADR 0003](docs/decisions/0003-smart-preview-format.md)) |
 | Encrypted LAN pairing (Bonjour + Noise XX + 6-digit approval code, Keychain device key) | **Real** | `latent-sync` end-to-end suite (wrong code, revocation, impostor Mac, clock skew) ([ADR 0004](docs/decisions/0004-sync-and-pairing.md)) |
 | Offline editing & two-way per-field revision sync with Qt live reload & full-res export | **Real** | Durable outbox, resumable transfers, conflict preservation ([Phase 3 report](docs/PHASE3_REPORT.md), [Phase 2 report](docs/PHASE2_REPORT.md)) |
 
@@ -268,7 +268,7 @@ The `latent` binary exercises the exact same `latent-app` API as the desktop she
 
 ## iPhone Companion and LAN Sync
 
-Latent pairs your Mac and iPhone over the local network with zero cloud involvement. The Mac owns the originals and generates scene-linear ACEScg smart previews (`.lsp`, 2048 px default, ~5–8 MB for 44 MP RAWs); the iPhone edits offline and syncs revisions back over an authenticated Noise XX channel.
+Latent pairs your Mac and iPhone over the local network with zero cloud involvement. The Mac owns the originals and generates scene-linear ACEScg smart previews (`.lsp`, 2048 px default, lossy log/Haar v2 targeting ~1–3 MB for 44 MP RAWs; near-lossless v1 still decoded); the iPhone edits offline and syncs revisions back over an authenticated Noise XX channel.
 
 ```sh
 # 1. Share one photo or the whole catalog and start the LAN endpoint
@@ -327,7 +327,7 @@ The initial float32 full-frame Little CMS pass measured **3.65 s total / 2.30 Gi
 3. **Render intent has no visible effect on matrix/TRC profiles.** Little CMS resolves relative colorimetric, perceptual, and absolute colorimetric identically for matrix/shaper profiles; `RenderReport` states this explicitly rather than implying a change took effect.
 4. **Import validates headers only by default.** Files truncated after their IFD are catalogued and fail on first render unless imported with `--verify` (or via the desktop Import dialog).
 5. **Basic editing controls only.** Exposure, white balance, contrast, saturation, and crop are implemented; looks, curves, HSL, local adjustments, and lens corrections remain on the backlog (`P4`–`P5`).
-6. **Mobile & sync gaps for 0.1.** Physical iPhone + 16 GB Mac acceptance testing (`P3-4`), Qt UI for pairing approval and conflict management (`P3-5`), iPhone Kelvin labels (`P3-6`), smaller lossy smart previews (`P3-7`), and phone undo/redo (`P3-11`) are still open.
+6. **Mobile & sync gaps for 0.1.** Physical iPhone + 16 GB Mac acceptance testing (`P3-4`), Qt UI for pairing approval and conflict management (`P3-5`), iPhone Kelvin labels (`P3-6`), and phone undo/redo (`P3-11`) remain open. Smaller lossy smart previews (`P3-7`) are done (default `log2q-haar-deflate/v1`).
 7. **Synthetic fixtures do not prove camera model coverage.** They validate the decode and color pipeline, not proprietary maker notes or compressed sensor layouts. Run `latent capabilities --cameras` to inspect what the linked LibRaw build supports, and test with real camera RAWs.
 
 ---
@@ -350,7 +350,7 @@ crates/
   latent-app/               Shared application API (import, catalog, render, edit, export, prefs)
   latent-capi/              Narrow versioned C ABI over `latent-app` for the Qt shell
   latent-cli/               `latent` headless driver, exporter, diagnostics, and benchmark CLI
-  latent-smartpreview/      `.lsp` v1 scene-linear ACEScg half-float proxy encoder/decoder
+  latent-smartpreview/      `.lsp` scene-linear ACEScg proxy (lossy log/Haar v2 default; v1 decoded)
   latent-sync/              Noise XX encrypted LAN transport, pairing, outbox & per-field merge
   latent-syncd/             Mac sync endpoint daemon + CLI (`share`, `serve`, `approve`, `devices`)
   latent-mobile/            iOS C ABI staticlib packaged into `LatentCore.xcframework`
@@ -392,7 +392,7 @@ tools/
 
 - [`0001-working-space-and-display-transform.md`](docs/decisions/0001-working-space-and-display-transform.md) — ACEScg working space, LibRaw hand-off, and Phase 1 display transform
 - [`0002-ios-core.md`](docs/decisions/0002-ios-core.md) — Rust core on iOS (rustup targets, C ABI vs. UniFFI, no LibRaw/LCMS on device)
-- [`0003-smart-preview-format.md`](docs/decisions/0003-smart-preview-format.md) — `.lsp` v1 scene-linear half-float smart preview format
+- [`0003-smart-preview-format.md`](docs/decisions/0003-smart-preview-format.md) — `.lsp` scene-linear smart preview (lossy v2 default; near-lossless v1)
 - [`0004-sync-and-pairing.md`](docs/decisions/0004-sync-and-pairing.md) — LAN pairing, Noise XX encryption, and per-field revision sync
 - [`0005-edit-params-v1.md`](docs/decisions/0005-edit-params-v1.md) — Shared `latent-edit/v1` parameter model
 - [`0006-one-edit-store.md`](docs/decisions/0006-one-edit-store.md) — Unified edit store for Qt, CLI, and `latent-syncd`

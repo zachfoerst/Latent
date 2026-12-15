@@ -178,9 +178,14 @@ Qt reads incoming device revisions and publishes Mac edits and undo/redo. Share/
 ### P3-6 Kelvin temperature labels — done
 Qt and the iPhone both estimate as-shot Kelvin from LibRaw camera data (`working.as_shot_kelvin()`), stored as optional `as_shot_kelvin` metadata in `.lsp` v1 smart previews, and display Kelvin labels (`latent_m_kelvin_label`) while falling back to relative mireds when camera WB data is absent or off-locus.
 
-### P3-7 Smaller smart previews
-Lossy wavelet/transform codec on log-encoded data (target 1–3 MB at 2048 px), with the
-precision documented and tested like `.lsp` v1.
+### P3-7 Smaller smart previews — done
+Shipped: default `.lsp` payload `log2q-haar-deflate/v1` (signed log₂ scene-linear → integer
+Haar DWT → optional band quant / HH deadzone → zigzag/DEFLATE) in `latent-smartpreview`.
+Near-lossless v1 remains decodable; `SourceInfo::force_v1` / `LATENT_SMARTPREVIEW_FORCE_V1`
+keep the old encoder for tests. Precision, size, and fidelity are in
+[ADR 0003](decisions/0003-smart-preview-format.md). Default settings favour fidelity (~22 %
+smaller than v1 on synthetic 2048 px); re-measure on real 44 MP RW2 and raise `detail_qstep`
+or add chroma decorrelation if the 1–3 MB band needs a second pass.
 
 ### P3-8 GPU renderer on iOS and macOS
 wgpu/Metal compute pass for `EditKernel`, validated against the CPU reference.

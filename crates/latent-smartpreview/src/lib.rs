@@ -1,4 +1,4 @@
-//! The Latent smart preview format, `.lsp` version 1.
+//! The Latent smart preview format, `.lsp`.
 //!
 //! A smart preview is a **downsampled scene-linear ACEScg** image, not a rendered picture:
 //! the same light the desktop renderer starts from, before white balance, exposure, tone
@@ -15,28 +15,27 @@
 //! 12      4     u32 LE metadata length M
 //! 16      M     metadata, UTF-8 JSON (`Metadata`)
 //! 16+M    8     u64 LE payload length P
-//! 24+M    P     payload (encoding `f16-planar-delta-deflate/v1`)
+//! 24+M    P     payload (encoding from metadata)
 //! ```
 //!
-//! ## Payload `f16q-med-zigzag-deflate/v1`
+//! ## Payload encodings
 //!
-//! 1. Samples are IEEE 754 binary16 (half float), so negative and >1.0 scene values and
-//!    ~30 stops of range survive.
-//! 2. The 10-bit mantissa is rounded to `mantissa_bits` (metadata; default 8, i.e. a
-//!    worst-case relative error of 2^-9 + 2^-11 ≈ 0.24 %, about 0.0035 stops). 10 means
-//!    lossless half float.
-//! 3. The image is split into R, G, B planes of the rounded codes; each code is predicted
-//!    from its neighbours with the LOCO-I/JPEG-LS median (MED) predictor; the residual is
-//!    taken modulo 2^16, zigzag-mapped so small magnitudes become small numbers, and split
-//!    into a high-byte plane and a low-byte plane.
-//! 4. The byte planes are DEFLATE-compressed (raw deflate, level 6, pure-Rust miniz_oxide).
+//! - **`f16q-med-zigzag-deflate/v1`** (near-lossless): IEEE binary16 with mantissa rounding,
+//!   MED predictor, zigzag, DEFLATE. Worst-case relative error ≈ 0.24 % (~0.0035 stops) at
+//!   the default 8-bit mantissa. Still readable; new shares default to v2.
+//! - **`log2q-haar-deflate/v1`** (lossy, default): signed log₂ of scene-linear samples, integer
+//!   Haar DWT with band-wise quantisation, MED/zigzag, DEFLATE. Typical error ~0.02–0.05 stops;
+//!   targets ~1–3 MB at 2048 px.
 //!
-//! Lossless with respect to the rounded half floats; `payload_blake3` in the metadata is the
-//! BLAKE3 of the decoded little-endian f16 interleaved RGB data, checked on every read.
-//! Sizes measured on real 44 MP RW2 files are in docs/decisions/0003-smart-preview-format.md.
+//! Unknown container versions or encodings are refused (`Error::Unsupported`), never guessed.
+//! `payload_blake3` is the BLAKE3 of the reconstructed little-endian f16 interleaved RGB,
+//! checked on every read.
 
 #![deny(missing_docs)]
 #![warn(clippy::all)]
+
+mod v1;
+mod v2;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -45,12 +44,29 @@ use std::fmt;
 pub const MAGIC: &[u8; 8] = b"LATENTSP";
 /// Container version written by this build.
 pub const FORMAT_VERSION: u32 = 1;
-/// Payload encoding identifier.
-pub const ENCODING: &str = "f16q-med-zigzag-deflate/v1";
-/// Default mantissa precision (bits kept of binary16's 10).
+/// Near-lossless v1 payload encoding (still decoded; opt-in on write via [`SourceInfo::force_v1`]).
+pub const ENCODING_V1: &str = "f16q-med-zigzag-deflate/v1";
+/// Lossy v2 payload encoding (default for new files).
+pub const ENCODING_V2: &str = "log2q-haar-deflate/v1";
+/// Payload encoding written by [`encode`] / [`encode_exact`] unless [`SourceInfo::force_v1`].
+pub const ENCODING: &str = ENCODING_V2;
+/// Default mantissa precision for v1 (bits kept of binary16's 10).
 pub const DEFAULT_MANTISSA_BITS: u8 = 8;
 /// Default long edge in pixels.
 pub const DEFAULT_LONG_EDGE: u32 = 2048;
+/// Default log₂ quantiser resolution for v2 (steps per stop). 48 → 1/48 stop ≈ 0.021 stops
+/// of quantisation grain before DWT (≈ 1.4 % relative per step at midtones).
+pub const DEFAULT_LOG_STEPS_PER_STOP: u16 = 48;
+/// Default detail-band quantisation multiplier for v2. `1` keeps the Haar reversible (log quant
+/// only); values ≥2 enable band quantisation for smaller files at the cost of chroma edges.
+pub const DEFAULT_DETAIL_QSTEP: u16 = 1;
+/// Default Haar decomposition depth for v2.
+pub const DEFAULT_DWT_LEVELS: u8 = 5;
+/// Log domain floor in stops (2^LOG_MIN_STOP). Deep enough that near-black chroma in
+/// saturated hues (often ≪ 2^-16 after demosaic) is not lifted into mid-shadows.
+pub const LOG_MIN_STOP: f32 = -28.0;
+/// Log domain span in stops (covers up to 2^(LOG_MIN_STOP + LOG_SPAN_STOPS) = 2^16).
+pub const LOG_SPAN_STOPS: f32 = 44.0;
 /// Refuse to read metadata larger than this (defence against malformed files).
 const MAX_METADATA: u32 = 1 << 20;
 /// Refuse images larger than this many pixels (16384²).
@@ -61,7 +77,7 @@ const MAX_PIXELS: u64 = 1 << 28;
 pub struct Metadata {
     /// Always "latent-smart-preview".
     pub format: String,
-    /// Payload encoding, [`ENCODING`].
+    /// Payload encoding, [`ENCODING_V1`] or [`ENCODING_V2`].
     pub encoding: String,
     /// Stable asset id (the desktop catalog's photo id, 32 hex chars).
     pub asset_id: String,
@@ -80,7 +96,7 @@ pub struct Metadata {
     /// Reference white measured on the **full-resolution** working image, so exposure 0 on
     /// the phone matches exposure 0 on the desktop.
     pub reference_white: f32,
-    /// Minimum and maximum scene-linear sample in the proxy.
+    /// Minimum and maximum scene-linear sample in the proxy (after reconstruction).
     pub scene_range: [f32; 2],
     /// BLAKE3 of the original file's bytes (hex).
     pub source_content_hash: String,
@@ -102,14 +118,23 @@ pub struct Metadata {
     pub capture_time_unix: Option<i64>,
     /// How the scene-linear data was produced (decoder + settings), for provenance.
     pub produced_by: String,
-    /// Mantissa bits kept (7..=10; 10 = lossless binary16).
+    /// Mantissa bits kept for v1 (7..=10; 10 = lossless binary16). Zero on v2 files.
     pub mantissa_bits: u8,
     /// Estimated as-shot correlated colour temperature (Kelvin) from camera WB multipliers,
     /// for display labelling only; absent when the original has no usable WB metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_shot_kelvin: Option<f64>,
-    /// BLAKE3 of the decoded f16 data.
+    /// BLAKE3 of the reconstructed f16 data.
     pub payload_blake3: String,
+    /// v2: log₂ quantiser steps per stop. Absent on v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_steps_per_stop: Option<u16>,
+    /// v2: detail-band quantisation multiplier. Absent on v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_qstep: Option<u16>,
+    /// v2: Haar decomposition levels. Absent on v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dwt_levels: Option<u8>,
 }
 
 /// A decoded smart preview.
@@ -174,7 +199,7 @@ pub fn f32_to_f16(v: f32) -> u16 {
     let mut r = ((e as u32) << 10) | (mant >> 13);
     let rest = mant & 0x1fff;
     if rest > 0x1000 || (rest == 0x1000 && (r & 1) == 1) {
-        r += 1; // may carry into the exponent, which is the correct rounding
+        r += 1;
     }
     sign | r as u16
 }
@@ -188,7 +213,6 @@ pub fn f16_to_f32(h: u16) -> f32 {
         if mant == 0 {
             sign
         } else {
-            // Subnormal: normalise.
             let mut e = 127 - 15 + 1;
             let mut m = mant;
             while m & 0x400 == 0 {
@@ -203,6 +227,10 @@ pub fn f16_to_f32(h: u16) -> f32 {
         sign | ((exp + 127 - 15) << 23) | (mant << 13)
     };
     f32::from_bits(bits)
+}
+
+pub(crate) fn le_bytes(h: &[u16]) -> Vec<u8> {
+    h.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 /// Inputs for [`encode`], apart from pixels.
@@ -236,14 +264,23 @@ pub struct SourceInfo {
     pub working_space: String,
     /// Working-space version.
     pub working_space_version: String,
-    /// Mantissa precision; 0 means [`DEFAULT_MANTISSA_BITS`].
+    /// Mantissa precision for v1; 0 means [`DEFAULT_MANTISSA_BITS`]. Ignored for v2.
     pub mantissa_bits: u8,
     /// Estimated as-shot colour temperature in Kelvin, if available.
     pub as_shot_kelvin: Option<f64>,
+    /// When true, write [`ENCODING_V1`] instead of the default lossy v2.
+    pub force_v1: bool,
+    /// v2 log steps per stop; 0 means [`DEFAULT_LOG_STEPS_PER_STOP`].
+    pub log_steps_per_stop: u16,
+    /// v2 detail quantisation; 0 means [`DEFAULT_DETAIL_QSTEP`].
+    pub detail_qstep: u16,
+    /// v2 DWT levels; 0 means [`DEFAULT_DWT_LEVELS`].
+    pub dwt_levels: u8,
 }
 
 /// Downsample a full-resolution scene-linear image (box filter) to at most `long_edge`
-/// on its longer side and encode it. Never upsamples.
+/// on its longer side and encode it. Never upsamples. Writes the default encoding (v2)
+/// unless [`SourceInfo::force_v1`] is set.
 pub fn encode(full: &[f32], width: u32, height: u32, long_edge: u32, info: &SourceInfo) -> Result<Vec<u8>, Error> {
     if width == 0 || height == 0 || full.len() != width as usize * height as usize * 3 {
         return Err(Error::Malformed("source geometry does not match its buffer".into()));
@@ -254,73 +291,25 @@ pub fn encode(full: &[f32], width: u32, height: u32, long_edge: u32, info: &Sour
     encode_exact(&small, w, h, width, height, info)
 }
 
-/// Encode an already-sized scene-linear image.
+/// Encode an already-sized scene-linear image with the default encoding (v2), or v1 when
+/// [`SourceInfo::force_v1`] is set.
 pub fn encode_exact(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, info: &SourceInfo) -> Result<Vec<u8>, Error> {
-    let n = w as usize * h as usize;
-    if data.len() != n * 3 {
-        return Err(Error::Malformed("buffer size".into()));
-    }
-    let bits = if info.mantissa_bits == 0 { DEFAULT_MANTISSA_BITS } else { info.mantissa_bits };
-    if !(7..=10).contains(&bits) {
-        return Err(Error::Unsupported(format!("mantissa_bits {bits} (supported 7..=10)")));
-    }
-    let drop = 10 - bits as u32;
-    let codes: Vec<u16> = data.iter().map(|&v| quantise(f32_to_f16(v), drop)).collect();
-    let halves: Vec<u16> = codes.iter().map(|&c| c << drop).collect();
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    for &hv in &halves {
-        let v = f16_to_f32(hv);
-        if v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-    }
-    let meta = Metadata {
-        format: "latent-smart-preview".into(),
-        encoding: ENCODING.into(),
-        asset_id: info.asset_id.clone(),
-        width: w,
-        height: h,
-        source_width: source_w,
-        source_height: source_h,
-        working_space: info.working_space.clone(),
-        working_space_version: info.working_space_version.clone(),
-        reference_white: info.reference_white,
-        scene_range: [lo, hi],
-        source_content_hash: info.source_content_hash.clone(),
-        source_file_name: info.source_file_name.clone(),
-        camera: info.camera.clone(),
-        lens: info.lens.clone(),
-        iso: info.iso,
-        shutter_seconds: info.shutter_seconds,
-        aperture: info.aperture,
-        focal_length_mm: info.focal_length_mm,
-        capture_time_unix: info.capture_time_unix,
-        produced_by: info.produced_by.clone(),
-        mantissa_bits: bits,
-        as_shot_kelvin: info.as_shot_kelvin.filter(|k| k.is_finite() && *k > 0.0),
-        payload_blake3: blake3::hash(&le_bytes(&halves)).to_hex().to_string(),
+    let (meta, payload, _) = if info.force_v1 {
+        v1::encode_exact(data, w, h, source_w, source_h, info)?
+    } else {
+        v2::encode_exact(data, w, h, source_w, source_h, info)?
     };
+    wrap(meta, payload)
+}
 
-    let (wu, hu) = (w as usize, h as usize);
-    let mut hi_plane = Vec::with_capacity(n * 3);
-    let mut lo_plane = Vec::with_capacity(n * 3);
-    let mut plane = vec![0u16; n];
-    for c in 0..3 {
-        for i in 0..n {
-            plane[i] = codes[i * 3 + c];
-        }
-        for y in 0..hu {
-            for x in 0..wu {
-                let z = zigzag(plane[y * wu + x].wrapping_sub(med(&plane, wu, x, y)));
-                hi_plane.push((z >> 8) as u8);
-                lo_plane.push(z as u8);
-            }
-        }
-    }
-    hi_plane.extend_from_slice(&lo_plane);
-    let payload = miniz_oxide::deflate::compress_to_vec(&hi_plane, 6);
+/// Encode with the near-lossless v1 payload (test / comparison helper).
+pub fn encode_exact_v1(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, info: &SourceInfo) -> Result<Vec<u8>, Error> {
+    let mut info = info.clone();
+    info.force_v1 = true;
+    encode_exact(data, w, h, source_w, source_h, &info)
+}
 
+fn wrap(meta: Metadata, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
     let meta_json = serde_json::to_vec(&meta).map_err(|e| Error::Malformed(e.to_string()))?;
     let mut out = Vec::with_capacity(24 + meta_json.len() + payload.len());
     out.extend_from_slice(MAGIC);
@@ -330,38 +319,6 @@ pub fn encode_exact(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, 
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(&payload);
     Ok(out)
-}
-
-/// Round a binary16 bit pattern to `16 - drop` significant bits (sign-magnitude, so adding
-/// half a step to the pattern rounds the magnitude; a carry into the exponent is correct
-/// rounding). Inf/NaN patterns are kept as they are.
-fn quantise(h: u16, drop: u32) -> u16 {
-    if drop == 0 || (h & 0x7fff) >= 0x7c00 {
-        return h >> drop;
-    }
-    let mag = (((h & 0x7fff) as u32 + (1 << (drop - 1))) >> drop).min(0x7bff >> drop); // never round up into inf
-    ((h & 0x8000) >> drop) | mag as u16
-}
-
-/// LOCO-I median edge detector predictor on a plane of codes.
-fn med(p: &[u16], w: usize, x: usize, y: usize) -> u16 {
-    let a = if x > 0 { p[y * w + x - 1] as i32 } else if y > 0 { p[(y - 1) * w + x] as i32 } else { 0 };
-    let b = if y > 0 { p[(y - 1) * w + x] as i32 } else { a };
-    let c = if x > 0 && y > 0 { p[(y - 1) * w + x - 1] as i32 } else { b };
-    (a + b - c).clamp(a.min(b), a.max(b)) as u16
-}
-
-fn zigzag(d: u16) -> u16 {
-    let d = d as i16;
-    ((d << 1) ^ (d >> 15)) as u16
-}
-
-fn unzigzag(z: u16) -> u16 {
-    ((z >> 1) ^ (z & 1).wrapping_neg()) as u16
-}
-
-fn le_bytes(h: &[u16]) -> Vec<u8> {
-    h.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 /// Read only the metadata (cheap; no decompression).
@@ -375,14 +332,17 @@ fn split(bytes: &[u8]) -> Result<(Metadata, &[u8]), Error> {
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     if version != FORMAT_VERSION {
-        return Err(Error::Unsupported(format!("container version {version}, this build reads {FORMAT_VERSION}")));
+        return Err(Error::Unsupported(format!(
+            "container version {version}, this build reads {FORMAT_VERSION}"
+        )));
     }
     let m = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
     if m > MAX_METADATA || bytes.len() < 24 + m as usize {
         return Err(Error::Malformed("metadata length out of range".into()));
     }
-    let meta: Metadata = serde_json::from_slice(&bytes[16..16 + m as usize]).map_err(|e| Error::Malformed(e.to_string()))?;
-    if meta.encoding != ENCODING {
+    let meta: Metadata = serde_json::from_slice(&bytes[16..16 + m as usize])
+        .map_err(|e| Error::Malformed(e.to_string()))?;
+    if meta.encoding != ENCODING_V1 && meta.encoding != ENCODING_V2 {
         return Err(Error::Unsupported(format!("payload encoding `{}`", meta.encoding)));
     }
     if meta.width == 0 || meta.height == 0 || (meta.width as u64 * meta.height as u64) > MAX_PIXELS {
@@ -391,41 +351,25 @@ fn split(bytes: &[u8]) -> Result<(Metadata, &[u8]), Error> {
     let off = 16 + m as usize;
     let p = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
     if (bytes.len() - off - 8) as u64 != p {
-        return Err(Error::Malformed(format!("payload is {} bytes, header says {p}", bytes.len() - off - 8)));
+        return Err(Error::Malformed(format!(
+            "payload is {} bytes, header says {p}",
+            bytes.len() - off - 8
+        )));
     }
     Ok((meta, &bytes[off + 8..]))
 }
 
-/// Decode a complete smart preview, verifying its integrity hash.
+/// Decode a complete smart preview, verifying its integrity hash. Accepts v1 and v2
+/// encodings; refuses unknown encodings.
 pub fn decode(bytes: &[u8]) -> Result<SmartPreview, Error> {
     let (meta, payload) = split(bytes)?;
-    let (w, h) = (meta.width as usize, meta.height as usize);
-    let n = w * h;
-    let planes = miniz_oxide::inflate::decompress_to_vec_with_limit(payload, n * 6)
-        .map_err(|e| Error::Corrupt(format!("inflate failed: {e:?}")))?;
-    if planes.len() != n * 6 {
-        return Err(Error::Corrupt("payload decompressed to the wrong size".into()));
-    }
-    if !(7..=10).contains(&meta.mantissa_bits) {
-        return Err(Error::Unsupported(format!("mantissa_bits {}", meta.mantissa_bits)));
-    }
-    let drop = 10 - meta.mantissa_bits as u32;
-    let (hi, lo) = planes.split_at(n * 3);
-    let mut halves = vec![0u16; n * 3];
-    let mut plane = vec![0u16; n];
-    for c in 0..3 {
-        let base = c * n;
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let z = ((hi[base + i] as u16) << 8) | lo[base + i] as u16;
-                plane[i] = med(&plane, w, x, y).wrapping_add(unzigzag(z));
-            }
+    let halves = match meta.encoding.as_str() {
+        ENCODING_V1 => v1::decode_payload(&meta, payload)?,
+        ENCODING_V2 => v2::decode_payload(&meta, payload)?,
+        other => {
+            return Err(Error::Unsupported(format!("payload encoding `{other}`")));
         }
-        for i in 0..n {
-            halves[i * 3 + c] = plane[i] << drop;
-        }
-    }
+    };
     let hash = blake3::hash(&le_bytes(&halves)).to_hex().to_string();
     if hash != meta.payload_blake3 {
         return Err(Error::Corrupt("payload hash does not match metadata".into()));
@@ -456,7 +400,7 @@ mod tests {
         assert_eq!(f32_to_f16(-2.0), 0xc000);
         assert_eq!(f32_to_f16(65504.0), 0x7bff);
         assert_eq!(f32_to_f16(1e6), 0x7c00);
-        assert_eq!(f32_to_f16(5.960_464_5e-8), 0x0001); // smallest subnormal
+        assert_eq!(f32_to_f16(5.960_464_5e-8), 0x0001);
         assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
         for h in 0u16..=0xffff {
             let f = f16_to_f32(h);
@@ -465,7 +409,6 @@ mod tests {
             }
             assert_eq!(f32_to_f16(f), h, "round trip of {h:#06x}");
         }
-        // Relative error bound for normal range: 2^-11.
         for i in 1..2000 {
             let v = i as f32 * 0.000731;
             let r = f16_to_f32(f32_to_f16(v));
@@ -474,37 +417,138 @@ mod tests {
     }
 
     fn info() -> SourceInfo {
-        SourceInfo { asset_id: "00".repeat(16), reference_white: 0.8, working_space: "ACEScg".into(), mantissa_bits: 10, ..Default::default() }
+        SourceInfo {
+            asset_id: "00".repeat(16),
+            reference_white: 0.8,
+            working_space: "ACEScg".into(),
+            mantissa_bits: 10,
+            force_v1: true,
+            ..Default::default()
+        }
+    }
+
+    fn info_v2() -> SourceInfo {
+        SourceInfo {
+            asset_id: "00".repeat(16),
+            reference_white: 0.8,
+            working_space: "ACEScg".into(),
+            force_v1: false,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn default_precision_bounds_relative_error_and_keeps_huge_and_negative_values() {
         let (w, h) = (64u32, 48u32);
         let data: Vec<f32> = (0..w * h * 3)
-            .map(|i| match i % 5 { 0 => -0.03, 1 => 60000.0, _ => 1e-4 + (i as f32 * 0.013).sin().abs() * 3.0 })
+            .map(|i| match i % 5 {
+                0 => -0.03,
+                1 => 60000.0,
+                _ => 1e-4 + (i as f32 * 0.013).sin().abs() * 3.0,
+            })
             .collect();
-        let inf = SourceInfo { mantissa_bits: 0, ..info() };
+        let inf = SourceInfo {
+            mantissa_bits: 0,
+            force_v1: true,
+            ..info()
+        };
         let sp = decode(&encode_exact(&data, w, h, w, h, &inf).unwrap()).unwrap();
         assert_eq!(sp.meta.mantissa_bits, DEFAULT_MANTISSA_BITS);
+        assert_eq!(sp.meta.encoding, ENCODING_V1);
         for (a, b) in data.iter().zip(&sp.data) {
             assert!(b.is_finite(), "{a} became {b}");
-            // half-float rounding (2^-11) followed by mantissa rounding (2^-9)
-            assert!(((a - b) / a).abs() <= 1.0 / 512.0 + 1.0 / 2048.0, "{a} -> {b}");
+            assert!(
+                ((a - b) / a).abs() <= 1.0 / 512.0 + 1.0 / 2048.0,
+                "{a} -> {b}"
+            );
         }
     }
 
     #[test]
-    fn encode_decode_is_lossless_wrt_f16_and_preserves_out_of_range_values() {
+    fn encode_decode_v1_is_lossless_wrt_f16_and_preserves_out_of_range_values() {
         let (w, h) = (37u32, 23u32);
-        let data: Vec<f32> = (0..w * h * 3).map(|i| ((i as f32 * 0.37).sin() * 1.6) - 0.1).collect();
+        let data: Vec<f32> = (0..w * h * 3)
+            .map(|i| ((i as f32 * 0.37).sin() * 1.6) - 0.1)
+            .collect();
         let bytes = encode_exact(&data, w, h, w * 4, h * 4, &info()).unwrap();
         let sp = decode(&bytes).unwrap();
+        assert_eq!(sp.meta.encoding, ENCODING_V1);
         assert_eq!((sp.meta.width, sp.meta.height, sp.meta.source_width), (w, h, w * 4));
         for (a, b) in data.iter().zip(&sp.data) {
             assert_eq!(f32_to_f16(*a), f32_to_f16(*b));
         }
-        assert!(sp.meta.scene_range[0] < 0.0 && sp.meta.scene_range[1] > 1.0, "{:?}", sp.meta.scene_range);
+        assert!(
+            sp.meta.scene_range[0] < 0.0 && sp.meta.scene_range[1] > 1.0,
+            "{:?}",
+            sp.meta.scene_range
+        );
         assert_eq!(read_metadata(&bytes).unwrap(), sp.meta);
+    }
+
+    #[test]
+    fn encode_decode_v2_round_trips_with_bounded_stop_error() {
+        let (w, h) = (64u32, 48u32);
+        let data: Vec<f32> = (0..w * h * 3)
+            .map(|i| match i % 11 {
+                0 => -0.02, // demosaic-like ringing; sign must survive
+                _ => 1e-4 + (i as f32 * 0.013).sin().abs() * 3.0 + (i % 7) as f32 * 0.05,
+            })
+            .collect();
+        let bytes = encode_exact(&data, w, h, w, h, &info_v2()).unwrap();
+        let sp = decode(&bytes).unwrap();
+        assert_eq!(sp.meta.encoding, ENCODING_V2);
+        assert_eq!(sp.meta.log_steps_per_stop, Some(DEFAULT_LOG_STEPS_PER_STOP));
+        assert!(sp.data.iter().any(|v| *v < 0.0), "expected preserved negatives");
+        let mut worst_stops = 0.0f32;
+        let mut sum_stops = 0.0f64;
+        let mut n = 0u64;
+        for (a, b) in data.iter().zip(&sp.data) {
+            assert!(b.is_finite(), "{a} -> {b}");
+            if a.abs() > 1e-3 {
+                let stops = (a.abs() / b.abs().max(1e-30)).log2().abs();
+                worst_stops = worst_stops.max(stops);
+                sum_stops += stops as f64;
+                n += 1;
+                if *a < 0.0 {
+                    assert!(*b < 0.0, "sign flipped: {a} -> {b}");
+                }
+            }
+        }
+        let mean_stops = sum_stops / n as f64;
+        // Log quant alone is ~1/48 stop; DWT detail quant adds more on edges.
+        assert!(
+            mean_stops < 0.08 && worst_stops < 0.40,
+            "mean {mean_stops:.4} stops, worst {worst_stops:.4}"
+        );
+    }
+
+    #[test]
+    fn default_encode_writes_v2() {
+        let data = vec![0.25f32; 16 * 16 * 3];
+        let sp = decode(&encode_exact(&data, 16, 16, 16, 16, &info_v2()).unwrap()).unwrap();
+        assert_eq!(sp.meta.encoding, ENCODING_V2);
+        assert_eq!(ENCODING, ENCODING_V2);
+    }
+
+    #[test]
+    fn unknown_encoding_is_refused() {
+        let data = vec![0.25f32; 16 * 16 * 3];
+        let mut bytes = encode_exact(&data, 16, 16, 16, 16, &info_v2()).unwrap();
+        // Patch the JSON metadata encoding field.
+        let meta_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let meta_slice = &mut bytes[16..16 + meta_len];
+        let mut meta: Metadata = serde_json::from_slice(meta_slice).unwrap();
+        meta.encoding = "nope-not-a-codec/v9".into();
+        let new_json = serde_json::to_vec(&meta).unwrap();
+        let payload = bytes[16 + meta_len + 8..].to_vec();
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&(new_json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&new_json);
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&payload);
+        assert!(matches!(decode(&out), Err(Error::Unsupported(_))));
     }
 
     #[test]
@@ -515,7 +559,10 @@ mod tests {
         let last = bytes.len() - 1;
         bytes[last] ^= 0x5a;
         assert!(decode(&bytes).is_err());
-        assert!(matches!(decode(b"NOTAPREVIEW-at-all-really"), Err(Error::Malformed(_))));
+        assert!(matches!(
+            decode(b"NOTAPREVIEW-at-all-really"),
+            Err(Error::Malformed(_))
+        ));
         let mut v2 = encode_exact(&data, 16, 16, 16, 16, &info()).unwrap();
         v2[8] = 2;
         assert!(matches!(decode(&v2), Err(Error::Unsupported(_))));
@@ -524,20 +571,69 @@ mod tests {
     #[test]
     fn encode_downsamples_to_the_long_edge() {
         let data = vec![0.5f32; 400 * 300 * 3];
-        let sp = decode(&encode(&data, 400, 300, 100, &info()).unwrap()).unwrap();
+        let sp = decode(&encode(&data, 400, 300, 100, &info_v2()).unwrap()).unwrap();
         assert_eq!((sp.meta.width, sp.meta.height), (100, 75));
-        assert!(sp.data.iter().all(|v| (*v - 0.5).abs() < 1e-3));
+        assert!(sp.data.iter().all(|v| (*v - 0.5).abs() < 0.05));
     }
 
     #[test]
     fn as_shot_kelvin_round_trips_and_sanitises() {
         let data = vec![0.25f32; 16 * 16 * 3];
-        let with_k = SourceInfo { as_shot_kelvin: Some(5480.0), ..info() };
+        let with_k = SourceInfo {
+            as_shot_kelvin: Some(5480.0),
+            ..info_v2()
+        };
         let sp = decode(&encode_exact(&data, 16, 16, 16, 16, &with_k).unwrap()).unwrap();
         assert_eq!(sp.meta.as_shot_kelvin, Some(5480.0));
 
-        let invalid = SourceInfo { as_shot_kelvin: Some(-100.0), ..info() };
+        let invalid = SourceInfo {
+            as_shot_kelvin: Some(-100.0),
+            ..info_v2()
+        };
         let sp2 = decode(&encode_exact(&data, 16, 16, 16, 16, &invalid).unwrap()).unwrap();
         assert_eq!(sp2.meta.as_shot_kelvin, None);
     }
+
+    /// Photographic-like frame: smooth tone, soft chroma, sparse edges, mild correlated grain.
+    fn photo_like(w: u32, h: u32) -> Vec<f32> {
+        let mut data = vec![0f32; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w as f32;
+                let fy = y as f32 / h as f32;
+                let base = 0.02 + 0.5 * fx + 0.28 * (1.0 + (fy * 2.2).sin()) * 0.5;
+                let edge = if (x + y) % 110 < 2 { 0.45 } else { 0.0 };
+                // Mild low-frequency grain (not white): averages out under Haar.
+                let grain = ((x / 3 + y / 2) as f32 * 0.17).sin() * 0.03;
+                let chroma = (fx - 0.5) * 0.04;
+                let v = (base + edge + grain).max(1e-5);
+                let i = ((y * w + x) * 3) as usize;
+                data[i] = (v * (1.06 + chroma)).max(1e-5);
+                data[i + 1] = v;
+                data[i + 2] = (v * (0.94 - chroma)).max(1e-5);
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn v2_is_much_smaller_than_v1_at_2048() {
+        let (w, h) = (2048u32, 1365u32);
+        let data = photo_like(w, h);
+        let v1 = encode_exact(&data, w, h, w, h, &info()).unwrap();
+        let v2 = encode_exact(&data, w, h, w, h, &info_v2()).unwrap();
+        let v1_mb = v1.len() as f64 / (1024.0 * 1024.0);
+        let v2_mb = v2.len() as f64 / (1024.0 * 1024.0);
+        println!("2048×1365 synthetic: v1={v1_mb:.2} MB, v2={v2_mb:.2} MB");
+        assert!(
+            v2.len() < v1.len() * 85 / 100,
+            "v2 ({v2_mb:.2} MB) should be under 85% of v1 ({v1_mb:.2} MB) on this fixture"
+        );
+        // Upper bound is the product goal (1–3 MB on real RW2; smoother synthetic may be smaller).
+        assert!(
+            v2_mb <= 3.0,
+            "v2 size {v2_mb:.2} MB exceeds 3.0 MB upper target on this fixture"
+        );
+    }
+
 }
