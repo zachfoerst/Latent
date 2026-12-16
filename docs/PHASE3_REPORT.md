@@ -87,12 +87,14 @@ The subsequent desktop integration completed Qt display, Mac Kelvin labels and f
 - **No physical-iPhone run.** It needs the owner's Apple ID or team for signing (steps in `ios/README.md`). Phone render times have been measured only in the simulator: 68 ms for the first full-screen render including the preview decode, 6–8 ms for re-renders.
 - **The Qt desktop does not show synced edits yet.** Phase 2 owns desktop editing. Synced edits live in `sync.sqlite` and are visible and editable through `latent-syncd` (`edits`, `edit`, `render`, `render-full`). Full-resolution **JPEG/TIFF** export of synced edits depends on phase 2's exporter; `render-full` writes PNG.
 - **Kelvin labels.** Temperature is a relative (mired) offset until `cam_mul` is exposed (P3-6).
-- Smart previews are larger than ideal at 5–8 MB (P3-7). The renderer is CPU only, with no GPU path (P3-8). The Mac key is stored in a file rather than the Keychain (P3-9).
+- Smart previews default to the P3-7 lossy log-MED codec (legacy half-float still readable).
+- GPU `EditKernel` exists in `latent-gpu` (P3-8); the phone ABI still renders on CPU.
+- Mac sync identity uses the Keychain with sqlite migration (P3-9).
 
 ## Decisions
 
 - `docs/decisions/0002-ios-core.md`: rustup for iOS targets; C ABI over UniFFI; no LibRaw or LCMS on device; CPU reference first.
-- `docs/decisions/0003-smart-preview-format.md`: `.lsp` v1 with f16 and an 8-bit mantissa, MED/zigzag/deflate; 2048 px default.
+- `docs/decisions/0003-smart-preview-format.md`: `.lsp` container v1; default `log-med-zigzag-deflate/v1`, legacy f16 path still readable; 2048 px default.
 - `docs/decisions/0004-sync-and-pairing.md`: Noise XX, code typed on the Mac, per-field revision merge, outbox.
 - `docs/decisions/0005-edit-params-v1.md`: the edit model, and **the list the desktop phase 2 branch must reconcile**.
 
@@ -117,7 +119,6 @@ None for the build. The physical-device run needs the owner's signing team.
 
 ## Next tasks
 
-1. Owner: install on an iPhone (`ios/README.md`). Pair it on the same Wi-Fi, then run the offline-edit and reconnect walkthrough on hardware.
-2. Merge with phase 2 and do the 0005 reconciliation. Show synced edits in Qt and export JPEG/TIFF from the synced params (P3-5, P3-10). Then run the matched-profile comparison (spec acceptance step 6).
-3. Expose `cam_mul` → Kelvin labels (P3-6). Lossy smart-preview codec (P3-7).
-4. Measure render latency and memory on a physical iPhone. Decide on GPU (P3-8).
+1. Owner: install on an iPhone (`ios/README.md`). Run `docs/P3-4_CHECKLIST.md` / `scripts/p3-4-mac-half.sh` on hardware (Wi-Fi drop, matched-profile).
+2. Optionally wire `latent-gpu` EditKernel into `latent-mobile` if device timings need it.
+3. Flutter catch-up for multi-Mac UI / background registration (Swift is canonical).

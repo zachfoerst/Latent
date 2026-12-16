@@ -10,6 +10,7 @@ description = "GPU-accelerated rendering for Latent: wgpu compute shaders for AC
 [dependencies]
 latent-color.workspace = true
 latent-core.workspace = true
+latent-edit.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true

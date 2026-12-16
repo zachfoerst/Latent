@@ -357,6 +357,8 @@ impl ServerStore {
     }
 
     /// Stored server identity (hex), creating one on first use.
+    ///
+    /// Prefer [`crate::load_server_identity`] on macOS so the private key lives in the Keychain.
     pub fn identity_hex(&self, generate: impl FnOnce() -> String) -> Result<String> {
         if let Some(v) = self.meta("identity")? {
             return Ok(v);
@@ -364,6 +366,17 @@ impl ServerStore {
         let v = generate();
         Self::set_meta(&self.conn, "identity", &v)?;
         Ok(v)
+    }
+
+    /// Raw `identity` meta value, if any (used when migrating into the Keychain).
+    pub fn meta_identity(&self) -> Result<Option<String>> {
+        self.meta("identity")
+    }
+
+    /// Remove the private identity from sqlite after a successful Keychain migration.
+    pub fn clear_meta_identity(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE key='identity'", [])?;
+        Ok(())
     }
 
     /// Server display name.

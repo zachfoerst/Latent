@@ -1,20 +1,23 @@
-//! GPU rendering pipeline for ACES display transform.
+//! GPU rendering pipeline for EditKernel and ACES display transform.
 
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 use crate::context::{GpuContext, GpuError};
 use crate::shaders;
+use latent_edit::{EditKernel, EditKernelGpuUniforms, EditParams};
 
 /// Maximum pixels per tile (conservative limit to stay within dispatch workgroup count).
 /// 65535 workgroups * 64 threads = ~4M pixels max, but we use 2M for safety.
 const MAX_PIXELS_PER_TILE: usize = 2_000_000;
 
-/// GPU-accelerated renderer for the ACES display transform.
+/// GPU-accelerated renderer for EditKernel and the ACES display transform.
 pub struct GpuRenderer {
     context: Arc<GpuContext>,
+    edit_pipeline: wgpu::ComputePipeline,
     aces_pipeline: wgpu::ComputePipeline,
     srgb_pipeline: wgpu::ComputePipeline,
+    edit_bind_group_layout: wgpu::BindGroupLayout,
     aces_bind_group_layout: wgpu::BindGroupLayout,
     srgb_bind_group_layout: wgpu::BindGroupLayout,
 }
@@ -22,6 +25,43 @@ pub struct GpuRenderer {
 impl GpuRenderer {
     /// Create a new GPU renderer.
     pub fn new(context: Arc<GpuContext>) -> Result<Self, GpuError> {
+        // EditKernel: uniform + input + output
+        let edit_bind_group_layout = context.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("EditKernel Bind Group Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
         // Create ACES bind group layout
         let aces_bind_group_layout = context.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ACES Bind Group Layout"),
@@ -80,6 +120,27 @@ impl GpuRenderer {
             ],
         });
 
+        // Create EditKernel pipeline
+        let edit_shader = context.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("EditKernel Shader"),
+            source: wgpu::ShaderSource::Wgsl(shaders::EDIT_KERNEL_SHADER.into()),
+        });
+
+        let edit_pipeline_layout = context.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("EditKernel Pipeline Layout"),
+            bind_group_layouts: &[&edit_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let edit_pipeline = context.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("EditKernel Compute Pipeline"),
+            layout: Some(&edit_pipeline_layout),
+            module: &edit_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         // Create ACES RRT/ODT pipeline
         let aces_shader = context.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ACES RRT/ODT Shader"),
@@ -124,11 +185,167 @@ impl GpuRenderer {
 
         Ok(Self {
             context,
+            edit_pipeline,
             aces_pipeline,
             srgb_pipeline,
+            edit_bind_group_layout,
             aces_bind_group_layout,
             srgb_bind_group_layout,
         })
+    }
+
+    /// Apply the EditKernel on the GPU (scene-linear AP1 RGB interleaved f32).
+    ///
+    /// Mirrors [`latent_edit::EditKernel::process_scene_row`]: WB 3×3, gain, contrast
+    /// power (pivot 0.18), saturation, using the given ACEScg luma coefficients.
+    pub fn process_edit_kernel(
+        &self,
+        input: &[f32],
+        wb: [[f32; 3]; 3],
+        gain: f32,
+        contrast_power: f32,
+        saturation: f32,
+        luma: [f32; 3],
+    ) -> Result<Vec<f32>, GpuError> {
+        if input.len() % 3 != 0 {
+            return Err(GpuError::ComputeDispatch("incomplete RGB pixel".into()));
+        }
+        let uniforms = EditKernelGpuUniforms {
+            wb_rows: [
+                [wb[0][0], wb[0][1], wb[0][2], 0.0],
+                [wb[1][0], wb[1][1], wb[1][2], 0.0],
+                [wb[2][0], wb[2][1], wb[2][2], 0.0],
+            ],
+            gain,
+            contrast_power,
+            saturation,
+            luma,
+        };
+        self.process_edit_kernel_uniforms(input, &uniforms)
+    }
+
+    /// Apply EditKernel from sanitised [`EditParams`] and `reference_white`.
+    pub fn process_edit_params(
+        &self,
+        input: &[f32],
+        params: &EditParams,
+        reference_white: f32,
+    ) -> Result<Vec<f32>, GpuError> {
+        let uniforms = EditKernel::new(params, reference_white).gpu_uniforms();
+        self.process_edit_kernel_uniforms(input, &uniforms)
+    }
+
+    /// Apply EditKernel using a pre-packed [`EditKernelGpuUniforms`] buffer.
+    pub fn process_edit_kernel_uniforms(
+        &self,
+        input: &[f32],
+        uniforms: &EditKernelGpuUniforms,
+    ) -> Result<Vec<f32>, GpuError> {
+        if input.len() % 3 != 0 {
+            return Err(GpuError::ComputeDispatch("incomplete RGB pixel".into()));
+        }
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut output = Vec::with_capacity(input.len());
+        for tile in input.chunks(MAX_PIXELS_PER_TILE * 3) {
+            output.extend(self.process_edit_tile(tile, uniforms)?);
+        }
+        Ok(output)
+    }
+
+    fn process_edit_tile(
+        &self,
+        input: &[f32],
+        uniforms: &EditKernelGpuUniforms,
+    ) -> Result<Vec<f32>, GpuError> {
+        let pixel_count = input.len() / 3;
+        if pixel_count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let uniform_bytes = uniforms.as_bytes();
+        let uniform_buffer = self.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("EditKernel Uniforms"),
+            contents: &uniform_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let input_buffer = self.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("EditKernel Input"),
+            contents: bytemuck::cast_slice(input),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let output_buffer = self.context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("EditKernel Output"),
+            size: (input.len() * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("EditKernel Bind Group"),
+            layout: &self.edit_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: input_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("EditKernel Compute Encoder"),
+        });
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("EditKernel Compute Pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.edit_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let workgroup_count = (pixel_count as u32 + 63) / 64;
+            pass.dispatch_workgroups(workgroup_count, 1, 1);
+        }
+
+        let staging_buffer = self.context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("EditKernel Staging"),
+            size: output_buffer.size(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        encoder.copy_buffer_to_buffer(&output_buffer, 0, &staging_buffer, 0, output_buffer.size());
+        self.context.queue.submit(std::iter::once(encoder.finish()));
+
+        let buffer_slice = staging_buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+
+        self.context.device.poll(wgpu::PollType::wait()).map_err(|e| GpuError::ComputeDispatch(e.to_string()))?;
+
+        receiver.recv().map_err(|e| GpuError::ComputeDispatch(e.to_string()))?.map_err(|e| {
+            GpuError::ComputeDispatch(format!("buffer mapping failed: {:?}", e))
+        })?;
+
+        let data = buffer_slice.get_mapped_range();
+        let result: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        staging_buffer.unmap();
+
+        Ok(result)
     }
 
     /// Process an image through the ACES display transform on the GPU.

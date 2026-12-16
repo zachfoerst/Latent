@@ -351,6 +351,21 @@ public:
     /// `created` is false when no automatic backup was due (not an error).
     bool maybeAutoBackup(bool *created, BackupEntry *out, QString *error);
     QVector<BackupEntry> listBackups(const QString &destDir = QString()) const;
+
+    /// Share a photo with paired devices (builds a smart preview).
+    bool sharePhoto(const QString &photoId, LatentShareReport *out, QString *error);
+    bool unsharePhoto(const QString &photoId, QString *error);
+    bool isShared(const QString &photoId, bool *outShared, QString *error) const;
+    QVector<LatentSharedAsset> sharedAssets(QString *error) const;
+    QVector<LatentPairingRequest> pendingPairings(QString *error) const;
+    bool approvePairing(qint64 requestId, const QString &code, QString *error);
+    bool denyPairing(qint64 requestId, QString *error);
+    QVector<LatentSyncDevice> syncDevices(QString *error) const;
+    bool revokeDevice(const QString &devicePrefix, QString *error);
+    QVector<LatentSyncConflict> syncConflicts(bool openOnly, QString *error) const;
+    bool resolveConflict(qint64 conflictId, bool takeDevice, QString *error);
+    QString syncFingerprint(QString *error) const;
+
     /// Close the open library handle (needed before restoring a backup over the live files).
     void close() { m_handle.reset(); }
 

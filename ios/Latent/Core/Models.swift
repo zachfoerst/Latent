@@ -298,12 +298,14 @@ enum JSONValue: Codable, Equatable, Sendable, CustomStringConvertible {
     }
 }
 
-struct ServerInfo: Codable, Equatable, Sendable {
+struct ServerInfo: Codable, Equatable, Sendable, Identifiable {
+    var id: String { server_id }
     let server_id: String
     let server_name: String
     let public_key: String
     let fingerprint: String
     let address: String
+    var active: Bool = false
 }
 
 struct CoreStatus: Codable, Equatable, Sendable {
@@ -311,6 +313,7 @@ struct CoreStatus: Codable, Equatable, Sendable {
     let fingerprint: String
     let device_name: String
     let server: ServerInfo?
+    var servers: [ServerInfo] = []
     let outbox: Int
     let open_conflicts: Int
     let abi: Int

@@ -1,13 +1,15 @@
 //! GPU-accelerated rendering for Latent.
 //!
-//! The host applies edits and sends scene-linear AP1 tiles to wgpu.
-//! Little CMS converts the returned display-linear AP1 to the destination profile.
+//! wgpu compute covers both [`EditKernel`](latent_edit::EditKernel) (WB, gain, contrast,
+//! saturation) and the ACES RRT/ODT. Crop/resample stay on the host. Little CMS converts
+//! the returned display-linear AP1 to the destination profile.
 //!
 //! ## Pipeline
 //!
 //! ```text
 //!   scene-linear ACEScg (f32)
-//!     |  EditKernel (exposure, temperature, tint, contrast, saturation, crop)
+//!     |  EditKernel on GPU (exposure, temperature, tint, contrast, saturation)
+//!     |  (crop/resample remain on the host)
 //!     v
 //!   edited scene-linear (f32)
 //!     |  ACES RRT (glow, red modifier, desaturation, c5 spline)

@@ -117,6 +117,49 @@ pub struct EditKernel {
 /// Contrast pivot in display-normalised luminance (18% grey).
 pub const CONTRAST_PIVOT: f32 = 0.18;
 
+/// Uniform pack for the wgpu EditKernel compute shader (`latent-gpu`).
+///
+/// `wb_rows` are the three CPU matrix rows as `vec4` (xyz + pad). The WGSL side stores
+/// those rows as `mat3x3` columns and multiplies on the left by RGB, matching
+/// [`latent_color::Mat3f::transform`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditKernelGpuUniforms {
+    /// White-balance matrix rows as three padded `vec4`s.
+    pub wb_rows: [[f32; 4]; 3],
+    /// Exposure gain (`2^ev / reference_white`).
+    pub gain: f32,
+    /// Contrast power curve exponent (1.0 = identity).
+    pub contrast_power: f32,
+    /// Saturation factor (`1 + s/100`).
+    pub saturation: f32,
+    /// ACEScg luminance coefficients.
+    pub luma: [f32; 3],
+}
+
+impl EditKernelGpuUniforms {
+    /// Pack into a tightly laid-out uniform buffer (3×vec4 + scalars + luma vec4).
+    pub fn as_bytes(self) -> [u8; 80] {
+        let mut out = [0u8; 80];
+        let mut write = |offset: usize, value: f32| {
+            out[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        };
+        for (i, row) in self.wb_rows.iter().enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                write(i * 16 + j * 4, v);
+            }
+        }
+        write(48, self.gain);
+        write(52, self.contrast_power);
+        write(56, self.saturation);
+        write(60, 0.0);
+        write(64, self.luma[0]);
+        write(68, self.luma[1]);
+        write(72, self.luma[2]);
+        write(76, 0.0);
+        out
+    }
+}
+
 impl EditKernel {
     /// Build the kernel for one parameter set.
     pub fn new(params: &EditParams, reference_white: f32) -> Self {
@@ -132,6 +175,25 @@ impl EditKernel {
             // exposure/reference white are folded into `gain` above, so the shared tone
             // curve runs with unit gain and only contributes the ACES transform and clamp.
             tone: DisplayTransform::default(),
+        }
+    }
+
+    /// GPU uniform pack mirroring the fields used by [`Self::process_scene_row`].
+    pub fn gpu_uniforms(&self) -> EditKernelGpuUniforms {
+        // Reconstruct rows from columns (Mat3f storage is private).
+        let c0 = self.wb.transform([1.0, 0.0, 0.0]);
+        let c1 = self.wb.transform([0.0, 1.0, 0.0]);
+        let c2 = self.wb.transform([0.0, 0.0, 1.0]);
+        EditKernelGpuUniforms {
+            wb_rows: [
+                [c0[0], c1[0], c2[0], 0.0],
+                [c0[1], c1[1], c2[1], 0.0],
+                [c0[2], c1[2], c2[2], 0.0],
+            ],
+            gain: self.gain,
+            contrast_power: self.contrast_power,
+            saturation: self.saturation,
+            luma: self.luma,
         }
     }
 

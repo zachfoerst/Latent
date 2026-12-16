@@ -7,21 +7,26 @@ struct MacView: View {
     @StateObject private var discovery = Discovery()
     @State private var manualAddress = ""
     @State private var pairing: PairingState = .idle
-    @State private var confirmForget = false
+    @State private var confirmForgetId: String?
     @State private var reconnectError: String?
 
     enum PairingState: Equatable {
         case idle, connecting(String), showCode(String, String), failed(String)
     }
 
+    private var pairedServers: [ServerInfo] {
+        let listed = model.status?.servers ?? []
+        if listed.isEmpty, let s = model.status?.server { return [s] }
+        return listed
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                if let s = model.status?.server {
-                    pairedSection(s)
-                } else {
-                    pairSection
+                if !pairedServers.isEmpty {
+                    pairedSection
                 }
+                pairSection
                 if !model.conflicts.isEmpty { conflictSection }
                 Section("This iPhone") {
                     LabeledContent("Name", value: model.status?.device_name ?? "—")
@@ -40,36 +45,71 @@ struct MacView: View {
             .onAppear { discovery.start() }
             .onDisappear { discovery.stop() }
             .task { await autoPairIfRequested() }
+            .confirmationDialog(
+                "Forget this Mac?",
+                isPresented: Binding(
+                    get: { confirmForgetId != nil },
+                    set: { if !$0 { confirmForgetId = nil } }
+                )
+            ) {
+                Button("Forget", role: .destructive) {
+                    if let id = confirmForgetId { model.forgetMac(id: id) }
+                    confirmForgetId = nil
+                }
+                Button("Cancel", role: .cancel) { confirmForgetId = nil }
+            } message: {
+                Text("Downloaded previews and unsent edits stay on this iPhone. To sync again you will need to pair again.")
+            }
         }
     }
 
-    private func pairedSection(_ s: ServerInfo) -> some View {
+    private var pairedSection: some View {
         Section {
-            LabeledContent("Paired with", value: s.server_name)
-            LabeledContent("Mac key", value: s.fingerprint).font(.footnote.monospaced())
-            LabeledContent("Address", value: s.address)
-            if let r = model.lastReport {
-                LabeledContent("Last sync", value: "sent \(r.pushed), received \(r.pulled), previews \(r.previews_completed)")
-            }
-            Button("Sync now") { model.syncNow() }
-            if let discovered = discovery.macs.first(where: { $0.name == s.server_name }) {
-                Button("Refresh LAN address & sync") {
-                    Task { await reconnect(mac: discovered) }
+            ForEach(pairedServers) { s in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(s.server_name).font(.body.weight(.semibold))
+                        if s.active || model.status?.server?.server_id == s.server_id {
+                            Text("Active").font(.caption).foregroundStyle(.secondary)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(.quaternary, in: Capsule())
+                        }
+                        Spacer()
+                    }
+                    Text(s.fingerprint).font(.footnote.monospaced()).foregroundStyle(.secondary)
+                    if !s.address.isEmpty {
+                        Text(s.address).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        if !(s.active || model.status?.server?.server_id == s.server_id) {
+                            Button("Make active") { model.switchMac(id: s.server_id) }
+                                .buttonStyle(.bordered).controlSize(.small)
+                        } else {
+                            Button("Sync now") { model.syncNow() }
+                                .buttonStyle(.bordered).controlSize(.small)
+                            if let discovered = discovery.macs.first(where: { $0.name == s.server_name }) {
+                                Button("Refresh LAN") {
+                                    Task { await reconnect(mac: discovered) }
+                                }
+                                .buttonStyle(.bordered).controlSize(.small)
+                            }
+                        }
+                        Button("Forget", role: .destructive) { confirmForgetId = s.server_id }
+                            .buttonStyle(.bordered).controlSize(.small)
+                    }
                 }
+                .padding(.vertical, 4)
+            }
+            if let r = model.lastReport, model.status?.server != nil {
+                LabeledContent("Last sync", value: "sent \(r.pushed), received \(r.pulled), previews \(r.previews_completed)")
             }
             if let reconnectError {
                 Label(reconnectError, systemImage: "exclamationmark.triangle")
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
-            Button("Forget this Mac", role: .destructive) { confirmForget = true }
-                .confirmationDialog("Forget \(s.server_name)?", isPresented: $confirmForget) {
-                    Button("Forget", role: .destructive) { model.forgetMac() }
-                } message: {
-                    Text("Downloaded previews and unsent edits stay on this iPhone. To sync again you will need to pair again.")
-                }
-        } header: { Text("Mac") } footer: {
-            Text("Every connection is end-to-end encrypted (Noise XX) and this iPhone only talks to the Mac key shown above.")
+        } header: { Text("Paired Macs") } footer: {
+            Text("Every connection is end-to-end encrypted (Noise XX). Only the active Mac receives sync; other Macs keep their previews on this iPhone.")
         }
     }
 
@@ -101,7 +141,9 @@ struct MacView: View {
                     }
                     .disabled(pairing != .idle && !isFailed)
                 }
-            } header: { Text("Macs nearby") } footer: {
+            } header: {
+                Text(pairedServers.isEmpty ? "Macs nearby" : "Pair another Mac")
+            } footer: {
                 Text("Start `latent-syncd serve` on your Mac. Pairing needs your approval on the Mac; no account, no internet.")
             }
             Section("Or enter an address") {

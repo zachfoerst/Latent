@@ -143,6 +143,7 @@ fn unpaired_devices_get_nothing_and_a_wrong_code_does_not_authorise() {
             public_key: hex(&mac.cfg.identity.public),
             fingerprint: String::new(),
             address: mac.addr.clone(),
+            active: true,
         })
         .unwrap();
     assert_eq!(phone.sync(&mac).unwrap_err().kind, "not_paired");
@@ -694,6 +695,35 @@ fn forgetting_a_mac_does_not_transfer_its_outbox_to_another_mac() {
     let remaining = phone.store.assets().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].asset_id, "local-test");
+}
+
+#[test]
+fn multiple_paired_macs_list_and_switch_when_outbox_is_empty() {
+    let mac_a = Mac::start("multi-a");
+    let mac_b = Mac::start("multi-b");
+    mac_a.share(A, 50);
+    mac_b.share(A, 60);
+    let mut phone = Phone::new("multi");
+    pair(&mac_a, &mut phone);
+    phone.sync(&mac_a).unwrap();
+    assert_eq!(phone.store.list_servers().unwrap().len(), 1);
+    // Pair B while outbox empty — both stay registered; A assets hide when B is active.
+    pair(&mac_b, &mut phone);
+    let listed = phone.store.list_servers().unwrap();
+    assert_eq!(listed.len(), 2, "both Macs remain paired");
+    assert_eq!(phone.store.server().unwrap().unwrap().public_key, hex(&mac_b.cfg.identity.public));
+    phone.sync(&mac_b).unwrap();
+    let a_id = phone
+        .store
+        .list_servers()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.public_key == hex(&mac_a.cfg.identity.public))
+        .unwrap()
+        .server_id;
+    phone.store.set_active_server(&a_id).unwrap();
+    assert_eq!(phone.store.server().unwrap().unwrap().public_key, hex(&mac_a.cfg.identity.public));
+    assert!(!phone.store.assets().unwrap().is_empty(), "Mac A assets still present after switch-back");
 }
 
 #[test]

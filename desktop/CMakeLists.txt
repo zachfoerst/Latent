@@ -56,6 +56,7 @@ add_library(latent_shell STATIC
     src/LatentCore.cpp
     src/MainWindow.cpp
     src/LibraryActions.cpp
+    src/SyncAdmin.cpp
     src/PhotoListModel.cpp
     src/PhotoView.cpp
     src/DisplayProfile.mm

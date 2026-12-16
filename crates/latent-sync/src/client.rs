@@ -131,6 +131,15 @@ CREATE TABLE IF NOT EXISTS conflicts (
     server_origin TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('open','resolving','resolved'))
 );
+CREATE TABLE IF NOT EXISTS servers (
+    server_id TEXT PRIMARY KEY,
+    public_key TEXT NOT NULL UNIQUE,
+    server_name TEXT NOT NULL,
+    address TEXT NOT NULL DEFAULT '',
+    cursor INTEGER NOT NULL DEFAULT 0,
+    paired_at INTEGER NOT NULL DEFAULT 0,
+    last_sync_at INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 /// An asset as the app shows it.
@@ -273,6 +282,9 @@ pub struct ServerInfo {
     pub fingerprint: String,
     /// Last address used.
     pub address: String,
+    /// True when this is the Mac the phone currently syncs with.
+    #[serde(default)]
+    pub active: bool,
 }
 
 /// The device-side store.
@@ -337,6 +349,7 @@ impl ClientStore {
         }
         migrate_client_session_columns(&tx)?;
         Self::ensure_client_columns(&tx)?;
+        Self::migrate_servers_table(&tx)?;
         tx.commit()?;
         crate::private::secure_files(&path)?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('schema','latent-sync-client/1')", [])?;
@@ -355,10 +368,64 @@ impl ClientStore {
             ("local_pick_flag", "ALTER TABLE assets ADD COLUMN local_pick_flag INTEGER NOT NULL DEFAULT 0"),
             ("keywords", "ALTER TABLE assets ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]'"),
             ("source", "ALTER TABLE assets ADD COLUMN source TEXT NOT NULL DEFAULT 'synced'"),
+            ("owner_public_key", "ALTER TABLE assets ADD COLUMN owner_public_key TEXT NOT NULL DEFAULT ''"),
         ] {
             if !cols.iter().any(|c| c == name) {
                 conn.execute(ddl, [])?;
             }
+        }
+        Ok(())
+    }
+
+    /// Migrate singleton meta server_* into `servers` and stamp existing synced rows.
+    fn migrate_servers_table(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS servers (
+                server_id TEXT PRIMARY KEY,
+                public_key TEXT NOT NULL UNIQUE,
+                server_name TEXT NOT NULL,
+                address TEXT NOT NULL DEFAULT '',
+                cursor INTEGER NOT NULL DEFAULT 0,
+                paired_at INTEGER NOT NULL DEFAULT 0,
+                last_sync_at INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
+        let pk: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='server_public_key'", [], |r| r.get(0))
+            .optional()?;
+        if let Some(pk) = pk {
+            let sid: String = conn
+                .query_row("SELECT value FROM meta WHERE key='server_id'", [], |r| r.get(0))
+                .optional()?
+                .unwrap_or_else(|| pk.clone());
+            let name: String = conn
+                .query_row("SELECT value FROM meta WHERE key='server_name'", [], |r| r.get(0))
+                .optional()?
+                .unwrap_or_else(|| "Mac".into());
+            let addr: String = conn
+                .query_row("SELECT value FROM meta WHERE key='server_address'", [], |r| r.get(0))
+                .optional()?
+                .unwrap_or_default();
+            let cursor: i64 = conn
+                .query_row("SELECT value FROM meta WHERE key='cursor'", [], |r| r.get::<_, String>(0))
+                .optional()?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            conn.execute(
+                "INSERT INTO servers(server_id, public_key, server_name, address, cursor, paired_at)
+                 VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(server_id) DO UPDATE SET
+                   public_key=excluded.public_key,
+                   server_name=excluded.server_name,
+                   address=excluded.address,
+                   cursor=excluded.cursor",
+                params![sid, pk, name, addr, cursor, now()],
+            )?;
+            Self::set_meta(conn, "active_server_id", &sid)?;
+            conn.execute(
+                "UPDATE assets SET owner_public_key=?1 WHERE source='synced' AND (owner_public_key='' OR owner_public_key IS NULL)",
+                [&pk],
+            )?;
         }
         Ok(())
     }
@@ -371,63 +438,225 @@ impl ClientStore {
         Ok(())
     }
 
-    /// The paired Mac, if any.
-    pub fn server(&self) -> Result<Option<ServerInfo>> {
-        let Some(pk) = self.meta("server_public_key")? else { return Ok(None) };
-        Ok(Some(ServerInfo {
-            server_id: self.meta("server_id")?.unwrap_or_default(),
-            server_name: self.meta("server_name")?.unwrap_or_default(),
-            fingerprint: unhex(&pk).map(|k| crate::channel::fingerprint(&k)).unwrap_or_default(),
-            public_key: pk,
-            address: self.meta("server_address")?.unwrap_or_default(),
-        }))
+    fn server_info_from_row(
+        server_id: String,
+        public_key: String,
+        server_name: String,
+        address: String,
+        active: bool,
+    ) -> ServerInfo {
+        ServerInfo {
+            fingerprint: unhex(&public_key).map(|k| crate::channel::fingerprint(&k)).unwrap_or_default(),
+            server_id,
+            server_name,
+            public_key,
+            address,
+            active,
+        }
     }
 
-    /// Record the paired Mac (pins its key). Pairing with a *different* Mac clears the
-    /// previous Mac's assets but refuses while unsent edits exist, so nothing is lost.
+    /// The active paired Mac, if any.
+    pub fn server(&self) -> Result<Option<ServerInfo>> {
+        let Some(pk) = self.meta("server_public_key")? else { return Ok(None) };
+        Ok(Some(Self::server_info_from_row(
+            self.meta("server_id")?.unwrap_or_default(),
+            pk,
+            self.meta("server_name")?.unwrap_or_default(),
+            self.meta("server_address")?.unwrap_or_default(),
+            true,
+        )))
+    }
+
+    /// All paired Macs (active first).
+    pub fn list_servers(&self) -> Result<Vec<ServerInfo>> {
+        let active = self.meta("active_server_id")?;
+        let mut st = self.conn.prepare(
+            "SELECT server_id, public_key, server_name, address FROM servers ORDER BY server_name, server_id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (sid, pk, name, addr) = row?;
+            let is_active = active.as_ref() == Some(&sid);
+            out.push(Self::server_info_from_row(sid, pk, name, addr, is_active));
+        }
+        out.sort_by(|a, b| b.active.cmp(&a.active).then(a.server_name.cmp(&b.server_name)));
+        // Legacy stores may still only have meta keys.
+        if out.is_empty() {
+            if let Some(s) = self.server()? {
+                out.push(s);
+            }
+        }
+        Ok(out)
+    }
+
+    fn activate_server_in_tx(tx: &rusqlite::Transaction<'_>, info: &ServerInfo) -> Result<()> {
+        let cursor: i64 = tx
+            .query_row("SELECT cursor FROM servers WHERE server_id=?1", [&info.server_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        for (k, v) in [
+            ("asset_owner", info.public_key.as_str()),
+            ("server_public_key", info.public_key.as_str()),
+            ("server_id", info.server_id.as_str()),
+            ("server_name", info.server_name.as_str()),
+            ("server_address", info.address.as_str()),
+            ("active_server_id", info.server_id.as_str()),
+        ] {
+            Self::set_meta(tx, k, v)?;
+        }
+        Self::set_meta(tx, "cursor", &cursor.to_string())?;
+        Ok(())
+    }
+
+    /// Record / upsert a paired Mac and make it active.
+    ///
+    /// Switching away from another Mac (or pairing a different Mac after forget) is refused
+    /// while unsent outbox ops remain bound to a different owner. Previously synced assets
+    /// for other Macs are kept and filtered by owner.
     pub fn set_server(&mut self, info: &ServerInfo) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Forgetting the pin leaves local assets and unsent edits on this phone.
-        // Remember their owner so they can never be pushed to a different Mac.
-        let owner: Option<String> = tx.query_row(
-            "SELECT value FROM meta WHERE key IN ('server_public_key','asset_owner')
-             ORDER BY key='server_public_key' DESC LIMIT 1", [], |r| r.get(0),
-        ).optional()?;
-        if owner.as_ref().is_some_and(|key| key != &info.public_key) {
+        // Active pin, else the forgotten owner that still owns the outbox.
+        let bound_pk: Option<String> = tx
+            .query_row("SELECT value FROM meta WHERE key='server_public_key'", [], |r| r.get(0))
+            .optional()?
+            .or_else(|| {
+                tx.query_row("SELECT value FROM meta WHERE key='asset_owner'", [], |r| r.get(0))
+                    .optional()
+                    .ok()
+                    .flatten()
+            });
+        if bound_pk.as_ref().is_some_and(|key| key != &info.public_key) {
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox)", [], |r| r.get::<_, bool>(0))? {
-                return Err(SyncError::new("store", "unsent edits exist for the previously paired Mac; sync or discard them first"));
+                return Err(SyncError::new(
+                    "store",
+                    "unsent edits exist for another Mac; sync or discard them before switching",
+                ));
             }
-            tx.execute_batch("DELETE FROM assets WHERE source='synced'; DELETE FROM conflicts; DELETE FROM meta WHERE key='cursor';")?;
         }
-        for (k, v) in [
-            ("asset_owner", &info.public_key),
-            ("server_public_key", &info.public_key),
-            ("server_id", &info.server_id),
-            ("server_name", &info.server_name),
-            ("server_address", &info.address),
-        ] {
-            Self::set_meta(&tx, k, v)?;
-        }
+        tx.execute(
+            "INSERT INTO servers(server_id, public_key, server_name, address, cursor, paired_at)
+             VALUES (?1,?2,?3,?4, COALESCE((SELECT cursor FROM servers WHERE server_id=?1), 0), ?5)
+             ON CONFLICT(server_id) DO UPDATE SET
+               public_key=excluded.public_key,
+               server_name=excluded.server_name,
+               address=CASE WHEN excluded.address='' THEN servers.address ELSE excluded.address END",
+            params![info.server_id, info.public_key, info.server_name, info.address, now()],
+        )?;
+        // Unique public_key: if re-pairing under a new server_id, drop the stale row.
+        tx.execute(
+            "DELETE FROM servers WHERE public_key=?1 AND server_id!=?2",
+            params![info.public_key, info.server_id],
+        )?;
+        Self::activate_server_in_tx(&tx, info)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Remember the last working address.
-    pub fn set_server_address(&self, addr: &str) -> Result<()> {
-        Self::set_meta(&self.conn, "server_address", addr)
+    /// Switch the active Mac among already-paired servers.
+    pub fn set_active_server(&mut self, server_id: &str) -> Result<()> {
+        let info = {
+            let (sid, pk, name, addr): (String, String, String, String) = self.conn.query_row(
+                "SELECT server_id, public_key, server_name, address FROM servers WHERE server_id=?1",
+                [server_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).map_err(|_| SyncError::new("store", format!("unknown server `{server_id}`")))?;
+            Self::server_info_from_row(sid, pk, name, addr, true)
+        };
+        self.set_server(&info)
     }
 
-    /// Forget the paired Mac (keeps previews and edits; unsent edits stay in the outbox).
+    /// Remember the last working address for the active Mac.
+    pub fn set_server_address(&self, addr: &str) -> Result<()> {
+        Self::set_meta(&self.conn, "server_address", addr)?;
+        if let Some(sid) = self.meta("server_id")? {
+            self.conn.execute("UPDATE servers SET address=?1 WHERE server_id=?2", params![addr, sid])?;
+        }
+        Ok(())
+    }
+
+    /// Forget the active Mac (keeps its assets/outbox bound to `asset_owner`).
     pub fn forget_server(&self) -> Result<()> {
+        self.forget_server_id(None)
+    }
+
+    /// Forget one paired Mac by id, or the active Mac when `server_id` is `None`.
+    pub fn forget_server_id(&self, server_id: Option<&str>) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("INSERT OR REPLACE INTO meta(key,value) SELECT 'asset_owner',value FROM meta WHERE key='server_public_key'", [])?;
-        tx.execute("DELETE FROM meta WHERE key IN ('server_public_key','server_id','server_name','server_address')", [])?;
+        let sid = match server_id {
+            Some(s) => s.to_string(),
+            None => tx
+                .query_row("SELECT value FROM meta WHERE key='active_server_id'", [], |r| r.get(0))
+                .optional()?
+                .or_else(|| {
+                    tx.query_row("SELECT value FROM meta WHERE key='server_id'", [], |r| r.get(0)).optional().ok().flatten()
+                })
+                .unwrap_or_default(),
+        };
+        if sid.is_empty() {
+            tx.execute("DELETE FROM meta WHERE key IN ('server_public_key','server_id','server_name','server_address','active_server_id','cursor')", [])?;
+            tx.commit()?;
+            return Ok(());
+        }
+        let pk: Option<String> = tx
+            .query_row("SELECT public_key FROM servers WHERE server_id=?1", [&sid], |r| r.get(0))
+            .optional()?;
+        if let Some(pk) = &pk {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES ('asset_owner', ?1)",
+                [pk],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key,value) SELECT 'asset_owner',value FROM meta WHERE key='server_public_key'",
+                [],
+            )?;
+        }
+        tx.execute("DELETE FROM servers WHERE server_id=?1", [&sid])?;
+        let active: Option<String> = tx
+            .query_row("SELECT value FROM meta WHERE key='active_server_id'", [], |r| r.get(0))
+            .optional()?;
+        if active.as_deref() == Some(sid.as_str()) || active.is_none() {
+            tx.execute(
+                "DELETE FROM meta WHERE key IN ('server_public_key','server_id','server_name','server_address','active_server_id','cursor')",
+                [],
+            )?;
+            // Promote another paired Mac if any remain.
+            if let Ok((nsid, npk, nname, naddr, ncursor)) = tx.query_row(
+                "SELECT server_id, public_key, server_name, address, cursor FROM servers ORDER BY server_name LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)),
+            ) {
+                let info = Self::server_info_from_row(nsid, npk, nname, naddr, true);
+                Self::activate_server_in_tx(&tx, &info)?;
+                Self::set_meta(&tx, "cursor", &ncursor.to_string())?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
 
     fn cursor(&self) -> Result<i64> {
+        if let Some(sid) = self.meta("server_id")? {
+            if let Ok(c) = self.conn.query_row("SELECT cursor FROM servers WHERE server_id=?1", [sid], |r| r.get::<_, i64>(0)) {
+                return Ok(c);
+            }
+        }
         Ok(self.meta("cursor")?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    fn set_cursor(conn: &Connection, value: i64) -> Result<()> {
+        Self::set_meta(conn, "cursor", &value.to_string())?;
+        if let Ok(sid) = conn.query_row("SELECT value FROM meta WHERE key='server_id'", [], |r| r.get::<_, String>(0)) {
+            conn.execute("UPDATE servers SET cursor=?1, last_sync_at=?2 WHERE server_id=?3", params![value, now(), sid])?;
+        }
+        Ok(())
+    }
+
+    fn active_owner_key(&self) -> Result<Option<String>> {
+        self.meta("server_public_key")
     }
 
     /// Number of unacknowledged ops.
@@ -435,17 +664,21 @@ impl ClientStore {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?)
     }
 
-    /// Shared and on-device local assets.
+    /// Shared and on-device local assets for the active Mac (local imports always visible).
     pub fn assets(&self) -> Result<Vec<LocalAsset>> {
+        let owner = self.active_owner_key()?.unwrap_or_default();
         let mut st = self.conn.prepare(
             "SELECT a.asset_id, file_name, camera, capture_time, preview_state, preview_width, preview_height, source_width, source_height,
                     local_params, server_revision,
                     (SELECT COUNT(*) FROM outbox o WHERE o.asset_id=a.asset_id),
                     (SELECT COUNT(*) FROM conflicts c WHERE c.asset_id=a.asset_id AND c.state='open'),
                     local_rating, local_color_label, local_pick_flag, keywords, source, session_id, session_name, folder
-             FROM assets a WHERE shared=1 OR source='local' ORDER BY session_name, folder, capture_time, file_name",
+             FROM assets a
+             WHERE source='local'
+                OR (shared=1 AND (owner_public_key=?1 OR (?1='' AND (owner_public_key='' OR owner_public_key IS NULL))))
+             ORDER BY session_name, folder, capture_time, file_name",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map(params![owner], |r| {
             let kw_str: String = r.get(16)?;
             let keywords: Vec<String> = serde_json::from_str(&kw_str).unwrap_or_default();
             Ok(LocalAsset {
@@ -780,12 +1013,18 @@ impl ClientStore {
         Ok(changed)
     }
 
-    /// Conflicts (open and resolving).
+    /// Conflicts (open and resolving) for assets belonging to the active Mac.
     pub fn conflicts(&self) -> Result<Vec<LocalConflict>> {
+        let owner = self.active_owner_key()?.unwrap_or_default();
         let mut st = self.conn.prepare(
-            "SELECT conflict_id, asset_id, field, server_value, incoming_value, server_origin, state, server_revision FROM conflicts WHERE state!='resolved' ORDER BY conflict_id",
+            "SELECT c.conflict_id, c.asset_id, c.field, c.server_value, c.incoming_value, c.server_origin, c.state, c.server_revision
+             FROM conflicts c
+             LEFT JOIN assets a ON a.asset_id = c.asset_id
+             WHERE c.state!='resolved'
+               AND (a.asset_id IS NULL OR a.owner_public_key=?1 OR ?1='' OR a.owner_public_key='' OR a.owner_public_key IS NULL)
+             ORDER BY c.conflict_id",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map(params![owner], |r| {
             Ok(LocalConflict {
                 conflict_id: r.get(0)?,
                 asset_id: r.get(1)?,
@@ -930,24 +1169,29 @@ impl ClientStore {
             .optional()?;
         let kw_json = serde_json::to_string(&a.keywords).unwrap_or_else(|_| "[]".into());
         let c = CullingState { rating: a.rating, color_label: a.color_label, pick_flag: a.pick_flag }.sanitised();
+        let owner: String = tx
+            .query_row("SELECT value FROM meta WHERE key='server_public_key'", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default();
         match existing {
             None => {
                 tx.execute(
                     "INSERT INTO assets(asset_id, shared, file_name, camera, capture_time, preview_hash, preview_size, preview_width, preview_height,
                         source_width, source_height, server_revision, server_params, local_params,
-                        server_rating, server_color_label, server_pick_flag, local_rating, local_color_label, local_pick_flag, keywords, session_id, session_name, folder)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?14,?15,?16,?17,?18,?19,?20)",
+                        server_rating, server_color_label, server_pick_flag, local_rating, local_color_label, local_pick_flag, keywords, session_id, session_name, folder, owner_public_key)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?14,?15,?16,?17,?18,?19,?20,?21)",
                     params![a.asset_id, a.shared as i64, a.file_name, a.camera, a.capture_time_unix, a.preview_hash, a.preview_size as i64,
                         a.preview_width, a.preview_height, a.source_width, a.source_height, a.revision, a.params,
-                        c.rating as i64, c.color_label as i64, c.pick_flag as i64, kw_json, a.session_id, a.session_name, a.folder],
+                        c.rating as i64, c.color_label as i64, c.pick_flag as i64, kw_json, a.session_id, a.session_name, a.folder, owner],
                 )?;
             }
             Some((hash, rev)) => {
                 tx.execute(
                     "UPDATE assets SET shared=?2, file_name=?3, camera=?4, capture_time=?5, preview_size=?6, preview_width=?7, preview_height=?8,
-                        source_width=?9, source_height=?10, keywords=?11, session_id=?12, session_name=?13, folder=?14 WHERE asset_id=?1",
+                        source_width=?9, source_height=?10, keywords=?11, session_id=?12, session_name=?13, folder=?14,
+                        owner_public_key=CASE WHEN owner_public_key='' THEN ?15 ELSE owner_public_key END WHERE asset_id=?1",
                     params![a.asset_id, a.shared as i64, a.file_name, a.camera, a.capture_time_unix, a.preview_size as i64,
-                        a.preview_width, a.preview_height, a.source_width, a.source_height, kw_json, a.session_id, a.session_name, a.folder],
+                        a.preview_width, a.preview_height, a.source_width, a.source_height, kw_json, a.session_id, a.session_name, a.folder, owner],
                 )?;
                 if hash != a.preview_hash {
                     tx.execute(
@@ -1107,6 +1351,7 @@ impl PairingSession {
                 fingerprint: crate::channel::fingerprint(&key),
                 public_key: hex(&key),
                 address: self.address.clone(),
+                active: true,
             }),
             Response::PairResult { approved: false, reason, .. } => Err(SyncError::new("denied", reason)),
             other => Err(SyncError::new("protocol", format!("unexpected reply {other:?}"))),
@@ -1198,7 +1443,7 @@ pub fn sync(store: &mut ClientStore, me: &Identity, addr: &str, device_name: &st
             for a in &assets {
                 ClientStore::apply_record(&tx, a)?;
             }
-            ClientStore::set_meta(&tx, "cursor", &cursor.to_string())?;
+            ClientStore::set_cursor(&tx, cursor)?;
             tx.commit()?;
             report.pulled = assets.len() as u32;
         }

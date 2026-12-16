@@ -1,12 +1,12 @@
 # Latent for iPhone (0.1)
 
-This is a SwiftUI app over the shared Rust core (`crates/latent-mobile` → `LatentCore.xcframework`, ABI v2).
+This is a SwiftUI app over the shared Rust core (`crates/latent-mobile` → `LatentCore.xcframework`, ABI v4).
 With it you can:
 - browse, search, filter, and sort the smart previews your Mac shares;
 - cull photos with star ratings, color labels, and pick/reject flags (synced two-way);
 - edit exposure, temperature (with Kelvin labels when camera WB data is available), tint, contrast, saturation and crop offline, with persisted undo/redo, pinch-to-zoom, hold-to-compare, and interactive before/after split view;
 - view full EXIF, smart-preview, and ACES 1.3.1 pipeline metadata in the Photo Info sheet;
-- sync both ways over your local network with automatic Bonjour IP recovery;
+- pair and switch among multiple Macs; sync both ways over LAN with Bonjour IP recovery, a background flush when leaving the app, and best-effort `BGAppRefresh`;
 - export preview-resolution JPEGs in sRGB or Display P3 (Share or Save to Photos).
 
 Design records: `docs/decisions/0002`–`0005`.

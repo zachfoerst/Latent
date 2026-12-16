@@ -1,4 +1,4 @@
-//! The Latent smart preview format, `.lsp` version 1.
+//! The Latent smart preview format, `.lsp` (container version 1).
 //!
 //! A smart preview is a **downsampled scene-linear ACEScg** image, not a rendered picture:
 //! the same light the desktop renderer starts from, before white balance, exposure, tone
@@ -15,46 +15,47 @@
 //! 12      4     u32 LE metadata length M
 //! 16      M     metadata, UTF-8 JSON (`Metadata`)
 //! 16+M    8     u64 LE payload length P
-//! 24+M    P     payload (encoding `f16-planar-delta-deflate/v1`)
+//! 24+M    P     payload (encoding named in metadata)
 //! ```
 //!
-//! ## Payload `f16q-med-zigzag-deflate/v1`
+//! ## Default payload `log-med-zigzag-deflate/v1` (P3-7)
 //!
-//! 1. Samples are IEEE 754 binary16 (half float), so negative and >1.0 scene values and
-//!    ~30 stops of range survive.
-//! 2. The 10-bit mantissa is rounded to `mantissa_bits` (metadata; default 8, i.e. a
-//!    worst-case relative error of 2^-9 + 2^-11 ≈ 0.24 %, about 0.0035 stops). 10 means
-//!    lossless half float.
-//! 3. The image is split into R, G, B planes of the rounded codes; each code is predicted
-//!    from its neighbours with the LOCO-I/JPEG-LS median (MED) predictor; the residual is
-//!    taken modulo 2^16, zigzag-mapped so small magnitudes become small numbers, and split
-//!    into a high-byte plane and a low-byte plane.
-//! 4. The byte planes are DEFLATE-compressed (raw deflate, level 6, pure-Rust miniz_oxide).
+//! Soft-log → uniform stop quantiser → MED/zigzag → DEFLATE. Targets **1–3 MB** at
+//! 2048 px while keeping ~0.5 % relative error in the midtones (see the decision record).
 //!
-//! Lossless with respect to the rounded half floats; `payload_blake3` in the metadata is the
-//! BLAKE3 of the decoded little-endian f16 interleaved RGB data, checked on every read.
-//! Sizes measured on real 44 MP RW2 files are in docs/decisions/0003-smart-preview-format.md.
+//! ## Legacy payload `f16q-med-zigzag-deflate/v1`
+//!
+//! Half-float with optional mantissa rounding, MED/zigzag, DEFLATE. Still decoded; write it
+//! with [`SourceInfo::force_v1`].
 
 #![deny(missing_docs)]
 #![warn(clippy::all)]
 
+mod lossy;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+pub use lossy::{haar_levels_for, log_to_scene, scene_to_log, DEFAULT_UNITS_PER_STOP};
 
 /// File magic.
 pub const MAGIC: &[u8; 8] = b"LATENTSP";
 /// Container version written by this build.
 pub const FORMAT_VERSION: u32 = 1;
-/// Payload encoding identifier.
-pub const ENCODING: &str = "f16q-med-zigzag-deflate/v1";
-/// Default mantissa precision (bits kept of binary16's 10).
+/// Default (lossy) payload encoding identifier.
+pub const ENCODING: &str = "log-med-zigzag-deflate/v1";
+/// Alias of [`ENCODING`].
+pub const ENCODING_LOSSY: &str = ENCODING;
+/// Legacy near-lossless half-float encoding (still decoded).
+pub const ENCODING_V1: &str = "f16q-med-zigzag-deflate/v1";
+/// Default mantissa precision for the legacy encoding (bits kept of binary16's 10).
 pub const DEFAULT_MANTISSA_BITS: u8 = 8;
 /// Default long edge in pixels.
 pub const DEFAULT_LONG_EDGE: u32 = 2048;
 /// Refuse to read metadata larger than this (defence against malformed files).
-const MAX_METADATA: u32 = 1 << 20;
+pub(crate) const MAX_METADATA: u32 = 1 << 20;
 /// Refuse images larger than this many pixels (16384²).
-const MAX_PIXELS: u64 = 1 << 28;
+pub(crate) const MAX_PIXELS: u64 = 1 << 28;
 
 /// Everything about the proxy except its pixels.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,10 +66,16 @@ pub struct Metadata {
     pub encoding: String,
     /// Stable asset id (the desktop catalog's photo id, 32 hex chars).
     pub asset_id: String,
-    /// Proxy width.
+    /// Proxy width (logical / display size).
     pub width: u32,
-    /// Proxy height.
+    /// Proxy height (logical / display size).
     pub height: u32,
+    /// Reserved storage width (lossy drafts); 0 means same as [`Self::width`].
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub storage_width: u32,
+    /// Reserved storage height (lossy drafts); 0 means same as [`Self::height`].
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub storage_height: u32,
     /// Oriented size of the decoded original.
     pub source_width: u32,
     /// Oriented size of the decoded original.
@@ -102,14 +109,30 @@ pub struct Metadata {
     pub capture_time_unix: Option<i64>,
     /// How the scene-linear data was produced (decoder + settings), for provenance.
     pub produced_by: String,
-    /// Mantissa bits kept (7..=10; 10 = lossless binary16).
+    /// Mantissa bits kept for [`ENCODING_V1`] (7..=10; 10 = lossless binary16). Zero for lossy.
     pub mantissa_bits: u8,
+    /// Log-domain units per stop for [`ENCODING_LOSSY`]. Zero for the legacy encoding.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub units_per_stop: u16,
+    /// Unused by the current lossy codec (0). Kept so older drafts remain readable.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub haar_levels: u8,
     /// Estimated as-shot correlated colour temperature (Kelvin) from camera WB multipliers,
     /// for display labelling only; absent when the original has no usable WB metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_shot_kelvin: Option<f64>,
-    /// BLAKE3 of the decoded f16 data.
+    /// BLAKE3 of the reconstructed little-endian f16 interleaved RGB (canonical decode).
     pub payload_blake3: String,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 /// A decoded smart preview.
@@ -236,8 +259,14 @@ pub struct SourceInfo {
     pub working_space: String,
     /// Working-space version.
     pub working_space_version: String,
-    /// Mantissa precision; 0 means [`DEFAULT_MANTISSA_BITS`].
+    /// Mantissa precision for the legacy encoding; 0 means [`DEFAULT_MANTISSA_BITS`].
     pub mantissa_bits: u8,
+    /// Log-domain units per stop for the lossy encoding; 0 means [`DEFAULT_UNITS_PER_STOP`].
+    pub units_per_stop: u16,
+    /// Unused for the current lossy codec (kept for metadata compatibility). 0 = none.
+    pub haar_levels: u8,
+    /// When true, write [`ENCODING_V1`] instead of the default lossy encoding.
+    pub force_v1: bool,
     /// Estimated as-shot colour temperature in Kelvin, if available.
     pub as_shot_kelvin: Option<f64>,
 }
@@ -254,8 +283,16 @@ pub fn encode(full: &[f32], width: u32, height: u32, long_edge: u32, info: &Sour
     encode_exact(&small, w, h, width, height, info)
 }
 
-/// Encode an already-sized scene-linear image.
+/// Encode an already-sized scene-linear image (lossy by default; see [`SourceInfo::force_v1`]).
 pub fn encode_exact(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, info: &SourceInfo) -> Result<Vec<u8>, Error> {
+    if !info.force_v1 {
+        return lossy::encode_lossy(data, w, h, source_w, source_h, info);
+    }
+    encode_exact_v1(data, w, h, source_w, source_h, info)
+}
+
+/// Encode with the legacy near-lossless half-float payload.
+pub fn encode_exact_v1(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, info: &SourceInfo) -> Result<Vec<u8>, Error> {
     let n = w as usize * h as usize;
     if data.len() != n * 3 {
         return Err(Error::Malformed("buffer size".into()));
@@ -277,10 +314,12 @@ pub fn encode_exact(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, 
     }
     let meta = Metadata {
         format: "latent-smart-preview".into(),
-        encoding: ENCODING.into(),
+        encoding: ENCODING_V1.into(),
         asset_id: info.asset_id.clone(),
         width: w,
         height: h,
+        storage_width: 0,
+        storage_height: 0,
         source_width: source_w,
         source_height: source_h,
         working_space: info.working_space.clone(),
@@ -298,6 +337,8 @@ pub fn encode_exact(data: &[f32], w: u32, h: u32, source_w: u32, source_h: u32, 
         capture_time_unix: info.capture_time_unix,
         produced_by: info.produced_by.clone(),
         mantissa_bits: bits,
+        units_per_stop: 0,
+        haar_levels: 0,
         as_shot_kelvin: info.as_shot_kelvin.filter(|k| k.is_finite() && *k > 0.0),
         payload_blake3: blake3::hash(&le_bytes(&halves)).to_hex().to_string(),
     };
@@ -344,23 +385,23 @@ fn quantise(h: u16, drop: u32) -> u16 {
 }
 
 /// LOCO-I median edge detector predictor on a plane of codes.
-fn med(p: &[u16], w: usize, x: usize, y: usize) -> u16 {
+pub(crate) fn med(p: &[u16], w: usize, x: usize, y: usize) -> u16 {
     let a = if x > 0 { p[y * w + x - 1] as i32 } else if y > 0 { p[(y - 1) * w + x] as i32 } else { 0 };
     let b = if y > 0 { p[(y - 1) * w + x] as i32 } else { a };
     let c = if x > 0 && y > 0 { p[(y - 1) * w + x - 1] as i32 } else { b };
     (a + b - c).clamp(a.min(b), a.max(b)) as u16
 }
 
-fn zigzag(d: u16) -> u16 {
+pub(crate) fn zigzag(d: u16) -> u16 {
     let d = d as i16;
     ((d << 1) ^ (d >> 15)) as u16
 }
 
-fn unzigzag(z: u16) -> u16 {
+pub(crate) fn unzigzag(z: u16) -> u16 {
     ((z >> 1) ^ (z & 1).wrapping_neg()) as u16
 }
 
-fn le_bytes(h: &[u16]) -> Vec<u8> {
+pub(crate) fn le_bytes(h: &[u16]) -> Vec<u8> {
     h.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
@@ -382,7 +423,7 @@ fn split(bytes: &[u8]) -> Result<(Metadata, &[u8]), Error> {
         return Err(Error::Malformed("metadata length out of range".into()));
     }
     let meta: Metadata = serde_json::from_slice(&bytes[16..16 + m as usize]).map_err(|e| Error::Malformed(e.to_string()))?;
-    if meta.encoding != ENCODING {
+    if meta.encoding != ENCODING_LOSSY && meta.encoding != ENCODING_V1 {
         return Err(Error::Unsupported(format!("payload encoding `{}`", meta.encoding)));
     }
     if meta.width == 0 || meta.height == 0 || (meta.width as u64 * meta.height as u64) > MAX_PIXELS {
@@ -399,6 +440,13 @@ fn split(bytes: &[u8]) -> Result<(Metadata, &[u8]), Error> {
 /// Decode a complete smart preview, verifying its integrity hash.
 pub fn decode(bytes: &[u8]) -> Result<SmartPreview, Error> {
     let (meta, payload) = split(bytes)?;
+    if meta.encoding == ENCODING_LOSSY {
+        return lossy::decode_lossy(meta, payload);
+    }
+    decode_v1(meta, payload)
+}
+
+fn decode_v1(meta: Metadata, payload: &[u8]) -> Result<SmartPreview, Error> {
     let (w, h) = (meta.width as usize, meta.height as usize);
     let n = w * h;
     let planes = miniz_oxide::inflate::decompress_to_vec_with_limit(payload, n * 6)
@@ -474,7 +522,23 @@ mod tests {
     }
 
     fn info() -> SourceInfo {
-        SourceInfo { asset_id: "00".repeat(16), reference_white: 0.8, working_space: "ACEScg".into(), mantissa_bits: 10, ..Default::default() }
+        SourceInfo {
+            asset_id: "00".repeat(16),
+            reference_white: 0.8,
+            working_space: "ACEScg".into(),
+            mantissa_bits: 10,
+            force_v1: true,
+            ..Default::default()
+        }
+    }
+
+    fn info_lossy() -> SourceInfo {
+        SourceInfo {
+            asset_id: "00".repeat(16),
+            reference_white: 0.8,
+            working_space: "ACEScg".into(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -483,9 +547,10 @@ mod tests {
         let data: Vec<f32> = (0..w * h * 3)
             .map(|i| match i % 5 { 0 => -0.03, 1 => 60000.0, _ => 1e-4 + (i as f32 * 0.013).sin().abs() * 3.0 })
             .collect();
-        let inf = SourceInfo { mantissa_bits: 0, ..info() };
+        let inf = SourceInfo { mantissa_bits: 0, force_v1: true, ..info() };
         let sp = decode(&encode_exact(&data, w, h, w, h, &inf).unwrap()).unwrap();
         assert_eq!(sp.meta.mantissa_bits, DEFAULT_MANTISSA_BITS);
+        assert_eq!(sp.meta.encoding, ENCODING_V1);
         for (a, b) in data.iter().zip(&sp.data) {
             assert!(b.is_finite(), "{a} became {b}");
             // half-float rounding (2^-11) followed by mantissa rounding (2^-9)
@@ -524,20 +589,32 @@ mod tests {
     #[test]
     fn encode_downsamples_to_the_long_edge() {
         let data = vec![0.5f32; 400 * 300 * 3];
-        let sp = decode(&encode(&data, 400, 300, 100, &info()).unwrap()).unwrap();
+        let sp = decode(&encode(&data, 400, 300, 100, &info_lossy()).unwrap()).unwrap();
         assert_eq!((sp.meta.width, sp.meta.height), (100, 75));
-        assert!(sp.data.iter().all(|v| (*v - 0.5).abs() < 1e-3));
+        assert_eq!(sp.meta.encoding, ENCODING_LOSSY);
+        assert!(sp.data.iter().all(|v| (*v - 0.5).abs() < 0.02));
     }
 
     #[test]
     fn as_shot_kelvin_round_trips_and_sanitises() {
         let data = vec![0.25f32; 16 * 16 * 3];
-        let with_k = SourceInfo { as_shot_kelvin: Some(5480.0), ..info() };
+        let with_k = SourceInfo { as_shot_kelvin: Some(5480.0), ..info_lossy() };
         let sp = decode(&encode_exact(&data, 16, 16, 16, 16, &with_k).unwrap()).unwrap();
         assert_eq!(sp.meta.as_shot_kelvin, Some(5480.0));
 
-        let invalid = SourceInfo { as_shot_kelvin: Some(-100.0), ..info() };
+        let invalid = SourceInfo { as_shot_kelvin: Some(-100.0), ..info_lossy() };
         let sp2 = decode(&encode_exact(&data, 16, 16, 16, 16, &invalid).unwrap()).unwrap();
         assert_eq!(sp2.meta.as_shot_kelvin, None);
+    }
+
+    #[test]
+    fn default_encode_writes_lossy_and_still_reads_legacy_v1() {
+        let data = vec![0.4f32; 32 * 24 * 3];
+        let lossy = encode_exact(&data, 32, 24, 32, 24, &info_lossy()).unwrap();
+        assert_eq!(read_metadata(&lossy).unwrap().encoding, ENCODING_LOSSY);
+        let legacy = encode_exact_v1(&data, 32, 24, 32, 24, &info()).unwrap();
+        assert_eq!(read_metadata(&legacy).unwrap().encoding, ENCODING_V1);
+        assert!(decode(&legacy).is_ok());
+        assert!(decode(&lossy).is_ok());
     }
 }

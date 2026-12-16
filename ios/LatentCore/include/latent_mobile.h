@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define LATENT_M_ABI_VERSION 3
+#define LATENT_M_ABI_VERSION 4
 
 typedef struct LatentMobile LatentMobile;
 typedef struct LatentMPairing LatentMPairing;
@@ -38,6 +38,8 @@ LatentMobile *latent_m_open(const char *dir, const char *identity_hex, const cha
 void latent_m_close(LatentMobile *h);
 
 char *latent_m_status_json(const LatentMobile *h, char **err);
+char *latent_m_servers_json(const LatentMobile *h, char **err);
+int32_t latent_m_set_active_server(const LatentMobile *h, const char *server_id, char **err);
 char *latent_m_assets_json(const LatentMobile *h, char **err);
 char *latent_m_conflicts_json(const LatentMobile *h, char **err);
 char *latent_m_get_params(const LatentMobile *h, const char *asset, char **err);
@@ -63,6 +65,8 @@ void latent_m_pair_cancel(LatentMPairing *session);
 char *latent_m_sync(const LatentMobile *h, const char *address, char **err);
 int32_t latent_m_resolve_conflict(const LatentMobile *h, int64_t conflict_id, int32_t keep_device, char **err);
 int32_t latent_m_forget_server(const LatentMobile *h, char **err);
+/* server_id may be NULL to forget the active Mac. */
+int32_t latent_m_forget_server_id(const LatentMobile *h, const char *server_id, char **err);
 
 /* On-device local photo import (color_space: 0 = sRGB, 1 = Display P3). Returns asset_id. */
 char *latent_m_import_local(const LatentMobile *h, const char *file_name, uint32_t width, uint32_t height,

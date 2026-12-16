@@ -33,7 +33,9 @@ use latent_app::{
     restore_backup, verify_backup, BackupPolicy, BackupRecord, BackupTrigger, BatchRenamePlan,
     BatchRenameReport, BatchRenameRequest, CollisionPolicy, FolderOrganization, ImportMode,
     ImportPlan, ImportReport, ImportScan, Library, PhotoSummary, PlannedImportAction,
-    PlannedRenameAction, RenameContext, RenderRequest, RenderedPhoto, SessionFolder, Thumbnail,
+    PlannedRenameAction, RenameContext, RenderRequest, RenderedPhoto, SessionFolder,
+    ShareReport, SharedAssetSummary, SyncConflictSummary, SyncDevice, SyncPairingRequest,
+    Thumbnail, DEFAULT_LONG_EDGE,
 };
 use latent_edit::EditParams;
 use latent_catalog::SortOrder;
@@ -43,7 +45,7 @@ use latent_core::PhotoId;
 
 /// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
 /// against a core whose version does not match.
-pub const ABI_VERSION: i32 = 5;
+pub const ABI_VERSION: i32 = 6;
 
 /// Success.
 pub const LATENT_OK: i32 = 0;
@@ -3972,6 +3974,546 @@ pub unsafe extern "C" fn latent_backup_restore(
         let report = restore_backup(&bdir, &cat, &edit_store, &assets)
             .map_err(|e| e.to_string())?;
         write_fixed(summary_buf, summary_len, &report.summary());
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sync administration (P3-5): share/unshare, pairing, devices, conflicts
+// ---------------------------------------------------------------------------
+
+/// Result of sharing one photo with paired devices.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentShareReport {
+    pub asset_id: [c_char; 64],
+    pub file_name: [c_char; LATENT_TEXT_MAX],
+    pub preview_width: i32,
+    pub preview_height: i32,
+    pub source_width: i32,
+    pub source_height: i32,
+    pub bytes: i64,
+    pub decode_ms: i64,
+    pub encode_ms: i64,
+    pub reference_white: f32,
+}
+
+/// One shared (or previously shared) asset.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentSharedAsset {
+    pub asset_id: [c_char; 64],
+    pub file_name: [c_char; LATENT_TEXT_MAX],
+    pub shared: i32,
+    pub revision: i64,
+    pub preview_width: i32,
+    pub preview_height: i32,
+    pub preview_size: i64,
+}
+
+/// A pending pairing request waiting for Mac approval.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentPairingRequest {
+    pub request_id: i64,
+    pub device_id: [c_char; 64],
+    pub device_name: [c_char; LATENT_TEXT_MAX],
+    pub created_at_unix: i64,
+}
+
+/// A paired or revoked device.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentSyncDevice {
+    pub device_id: [c_char; 64],
+    pub name: [c_char; LATENT_TEXT_MAX],
+    pub status: [c_char; 32],
+    pub fingerprint: [c_char; 64],
+    pub last_seen_unix: i64,
+    pub has_last_seen: i32,
+}
+
+/// A same-field sync conflict.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentSyncConflict {
+    pub conflict_id: i64,
+    pub asset_id: [c_char; 64],
+    pub file_name: [c_char; LATENT_TEXT_MAX],
+    pub field: [c_char; 64],
+    pub server_value: [c_char; LATENT_TEXT_MAX],
+    pub incoming_value: [c_char; LATENT_TEXT_MAX],
+    pub server_origin: [c_char; 64],
+    pub state: [c_char; 32],
+    pub server_revision: i64,
+}
+
+struct SharedAssetListHandle {
+    assets: Vec<SharedAssetSummary>,
+}
+struct PairingListHandle {
+    requests: Vec<SyncPairingRequest>,
+}
+struct DeviceListHandle {
+    devices: Vec<SyncDevice>,
+}
+struct ConflictListHandle {
+    conflicts: Vec<SyncConflictSummary>,
+}
+
+fn fill_share_report(r: &ShareReport, out: *mut LatentShareReport) {
+    unsafe {
+        let o = &mut *out;
+        *o = std::mem::zeroed();
+        write_fixed(o.asset_id.as_mut_ptr(), o.asset_id.len(), &r.asset_id);
+        write_fixed(o.file_name.as_mut_ptr(), o.file_name.len(), &r.file_name);
+        o.preview_width = r.preview.0 as i32;
+        o.preview_height = r.preview.1 as i32;
+        o.source_width = r.source.0 as i32;
+        o.source_height = r.source.1 as i32;
+        o.bytes = r.bytes as i64;
+        o.decode_ms = r.decode_ms as i64;
+        o.encode_ms = r.encode_ms as i64;
+        o.reference_white = r.reference_white;
+    }
+}
+
+fn fill_shared_asset(a: &SharedAssetSummary, out: *mut LatentSharedAsset) {
+    unsafe {
+        let o = &mut *out;
+        *o = std::mem::zeroed();
+        write_fixed(o.asset_id.as_mut_ptr(), o.asset_id.len(), &a.asset_id);
+        write_fixed(o.file_name.as_mut_ptr(), o.file_name.len(), &a.file_name);
+        o.shared = if a.shared { 1 } else { 0 };
+        o.revision = a.revision;
+        o.preview_width = a.preview_width as i32;
+        o.preview_height = a.preview_height as i32;
+        o.preview_size = a.preview_size as i64;
+    }
+}
+
+fn fill_pairing(r: &SyncPairingRequest, out: *mut LatentPairingRequest) {
+    unsafe {
+        let o = &mut *out;
+        *o = std::mem::zeroed();
+        o.request_id = r.id;
+        write_fixed(o.device_id.as_mut_ptr(), o.device_id.len(), &r.device_id);
+        write_fixed(o.device_name.as_mut_ptr(), o.device_name.len(), &r.device_name);
+        o.created_at_unix = r.created_at;
+    }
+}
+
+fn fill_device(d: &SyncDevice, out: *mut LatentSyncDevice) {
+    unsafe {
+        let o = &mut *out;
+        *o = std::mem::zeroed();
+        write_fixed(o.device_id.as_mut_ptr(), o.device_id.len(), &d.device_id);
+        write_fixed(o.name.as_mut_ptr(), o.name.len(), &d.name);
+        write_fixed(o.status.as_mut_ptr(), o.status.len(), &d.status);
+        if let Some(fp) = Library::device_fingerprint(&d.public_key) {
+            write_fixed(o.fingerprint.as_mut_ptr(), o.fingerprint.len(), &fp);
+        }
+        match d.last_seen {
+            Some(t) => {
+                o.last_seen_unix = t;
+                o.has_last_seen = 1;
+            }
+            None => {
+                o.last_seen_unix = 0;
+                o.has_last_seen = 0;
+            }
+        }
+    }
+}
+
+fn fill_conflict(c: &SyncConflictSummary, out: *mut LatentSyncConflict) {
+    unsafe {
+        let o = &mut *out;
+        *o = std::mem::zeroed();
+        o.conflict_id = c.conflict_id;
+        write_fixed(o.asset_id.as_mut_ptr(), o.asset_id.len(), &c.asset_id);
+        write_fixed(o.file_name.as_mut_ptr(), o.file_name.len(), &c.file_name);
+        write_fixed(o.field.as_mut_ptr(), o.field.len(), &c.field);
+        write_fixed(o.server_value.as_mut_ptr(), o.server_value.len(), &c.server_value);
+        write_fixed(o.incoming_value.as_mut_ptr(), o.incoming_value.len(), &c.incoming_value);
+        write_fixed(o.server_origin.as_mut_ptr(), o.server_origin.len(), &c.server_origin);
+        write_fixed(o.state.as_mut_ptr(), o.state.len(), &c.state);
+        o.server_revision = c.server_revision;
+    }
+}
+
+/// Share one catalog photo (build smart preview + mark shared). `long_edge` 0 = default.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_share_photo(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    long_edge: u32,
+    out: *mut LatentShareReport,
+) -> i32 {
+    match guard("latent_library_share_photo", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_photo_id(&cstr_to_str(photo_id)?)?;
+        let edge = if long_edge == 0 { DEFAULT_LONG_EDGE } else { long_edge };
+        let report = lib.share_photo(&id, edge).map_err(|e| e.to_string())?;
+        if !out.is_null() {
+            fill_share_report(&report, out);
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Stop sharing a photo. Edits and history are kept.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_unshare_photo(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+) -> i32 {
+    match guard("latent_library_unshare_photo", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_photo_id(&cstr_to_str(photo_id)?)?;
+        lib.unshare_photo(&id).map_err(|e| e.to_string())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Whether a photo is currently shared (`1` / `0` written to `out_shared`).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_is_shared(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out_shared: *mut i32,
+) -> i32 {
+    match guard("latent_library_is_shared", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_photo_id(&cstr_to_str(photo_id)?)?;
+        let shared = lib.is_shared(&id).map_err(|e| e.to_string())?;
+        if out_shared.is_null() {
+            return Err("null out_shared".into());
+        }
+        unsafe { *out_shared = if shared { 1 } else { 0 } };
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// List shared / previously-shared assets.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_shared_assets(handle: *mut c_void) -> *mut c_void {
+    let result = guard("latent_library_shared_assets", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let assets = lib.shared_assets().map_err(|e| e.to_string())?;
+        Ok(Box::into_raw(Box::new(SharedAssetListHandle { assets })) as *mut c_void)
+    });
+    match result {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_shared_asset_list_count(handle: *mut c_void) -> i32 {
+    match guard("latent_shared_asset_list_count", || {
+        if handle.is_null() {
+            return Err("null list".into());
+        }
+        Ok(unsafe { &*handle.cast::<SharedAssetListHandle>() }.assets.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_shared_asset_list_at(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentSharedAsset,
+) -> i32 {
+    match guard("latent_shared_asset_list_at", || {
+        if handle.is_null() || out.is_null() {
+            return Err("null pointer".into());
+        }
+        let list = unsafe { &*handle.cast::<SharedAssetListHandle>() };
+        if index < 0 || (index as usize) >= list.assets.len() {
+            return Ok(None);
+        }
+        fill_shared_asset(&list.assets[index as usize], out);
+        Ok(Some(()))
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_shared_asset_list_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<SharedAssetListHandle>()));
+    }
+}
+
+/// Pending pairing requests.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_pending_pairings(handle: *mut c_void) -> *mut c_void {
+    let result = guard("latent_library_pending_pairings", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let requests = lib.pending_pairings().map_err(|e| e.to_string())?;
+        Ok(Box::into_raw(Box::new(PairingListHandle { requests })) as *mut c_void)
+    });
+    match result {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_pairing_list_count(handle: *mut c_void) -> i32 {
+    match guard("latent_pairing_list_count", || {
+        if handle.is_null() {
+            return Err("null list".into());
+        }
+        Ok(unsafe { &*handle.cast::<PairingListHandle>() }.requests.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_pairing_list_at(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentPairingRequest,
+) -> i32 {
+    match guard("latent_pairing_list_at", || {
+        if handle.is_null() || out.is_null() {
+            return Err("null pointer".into());
+        }
+        let list = unsafe { &*handle.cast::<PairingListHandle>() };
+        if index < 0 || (index as usize) >= list.requests.len() {
+            return Ok(None);
+        }
+        fill_pairing(&list.requests[index as usize], out);
+        Ok(Some(()))
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_pairing_list_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<PairingListHandle>()));
+    }
+}
+
+/// Approve a pending pairing with the request id and six-digit code from the phone.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_approve_pairing(
+    handle: *mut c_void,
+    request_id: i64,
+    code: *const c_char,
+) -> i32 {
+    match guard("latent_library_approve_pairing", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let code = cstr_to_str(code)?;
+        lib.approve_pairing(request_id, &code).map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Deny a pending pairing request.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_deny_pairing(handle: *mut c_void, request_id: i64) -> i32 {
+    match guard("latent_library_deny_pairing", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        lib.deny_pairing(request_id).map_err(|e| e.to_string())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// List paired / revoked devices.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_devices(handle: *mut c_void) -> *mut c_void {
+    let result = guard("latent_library_sync_devices", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let devices = lib.sync_devices().map_err(|e| e.to_string())?;
+        Ok(Box::into_raw(Box::new(DeviceListHandle { devices })) as *mut c_void)
+    });
+    match result {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_sync_device_list_count(handle: *mut c_void) -> i32 {
+    match guard("latent_sync_device_list_count", || {
+        if handle.is_null() {
+            return Err("null list".into());
+        }
+        Ok(unsafe { &*handle.cast::<DeviceListHandle>() }.devices.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_sync_device_list_at(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentSyncDevice,
+) -> i32 {
+    match guard("latent_sync_device_list_at", || {
+        if handle.is_null() || out.is_null() {
+            return Err("null pointer".into());
+        }
+        let list = unsafe { &*handle.cast::<DeviceListHandle>() };
+        if index < 0 || (index as usize) >= list.devices.len() {
+            return Ok(None);
+        }
+        fill_device(&list.devices[index as usize], out);
+        Ok(Some(()))
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_sync_device_list_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<DeviceListHandle>()));
+    }
+}
+
+/// Revoke a device by id or unique id prefix.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_revoke_device(
+    handle: *mut c_void,
+    device_prefix: *const c_char,
+) -> i32 {
+    match guard("latent_library_revoke_device", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let prefix = cstr_to_str(device_prefix)?;
+        lib.revoke_device(&prefix).map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// List sync conflicts. `open_only` non-zero lists only unresolved conflicts.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_conflicts(
+    handle: *mut c_void,
+    open_only: i32,
+) -> *mut c_void {
+    let result = guard("latent_library_sync_conflicts", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let conflicts = lib
+            .sync_conflicts(open_only != 0)
+            .map_err(|e| e.to_string())?;
+        Ok(Box::into_raw(Box::new(ConflictListHandle { conflicts })) as *mut c_void)
+    });
+    match result {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_sync_conflict_list_count(handle: *mut c_void) -> i32 {
+    match guard("latent_sync_conflict_list_count", || {
+        if handle.is_null() {
+            return Err("null list".into());
+        }
+        Ok(unsafe { &*handle.cast::<ConflictListHandle>() }.conflicts.len() as i32)
+    }) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_sync_conflict_list_at(
+    handle: *mut c_void,
+    index: i32,
+    out: *mut LatentSyncConflict,
+) -> i32 {
+    match guard("latent_sync_conflict_list_at", || {
+        if handle.is_null() || out.is_null() {
+            return Err("null pointer".into());
+        }
+        let list = unsafe { &*handle.cast::<ConflictListHandle>() };
+        if index < 0 || (index as usize) >= list.conflicts.len() {
+            return Ok(None);
+        }
+        fill_conflict(&list.conflicts[index as usize], out);
+        Ok(Some(()))
+    }) {
+        Ok(Some(())) => LATENT_OK,
+        Ok(None) => LATENT_ABSENT,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn latent_sync_conflict_list_free(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle.cast::<ConflictListHandle>()));
+    }
+}
+
+/// Resolve a conflict: `take_device` non-zero takes the device value, else keep Mac.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_resolve_conflict(
+    handle: *mut c_void,
+    conflict_id: i64,
+    take_device: i32,
+) -> i32 {
+    match guard("latent_library_resolve_conflict", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        lib.resolve_conflict(conflict_id, take_device != 0)
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// This Mac's sync key fingerprint (creates the identity on first use).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_fingerprint(
+    handle: *mut c_void,
+    buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    match guard("latent_library_sync_fingerprint", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let fp = lib.sync_fingerprint().map_err(|e| e.to_string())?;
+        write_fixed(buf, buf_len, &fp);
         Ok(())
     }) {
         Ok(()) => LATENT_OK,

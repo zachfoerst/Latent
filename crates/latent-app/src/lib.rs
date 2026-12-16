@@ -21,6 +21,7 @@ pub mod memory_cache;
 pub mod metadata;
 pub mod prefs;
 pub mod sessions;
+pub mod sync_admin;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,6 +77,10 @@ pub use memory_cache::{
     effective_memory_budget_bytes, MemoryCacheStats, AUTOMATIC_MEMORY_BUDGET_MB,
 };
 pub use prefs::Preferences;
+pub use sync_admin::{
+    ShareReport, SharedAssetSummary, SyncConflictSummary, SyncDevice, SyncPairingRequest,
+    DEFAULT_LONG_EDGE,
+};
 pub use latent_render::{
     camera_count, camera_list, decoder_summary, dng_version_text, libraw_version, DecodeOptions,
     Demosaic, HighlightMode, OutputSpace, RawFileInfo,

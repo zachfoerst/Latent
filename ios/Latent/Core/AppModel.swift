@@ -195,14 +195,31 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func forgetMac() {
-        try? core?.forgetServer()
-        stopAutoSync()
-        reload()
+    func forgetMac(id: String? = nil) {
+        do {
+            try core?.forgetServer(id: id)
+            if !isPaired { stopAutoSync() }
+            reload()
+            if isPaired { startAutoSync() }
+        } catch {
+            syncState = .failed(kind: "store", message: error.localizedDescription)
+        }
+    }
+
+    func switchMac(id: String) {
+        do {
+            try core?.setActiveServer(id: id)
+            reload()
+            startAutoSync()
+            syncNow()
+        } catch {
+            syncState = .failed(kind: "store", message: error.localizedDescription)
+        }
     }
 
     func paired() {
         reload()
         startAutoSync()
     }
+
 }

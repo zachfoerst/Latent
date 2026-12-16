@@ -118,9 +118,22 @@ final class Core: @unchecked Sendable {
         if latent_m_resolve_conflict(handle, id, keepDevice ? 1 : 0, &err) != 0 { throw Core.error(err) }
     }
 
-    func forgetServer() throws {
+    func servers() throws -> [ServerInfo] { try json([ServerInfo].self) { latent_m_servers_json(handle, $0) } }
+
+    func setActiveServer(id: String) throws {
         var err: UnsafeMutablePointer<CChar>?
-        if latent_m_forget_server(handle, &err) != 0 { throw Core.error(err) }
+        if latent_m_set_active_server(handle, id, &err) != 0 { throw Core.error(err) }
+    }
+
+    func forgetServer(id: String? = nil) throws {
+        var err: UnsafeMutablePointer<CChar>?
+        let rc: Int32
+        if let id {
+            rc = latent_m_forget_server_id(handle, id, &err)
+        } else {
+            rc = latent_m_forget_server(handle, &err)
+        }
+        if rc != 0 { throw Core.error(err) }
     }
 
     // MARK: - rendering

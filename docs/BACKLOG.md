@@ -167,32 +167,47 @@ zero-dimension thumbnail bug found during real-camera validation.
 
 Phase 3 delivered P3-1…P3-3 (see `docs/PHASE3_REPORT.md`). What remains:
 
-### P3-4 Acceptance walkthrough on real hardware
-Spec §2. Run the seven-step walkthrough on a physical iPhone + the 16 GB Mac, including
-Wi-Fi disconnect/reconnect and the matched-profile comparison against the desktop export
-using the full-resolution JPEG/TIFF exporter.
+### P3-4 Acceptance walkthrough on real hardware — prep done; device pending
+Spec §2. Mac half scripted (`scripts/p3-4-mac-half.sh`) with a step checklist in
+`docs/P3-4_CHECKLIST.md`. Remaining: run the seven steps on a signed physical iPhone + the
+16 GB Mac (Wi-Fi disconnect/reconnect, matched-profile vs full-res JPEG/TIFF).
 
-### P3-5 Desktop integration of synced edits — editing complete
-Qt reads incoming device revisions and publishes Mac edits and undo/redo. Share/unshare, pairing approval and conflict resolution are available through `latent-syncd`. Their Qt interfaces remain open.
+### P3-5 Desktop integration of synced edits — done
+Qt reads incoming device revisions and publishes Mac edits and undo/redo. Share/unshare, pairing
+approval, device revoke and conflict resolution are available through `latent-syncd` **and** the
+Qt **Sync** menu (`Share Selected`, `Approve Pairing…`, `Paired Devices…`, `Resolve Conflicts…`),
+backed by `latent-app::sync_admin` and C ABI v6. The LAN listener itself remains `latent-syncd serve`.
 
 ### P3-6 Kelvin temperature labels — done
 Qt and the iPhone both estimate as-shot Kelvin from LibRaw camera data (`working.as_shot_kelvin()`), stored as optional `as_shot_kelvin` metadata in `.lsp` v1 smart previews, and display Kelvin labels (`latent_m_kelvin_label`) while falling back to relative mireds when camera WB data is absent or off-locus.
 
-### P3-7 Smaller smart previews
-Lossy wavelet/transform codec on log-encoded data (target 1–3 MB at 2048 px), with the
-precision documented and tested like `.lsp` v1.
+### P3-7 Smaller smart previews — done
+Shipped default payload `log-med-zigzag-deflate/v1`: signed soft-log → 128 units/stop
+quantiser (~0.54 % relative / ~1/128 stop) → MED/zigzag/DEFLATE. Legacy
+`f16q-med-zigzag-deflate/v1` remains readable (`SourceInfo::force_v1`). Container version
+stays 1; encoding is selected from metadata. CI pins size `< 3 MB` at 2048×1365 on a
+photo-like stand-in (and smaller than legacy there), soft-log invertibility, relative-error
+bounds, dual-encoding readback, and the existing matched-profile render test. Documented in
+[ADR 0003](decisions/0003-smart-preview-format.md).
 
-### P3-8 GPU renderer on iOS and macOS
-wgpu/Metal compute pass for `EditKernel`, validated against the CPU reference.
+### P3-8 GPU renderer on iOS and macOS — done (core)
+wgpu/Metal compute pass for `EditKernel` in `latent-gpu` (`process_edit_kernel` /
+`process_edit_params`), validated against the CPU `EditKernel` (abs error &lt; 1e-4). Phone
+UI still uses the CPU renderer in `latent-mobile`; optional GPU wire-up can follow if
+device timings need it.
 
-### P3-9 Mac sync key in the Keychain
-Move the Mac's static Noise key from `sync.sqlite` to the macOS Keychain.
+### P3-9 Mac sync key in the Keychain — done
+Mac Noise identity loads from the macOS Keychain (`app.latent.desktop.sync-identity`),
+migrating once from `sync.sqlite` meta via `latent_sync::load_server_identity`.
 
 ### P3-10 Full-resolution export of synced edits — done
 Qt and `latent export` produce JPEG, TIFF8 and TIFF16 from the original RAW with the synced parameters and embedded sRGB. The endpoint's `render-full` PNG command remains available for comparison.
 
-### P3-11 Phone niceties — partially done
-Shipped: persisted phone undo/redo timeline (`ClientStore` + `latent_m_undo`/`latent_m_redo`/`latent_m_history_json` + Editor toolbar), Display P3 rendering (`OutputSpace::DisplayP3` on wide-gamut displays + selectable sRGB/Display P3 JPEG export with Save to Photos), interactive Before/After split view + pinch-to-zoom, two-way culling metadata sync (`rating`, `color_label`, `pick_flag` + catalog `keywords`), Library search/filter/sort (matching desktop P2-9), EXIF/pipeline Photo Info inspector, and automatic Bonjour IP refresh on LAN DHCP changes. Remaining: background sync, multiple Macs.
+### P3-11 Phone niceties — done
+Shipped earlier: undo/redo, Display P3, before/after + zoom, culling sync, library
+search/filter/sort, Photo Info, Bonjour IP refresh. Finished: background sync flush +
+`BGAppRefresh` (`BackgroundSync.swift`), and multiple paired Macs (`servers` table +
+active switch in `ClientStore` / Mac sheet, ABI v4).
 
 ## P4 — quality and workflow
 

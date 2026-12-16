@@ -8,7 +8,7 @@ import 'package:ffi/ffi.dart';
 
 import 'models.dart';
 
-const int kExpectedAbiVersion = 3;
+const int kExpectedAbiVersion = 4;
 
 final class _LatentMImage extends Struct {
   @Uint32()

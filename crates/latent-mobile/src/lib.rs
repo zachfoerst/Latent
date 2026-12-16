@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// ABI version. Bump on any signature or semantic change.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 /// The app's handle.
 pub struct LatentMobile {
@@ -143,7 +143,7 @@ pub unsafe extern "C" fn latent_m_close(h: *mut LatentMobile) {
     }
 }
 
-/// `{"device_id","fingerprint","device_name","server":ServerInfo|null,"outbox":n,"open_conflicts":n,"abi":n,"renderer":s}`
+/// `{"device_id","fingerprint","device_name","server":ServerInfo|null,"servers":[ServerInfo],…}`
 #[no_mangle]
 pub extern "C" fn latent_m_status_json(h: *const LatentMobile, err: *mut *mut c_char) -> *mut c_char {
     guard(err, std::ptr::null_mut(), || {
@@ -154,6 +154,7 @@ pub extern "C" fn latent_m_status_json(h: *const LatentMobile, err: *mut *mut c_
             "fingerprint": m.identity.fingerprint(),
             "device_name": m.device_name,
             "server": s.server().map_err(|e| e.to_string())?,
+            "servers": s.list_servers().map_err(|e| e.to_string())?,
             "outbox": s.outbox_len().map_err(|e| e.to_string())?,
             "open_conflicts": s.conflicts().map_err(|e| e.to_string())?.iter().filter(|c| c.state == "open").count(),
             "abi": ABI_VERSION,
@@ -161,6 +162,30 @@ pub extern "C" fn latent_m_status_json(h: *const LatentMobile, err: *mut *mut c_
             "edit_schema": latent_edit::EDIT_SCHEMA,
         });
         Ok(out_string(v.to_string()))
+    })
+}
+
+/// JSON array of paired `ServerInfo` (active first).
+#[no_mangle]
+pub extern "C" fn latent_m_servers_json(h: *const LatentMobile, err: *mut *mut c_char) -> *mut c_char {
+    guard(err, std::ptr::null_mut(), || {
+        let m = handle(h)?;
+        let v = m.store.lock().map_err(|_| "lock")?.list_servers().map_err(|e| e.to_string())?;
+        Ok(out_string(json(&v)))
+    })
+}
+
+/// Make a previously paired Mac the active sync target (`server_id`).
+#[no_mangle]
+pub extern "C" fn latent_m_set_active_server(h: *const LatentMobile, server_id: *const c_char, err: *mut *mut c_char) -> i32 {
+    guard(err, -1, || {
+        let m = handle(h)?;
+        m.store
+            .lock()
+            .map_err(|_| "lock")?
+            .set_active_server(&cstr(server_id)?)
+            .map_err(|e| e.to_string())?;
+        Ok(0)
     })
 }
 
@@ -418,12 +443,28 @@ pub extern "C" fn latent_m_resolve_conflict(h: *const LatentMobile, conflict_id:
     })
 }
 
-/// Forget the paired Mac (local previews and unsent edits are kept).
+/// Forget a paired Mac. `server_id` may be null to forget the active Mac.
+/// Local previews and unsent edits for that Mac are kept, bound to `asset_owner`.
 #[no_mangle]
 pub extern "C" fn latent_m_forget_server(h: *const LatentMobile, err: *mut *mut c_char) -> i32 {
+    latent_m_forget_server_id(h, std::ptr::null(), err)
+}
+
+/// Forget one paired Mac by `server_id` (null = active).
+#[no_mangle]
+pub extern "C" fn latent_m_forget_server_id(h: *const LatentMobile, server_id: *const c_char, err: *mut *mut c_char) -> i32 {
     guard(err, -1, || {
         let m = handle(h)?;
-        m.store.lock().map_err(|_| "lock")?.forget_server().map_err(|e| e.to_string())?;
+        let id = if server_id.is_null() {
+            None
+        } else {
+            Some(cstr(server_id)?)
+        };
+        m.store
+            .lock()
+            .map_err(|_| "lock")?
+            .forget_server_id(id.as_deref())
+            .map_err(|e| e.to_string())?;
         Ok(0)
     })
 }
@@ -498,8 +539,8 @@ pub extern "C" fn latent_m_import_local(
             produced_by: format!("on-device import (inverse ACES from {})", space.label()),
             working_space: "ACEScg (AP1, D60) scene-linear".into(),
             working_space_version: "latent-working/v1".into(),
-            mantissa_bits: 0,
             as_shot_kelvin: None,
+            ..Default::default()
         };
         let bytes = latent_smartpreview::encode_exact(&scene, width, height, src_w, src_h, &info).map_err(|e| e.to_string())?;
         let sp_meta = latent_smartpreview::read_metadata(&bytes).map_err(|e| e.to_string())?;

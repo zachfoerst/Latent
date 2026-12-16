@@ -1,5 +1,66 @@
 //! WGSL shaders for the ACES display transform and edit pipeline.
 
+/// EditKernel compute shader (mirrors `latent_edit::EditKernel::process_scene_row`).
+///
+/// Uniforms: WB matrix as three padded `vec4` rows (CPU rows → WGSL columns), gain,
+/// contrast_power, saturation, and ACEScg luma. Contrast pivot is 0.18.
+pub const EDIT_KERNEL_SHADER: &str = r#"
+struct EditUniforms {
+    wb0: vec4<f32>,
+    wb1: vec4<f32>,
+    wb2: vec4<f32>,
+    gain: f32,
+    contrast_power: f32,
+    saturation: f32,
+    _pad: f32,
+    luma: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: EditUniforms;
+@group(0) @binding(1) var<storage, read> input: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
+
+const CONTRAST_PIVOT: f32 = 0.18;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let idx = global_id.x;
+    if (idx * 3u >= arrayLength(&input)) {
+        return;
+    }
+
+    var p = vec3<f32>(
+        input[idx * 3u],
+        input[idx * 3u + 1u],
+        input[idx * 3u + 2u]
+    );
+
+    // CPU Mat3f rows stored as WGSL columns; multiply on the left by RGB.
+    let wb = mat3x3<f32>(uniforms.wb0.xyz, uniforms.wb1.xyz, uniforms.wb2.xyz);
+    p = p * wb;
+
+    p *= uniforms.gain;
+
+    if (uniforms.contrast_power != 1.0) {
+        let y = dot(p, uniforms.luma.xyz);
+        if (y > 1e-6) {
+            let y2 = CONTRAST_PIVOT * pow(y / CONTRAST_PIVOT, uniforms.contrast_power);
+            let k = y2 / y;
+            p *= k;
+        }
+    }
+
+    if (uniforms.saturation != 1.0) {
+        let y = dot(p, uniforms.luma.xyz);
+        p = vec3<f32>(y) + (p - vec3<f32>(y)) * uniforms.saturation;
+    }
+
+    output[idx * 3u] = p.r;
+    output[idx * 3u + 1u] = p.g;
+    output[idx * 3u + 2u] = p.b;
+}
+"#;
+
 /// ACES RRT + ODT compute shader.
 ///
 /// Implements the full ACES 1.3.1 display transform:

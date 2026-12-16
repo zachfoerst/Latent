@@ -507,6 +507,15 @@ void MainWindow::buildActions() {
     library->addAction(tr("Review Duplicates…"), this, [this] { reviewFiles(true); });
     library->addAction(tr("Relink Missing Files…"), this, [this] { reviewFiles(false); });
 
+    QMenu *sync = menuBar()->addMenu(tr("&Sync"));
+    sync->addAction(tr("Share Selected with iPhone…"), this, &MainWindow::shareSelectedPhotos);
+    sync->addAction(tr("Stop Sharing Selected"), this, &MainWindow::unshareSelectedPhotos);
+    sync->addAction(tr("Shared Photos…"), this, &MainWindow::showSharedAssetsDialog);
+    sync->addSeparator();
+    sync->addAction(tr("Approve Pairing…"), this, &MainWindow::showPairingDialog);
+    sync->addAction(tr("Paired Devices…"), this, &MainWindow::showDevicesDialog);
+    sync->addAction(tr("Resolve Conflicts…"), this, &MainWindow::showConflictsDialog);
+
     QMenu *edit = menuBar()->addMenu(QStringLiteral("&Edit"));
     edit->addAction(QStringLiteral("Move to &Selects"), this, &MainWindow::onMoveToSelects)
         ->setShortcut(QKeySequence(Qt::Key_S));

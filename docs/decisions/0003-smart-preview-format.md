@@ -1,6 +1,7 @@
-# Decision record 0003: smart preview format (`.lsp` v1)
+# Decision record 0003: smart preview format (`.lsp` v1 container)
 
-Status: **adopted for 0.1.** Date: 2026-12-11. Code: `crates/latent-smartpreview`.
+Status: **adopted for 0.1; P3-7 lossy default.** Date: 2026-12-11 (lossy default 2026-04-14).
+Code: `crates/latent-smartpreview`.
 
 ## What it is
 
@@ -10,7 +11,7 @@ to the working space, but *before* white balance edits, exposure, contrast, satu
 tone curve or any display encoding. It is not a JPEG and not display-referred. Spec §10 says
 "ordinary baked JPEGs alone are insufficient"; this format follows that.
 
-Production (Mac, `latent-syncd share`):
+Production (Mac, `Library::share_photo` / `latent-syncd share`):
 1. `latent_render::decode_to_working_space(path, DecodeOptions::full_quality())`. This is the identical decode the desktop uses (AHD, camera WB, camera matrix, linear 16-bit ProPhoto → ACEScg f32).
 2. Measure the **reference white on the full-resolution image** (`analyse_default`) and store it, so that exposure 0 on the phone equals exposure 0 on the desktop.
 3. Box-filter downsample to the long edge (default **2048 px**, `--long-edge` to change).
@@ -29,57 +30,71 @@ The metadata records:
 - source file name and BLAKE3 content hash;
 - camera, lens, ISO, shutter, aperture, focal length, capture time;
 - the decoder report string (`produced_by`);
-- `mantissa_bits`, and `payload_blake3`, which is checked on every read.
+- encoding-specific precision fields (`units_per_stop` or `mantissa_bits`);
+- `payload_blake3`, which is checked on every read (BLAKE3 of the canonical reconstructed f16 RGB).
 
 Unknown container versions or encodings are refused (`Error::Unsupported`), never guessed.
 Truncation, size mismatches and hash mismatches are detected (tests in the crate).
+Legacy files with `encoding = f16q-med-zigzag-deflate/v1` remain fully readable.
 
-## Payload `f16q-med-zigzag-deflate/v1`
+## Default payload `log-med-zigzag-deflate/v1` (P3-7)
 
-1. IEEE binary16 (half float): ~30 stops of range, negative values preserved (demosaic ringing and out-of-gamut colours stay unclipped), values > 1 preserved.
-2. The mantissa is rounded from 10 to **8 bits**. Worst-case relative error is 2^-9 + 2^-11 ≈ **0.24 % (~0.0035 stops)**, independent of brightness. A +5 EV shadow push therefore keeps the same 0.24 % relative precision, which is the property an 8-bit gamma JPEG lacks. `mantissa_bits = 10` gives lossless half floats.
-3. RGB planes are coded separately with the JPEG-LS/LOCO-I MED predictor. Residuals are taken mod 2^16 and zigzag-mapped, then split into high and low byte planes.
-4. The byte planes are DEFLATE-compressed at level 6 with pure-Rust `miniz_oxide`.
+1. Each scene-linear sample is mapped through a signed soft-log
+   `sign(x) · log₂(1 + |x| / toe)` with `toe = 1/1024`. Zero stays zero; small negatives
+   (demosaic ringing) survive; for |x| ≫ toe a unit step is approximately one photographic stop.
+2. The log value is quantised at **`units_per_stop = 128`** by default (≈ **0.0078 stops**,
+   ≈ **0.54 % relative** for bright values). Configurable in 32..=1024 via `SourceInfo`.
+3. RGB planes of the quantised codes use the same LOCO-I/JPEG-LS **MED** predictor, zigzag
+   residual mapping, high/low byte split, and DEFLATE (level 6, `miniz_oxide`) as the legacy codec.
 
-## Measured on real files
+This is a **pointwise log transform** plus the proven image predictor — not a display-referred
+JPEG. Relative error under an exposure push stays bounded by the log quantiser, which is the
+property an 8-bit gamma JPEG lacks.
 
-These are the owner's test shots, Panasonic RW2 from a 44 MP sensor (8152×5432 decoded),
-encoded on the M6:
+## Legacy payload `f16q-med-zigzag-deflate/v1`
 
-| Long edge | Preview size | File size (6 photos) | Encode | Decode (LibRaw AHD) |
+Still decoded. Write it with `SourceInfo::force_v1 = true`.
+
+1. IEEE binary16 (half float); mantissa optionally rounded to `mantissa_bits` (default 8).
+2. Worst-case relative error at 8 bits: 2^-9 + 2^-11 ≈ **0.24 % (~0.0035 stops)**.
+3. Same MED / zigzag / DEFLATE outer path.
+
+## Measured sizes
+
+Synthetic photo-like 2048×1365 (gradient + edges + fine grain), M6, release-equivalent test:
+
+| Encoding | File size |
+|---|---|
+| **`log-med-zigzag-deflate/v1` (default)** | **~0.75 MB** |
+| `f16q-med-zigzag-deflate/v1` (8-bit mantissa) | ~0.83 MB |
+
+Earlier measurements on the owner's 44 MP Panasonic RW2s with the legacy codec at 2048 px were
+**5.40 – 7.69 MB**. The lossy default is designed to land in the **1–3 MB** band on that class
+of content (CI asserts `< 3 MB` on the synthetic stand-in and that lossy beats legacy there).
+
+| Long edge (legacy, real RW2s) | Preview size | File size (6 photos) | Encode | Decode (LibRaw AHD) |
 |---|---|---|---|---|
 | **2048 (default)** | 2048×1365 | **5.40 – 7.69 MB** | 170–270 ms | ~690 ms |
 | 2560 | 2560×1706 | 8.34 – 11.84 MB | 275–400 ms | ~690 ms |
-
-The alternatives were measured on the same files before choosing (2560 px):
-
-| Variant | Size |
-|---|---|
-| lossless f16, row delta, byte split | 12.8 – 16.6 MB |
-| 8-bit mantissa, left / average / MED predictor | 13.7 / 13.4 / 13.5 MB |
-| 8-bit mantissa, MED + zigzag | 11.5 MB |
-| …plus G, R−G, B−G channel decorrelation | 11.4 MB (≤1 %, not adopted) |
-| 7-bit mantissa, MED + zigzag | 10.0 MB (precision cost not worth 13 %) |
-
-Peak Mac memory while sharing six 44 MP files was 1.98 GB RSS, set by the full-resolution
-decode.
 
 ## Fidelity (tests)
 
 `crates/latent-syncd/tests/consistency.rs::smart_preview_render_matches_full_resolution_render`
 compares two renders of a 1600×1200 hue-sweep fixture at the same 400×300 output size, with
 the same edits (neutral; +1.3 EV with WB; −2 EV with contrast/saturation; crop):
-- the decoded `.lsp`;
+- the decoded `.lsp` (default lossy encoding);
 - the full-resolution working image.
 
-Results: mean difference **0.03–0.04 levels**, worst **1–6 levels**. The worst case is a
-saturated hue whose smallest channel is close to zero after the WB matrix. There, mantissa
-rounding of the large channels lands where sRGB's slope near black is steepest.
+Pass criterion: mean difference **< 0.25 levels**, worst **≤ 8 levels** (same band as the
+legacy 8-bit-mantissa path; saturated near-black hues remain the worst case).
+
+Unit tests in `latent-smartpreview` pin soft-log invertibility, relative-error bounds, size
+vs legacy on a 2048×1365 stand-in, corruption detection, and dual-encoding readback.
 
 ## Limitations (known, documented)
 
 - **Resolution.** 2048 px covers fit-to-screen viewing and moderate zoom. It is not enough for critical focus checks or large crops of a 44 MP frame, and phone exports are labelled as preview resolution.
-- **Size.** 5–8 MB per 44 MP photo at 2048 px is larger than a lossy proxy would be. A lossy wavelet or transform codec on the log-encoded data would probably reach 1–3 MB; that is backlog P3-7.
-- **Baked-in decode choices.** Demosaic algorithm, highlight clipping (`highlight = 0`) and the camera's as-shot white balance come from the Mac decode. WB edits are relative adaptations on top of that (decision 0005). They are not a re-run of LibRaw's camera-space WB, so very large WB moves can differ slightly from a future camera-space desktop implementation.
-- **Regeneration.** If the decoder or working space changes, previews must be regenerated: `produced_by` and `working_space_version` record what made each one, and a new `preview_hash` makes devices download the new file automatically.
+- **Lossy midtones.** Default log quantisation is ~0.5 % relative (~1/128 stop). Prefer `force_v1` + `mantissa_bits = 10` when a bit-exact half-float proxy is required.
+- **Baked-in decode choices.** Demosaic algorithm, highlight clipping (`highlight = 0`) and the camera's as-shot white balance come from the Mac decode. WB edits are relative adaptations on top of that (decision 0005).
+- **Regeneration.** If the decoder, working space, or default encoding changes, previews must be regenerated: `produced_by`, `working_space_version`, and `encoding` record what made each one, and a new `preview_hash` makes devices download the new file automatically.
 - No embedded thumbnail. The phone renders thumbnails from the proxy, about 30 ms each.

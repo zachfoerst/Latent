@@ -854,6 +854,7 @@ dependencies = [
  "latent-meta",
  "latent-raw",
  "latent-render",
+ "latent-smartpreview",
  "latent-sync",
  "serde",
  "serde_json",
@@ -950,6 +951,7 @@ dependencies = [
  "latent-color",
  "latent-core",
  "latent-dng-fixture",
+ "latent-edit",
  "thiserror 2.0.21",
  "tokio",
  "wgpu",
@@ -1029,7 +1031,6 @@ dependencies = [
 name = "latent-syncd"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "latent-app",
  "latent-color",
  "latent-core",

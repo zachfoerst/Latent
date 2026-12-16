@@ -85,6 +85,13 @@ private slots:
     void onAddKeyword(const QString &keyword);
     void onRemoveKeyword(const QString &keyword);
 
+    void shareSelectedPhotos();
+    void unshareSelectedPhotos();
+    void showPairingDialog();
+    void showDevicesDialog();
+    void showConflictsDialog();
+    void showSharedAssetsDialog();
+
 private:
     void buildUi();
     void buildActions();

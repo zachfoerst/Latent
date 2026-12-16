@@ -52,7 +52,7 @@ Everything below is built, tested, and exercised on both synthetic DNG fixtures 
 | Capability | Status | Verification |
 |---|---|---|
 | Native SwiftUI iPhone app over shared Rust core (`LatentCore.xcframework`) | **Real** | Cross-compiled to `aarch64-apple-ios` & `aarch64-apple-ios-sim` ([ADR 0002](docs/decisions/0002-ios-core.md)) |
-| Scene-linear ACEScg smart previews (`.lsp` v1, 2048 px default) | **Real** | `latent-smartpreview`; matched-profile render consistency tests ([ADR 0003](docs/decisions/0003-smart-preview-format.md)) |
+| Scene-linear ACEScg smart previews (`.lsp`, lossy log-MED default, 2048 px) | **Real** | `latent-smartpreview`; matched-profile + size/precision tests ([ADR 0003](docs/decisions/0003-smart-preview-format.md)) |
 | Encrypted LAN pairing (Bonjour + Noise XX + 6-digit approval code, Keychain device key) | **Real** | `latent-sync` end-to-end suite (wrong code, revocation, impostor Mac, clock skew) ([ADR 0004](docs/decisions/0004-sync-and-pairing.md)) |
 | Offline editing & two-way per-field revision sync with Qt live reload & full-res export | **Real** | Durable outbox, resumable transfers, conflict preservation ([Phase 3 report](docs/PHASE3_REPORT.md), [Phase 2 report](docs/PHASE2_REPORT.md)) |
 
@@ -268,18 +268,20 @@ The `latent` binary exercises the exact same `latent-app` API as the desktop she
 
 ## iPhone Companion and LAN Sync
 
-Latent pairs your Mac and iPhone over the local network with zero cloud involvement. The Mac owns the originals and generates scene-linear ACEScg smart previews (`.lsp`, 2048 px default, ~5–8 MB for 44 MP RAWs); the iPhone edits offline and syncs revisions back over an authenticated Noise XX channel.
+Latent pairs your Mac and iPhone over the local network with zero cloud involvement. The Mac owns the originals and generates scene-linear ACEScg smart previews (`.lsp`, 2048 px default, lossy log-MED codec targeting ~1–3 MB; legacy half-float files still sync); the iPhone edits offline and syncs revisions back over an authenticated Noise XX channel.
 
 ```sh
-# 1. Share one photo or the whole catalog and start the LAN endpoint
+# 1. Share photos (CLI) or use Qt → Sync → Share Selected with iPhone…
 ./target/release/latent-syncd share <photo>     # or: share-all
+
+# 2. Start the LAN endpoint (required for pairing and sync traffic)
 ./target/release/latent-syncd serve
 
-# 2. In a second terminal, approve the request ID and 6-digit code displayed on the iPhone
-./target/release/latent-syncd approve <request-id> <6-digit-code>
+# 3. Approve the request ID + 6-digit code from the iPhone
+#    Qt → Sync → Approve Pairing…  (or: latent-syncd approve <id> <code>)
 ```
 
-When the iPhone sends a new revision, the Mac Qt app refreshes the active photo automatically, displays the originating device and revision in the Adjustments dock, and uses the synced parameters for full-resolution RAW exports.
+When the iPhone sends a new revision, the Mac Qt app refreshes the active photo automatically, displays the originating device and revision in the Adjustments dock, and uses the synced parameters for full-resolution RAW exports. Open conflicts are resolved from **Sync → Resolve Conflicts…**; paired devices from **Sync → Paired Devices…**.
 
 For custom libraries, pass the same catalog path to both Qt and `latent-syncd` (and set `LATENT_SYNC_STATE_DIR` if overriding the sync directory). See [`ios/README.md`](ios/README.md) for XcodeGen setup, iOS Simulator steps, and physical iPhone signing instructions.
 
@@ -327,7 +329,7 @@ The initial float32 full-frame Little CMS pass measured **3.65 s total / 2.30 Gi
 3. **Render intent has no visible effect on matrix/TRC profiles.** Little CMS resolves relative colorimetric, perceptual, and absolute colorimetric identically for matrix/shaper profiles; `RenderReport` states this explicitly rather than implying a change took effect.
 4. **Import validates headers only by default.** Files truncated after their IFD are catalogued and fail on first render unless imported with `--verify` (or via the desktop Import dialog).
 5. **Basic editing controls only.** Exposure, white balance, contrast, saturation, and crop are implemented; looks, curves, HSL, local adjustments, and lens corrections remain on the backlog (`P4`–`P5`).
-6. **Mobile & sync gaps for 0.1.** Physical iPhone + 16 GB Mac acceptance testing (`P3-4`), Qt UI for pairing approval and conflict management (`P3-5`), iPhone Kelvin labels (`P3-6`), smaller lossy smart previews (`P3-7`), and phone undo/redo (`P3-11`) are still open.
+6. **Mobile & sync gaps for 0.1.** Physical iPhone + 16 GB Mac acceptance testing (`P3-4`), GPU on iOS (`P3-8`), Mac sync key in Keychain (`P3-9`), and remaining phone niceties (`P3-11`) are still open. Qt sync admin (`P3-5`) and smaller smart previews (`P3-7`) shipped.
 7. **Synthetic fixtures do not prove camera model coverage.** They validate the decode and color pipeline, not proprietary maker notes or compressed sensor layouts. Run `latent capabilities --cameras` to inspect what the linked LibRaw build supports, and test with real camera RAWs.
 
 ---
@@ -392,7 +394,7 @@ tools/
 
 - [`0001-working-space-and-display-transform.md`](docs/decisions/0001-working-space-and-display-transform.md) — ACEScg working space, LibRaw hand-off, and Phase 1 display transform
 - [`0002-ios-core.md`](docs/decisions/0002-ios-core.md) — Rust core on iOS (rustup targets, C ABI vs. UniFFI, no LibRaw/LCMS on device)
-- [`0003-smart-preview-format.md`](docs/decisions/0003-smart-preview-format.md) — `.lsp` v1 scene-linear half-float smart preview format
+- [`0003-smart-preview-format.md`](docs/decisions/0003-smart-preview-format.md) — `.lsp` scene-linear smart preview (lossy log-MED default; legacy half-float readable)
 - [`0004-sync-and-pairing.md`](docs/decisions/0004-sync-and-pairing.md) — LAN pairing, Noise XX encryption, and per-field revision sync
 - [`0005-edit-params-v1.md`](docs/decisions/0005-edit-params-v1.md) — Shared `latent-edit/v1` parameter model
 - [`0006-one-edit-store.md`](docs/decisions/0006-one-edit-store.md) — Unified edit store for Qt, CLI, and `latent-syncd`
@@ -410,5 +412,5 @@ Tracked in [`docs/BACKLOG.md`](docs/BACKLOG.md):
 
 1. **GPU optimization (`P2-5` follow-up)** — Move `EditKernel` into WGSL shaders and cut tile transfer overhead.
 2. **Wide-gamut export profiles (`P2-3` remainder)** — Expose Adobe RGB, Display P3, and ProPhoto RGB output profiles in `latent export` and the desktop Export menu.
-3. **Physical hardware acceptance & Qt sync UI (`P3-4` / `P3-5`)** — Complete the 7-step acceptance walkthrough on a physical iPhone + 16 GB Mac and surface pairing/conflict controls in Qt.
+3. **Physical hardware acceptance (`P3-4`)** — Complete the 7-step acceptance walkthrough on a physical iPhone + 16 GB Mac (pairing/conflict controls are in the Qt Sync menu).
 4. **Quality & workflow (`P4`)** — Demosaic benchmarking, calibrated camera profiles, Neutral/Standard/Portrait/Vivid looks, highlights/shadows, curves, HSL, and LUT/preset support.

@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* ABI version. Must match LATENT_ABI_VERSION checked by the shell at startup. */
-#define LATENT_ABI_VERSION 5
+#define LATENT_ABI_VERSION 6
 
 /* Status codes. */
 #define LATENT_OK 0
@@ -514,6 +514,84 @@ void latent_backup_list_free(void *list);
 int32_t latent_backup_verify(const char *backup_dir, char *summary_buf, size_t summary_len);
 int32_t latent_backup_restore(const char *backup_dir, const char *catalog_path,
                               const char *asset_dir, char *summary_buf, size_t summary_len);
+
+/* ---- sync administration (P3-5): share, pairing, devices, conflicts ---- */
+typedef struct LatentShareReport {
+    char asset_id[64];
+    char file_name[LATENT_TEXT_MAX];
+    int32_t preview_width;
+    int32_t preview_height;
+    int32_t source_width;
+    int32_t source_height;
+    int64_t bytes;
+    int64_t decode_ms;
+    int64_t encode_ms;
+    float reference_white;
+} LatentShareReport;
+
+typedef struct LatentSharedAsset {
+    char asset_id[64];
+    char file_name[LATENT_TEXT_MAX];
+    int32_t shared;
+    int64_t revision;
+    int32_t preview_width;
+    int32_t preview_height;
+    int64_t preview_size;
+} LatentSharedAsset;
+
+typedef struct LatentPairingRequest {
+    int64_t request_id;
+    char device_id[64];
+    char device_name[LATENT_TEXT_MAX];
+    int64_t created_at_unix;
+} LatentPairingRequest;
+
+typedef struct LatentSyncDevice {
+    char device_id[64];
+    char name[LATENT_TEXT_MAX];
+    char status[32];
+    char fingerprint[64];
+    int64_t last_seen_unix;
+    int32_t has_last_seen;
+} LatentSyncDevice;
+
+typedef struct LatentSyncConflict {
+    int64_t conflict_id;
+    char asset_id[64];
+    char file_name[LATENT_TEXT_MAX];
+    char field[64];
+    char server_value[LATENT_TEXT_MAX];
+    char incoming_value[LATENT_TEXT_MAX];
+    char server_origin[64];
+    char state[32];
+    int64_t server_revision;
+} LatentSyncConflict;
+
+int32_t latent_library_share_photo(void *handle, const char *photo_id, uint32_t long_edge,
+                                   LatentShareReport *out);
+int32_t latent_library_unshare_photo(void *handle, const char *photo_id);
+int32_t latent_library_is_shared(void *handle, const char *photo_id, int32_t *out_shared);
+void *latent_library_shared_assets(void *handle);
+int32_t latent_shared_asset_list_count(void *list);
+int32_t latent_shared_asset_list_at(void *list, int32_t index, LatentSharedAsset *out);
+void latent_shared_asset_list_free(void *list);
+void *latent_library_pending_pairings(void *handle);
+int32_t latent_pairing_list_count(void *list);
+int32_t latent_pairing_list_at(void *list, int32_t index, LatentPairingRequest *out);
+void latent_pairing_list_free(void *list);
+int32_t latent_library_approve_pairing(void *handle, int64_t request_id, const char *code);
+int32_t latent_library_deny_pairing(void *handle, int64_t request_id);
+void *latent_library_sync_devices(void *handle);
+int32_t latent_sync_device_list_count(void *list);
+int32_t latent_sync_device_list_at(void *list, int32_t index, LatentSyncDevice *out);
+void latent_sync_device_list_free(void *list);
+int32_t latent_library_revoke_device(void *handle, const char *device_prefix);
+void *latent_library_sync_conflicts(void *handle, int32_t open_only);
+int32_t latent_sync_conflict_list_count(void *list);
+int32_t latent_sync_conflict_list_at(void *list, int32_t index, LatentSyncConflict *out);
+void latent_sync_conflict_list_free(void *list);
+int32_t latent_library_resolve_conflict(void *handle, int64_t conflict_id, int32_t take_device);
+int32_t latent_library_sync_fingerprint(void *handle, char *buf, size_t buf_len);
 
 #ifdef __cplusplus
 } /* extern "C" */

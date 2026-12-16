@@ -75,6 +75,6 @@ Why not wgpu/Metal now:
 - A GPU path doubles the number of implementations that must agree pixel-for-pixel before there is a reference to compare against.
 - The spec (§3) asks for the CPU reference first.
 
-GPU work is backlog P3-8. It should be a wgpu compute pass over the same `EditKernel`
-maths, validated against `latent_edit::render` with the same tolerance machinery as the
-consistency tests.
+GPU EditKernel landed in `latent-gpu` (P3-8): wgpu compute matching
+`EditKernel::process_scene_row`, covered by CPU/GPU parity tests. The phone ABI still
+renders on CPU; wire GPU into `latent-mobile` only if device timings need it.

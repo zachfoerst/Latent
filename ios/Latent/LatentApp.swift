@@ -6,13 +6,26 @@ struct LatentApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var openAsset: String?
 
+    init() {
+        BackgroundSync.register()
+    }
+
     var body: some Scene {
         WindowGroup {
             LibraryView(openAsset: $openAsset)
                 .environmentObject(model)
                 .preferredColorScheme(.dark)
                 .onChange(of: phase) { _, p in
-                    if p == .active { model.reload(); model.startAutoSync() } else { model.stopAutoSync() }
+                    switch p {
+                    case .active:
+                        model.reload()
+                        model.startAutoSync()
+                    case .inactive, .background:
+                        model.stopAutoSync()
+                        BackgroundSync.flushOnBackground(model: model)
+                    @unknown default:
+                        model.stopAutoSync()
+                    }
                 }
                 .task { await debugAutomation() }
         }
