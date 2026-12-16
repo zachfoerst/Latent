@@ -173,10 +173,11 @@ zero-dimension thumbnail bug found during real-camera validation.
 
 Phase 3 delivered P3-1…P3-3 (see `docs/PHASE3_REPORT.md`). What remains:
 
-### P3-4 Acceptance walkthrough on real hardware
-Spec §2. Run the seven-step walkthrough on a physical iPhone + the 16 GB Mac, including
-Wi-Fi disconnect/reconnect and the matched-profile comparison against the desktop export
-using the full-resolution JPEG/TIFF exporter.
+### P3-4 Acceptance walkthrough on real hardware — prep done; device pending
+Spec §2. Mac half scripted (`scripts/p3-4-mac-half.sh`) with a step checklist in
+`docs/P3-4_CHECKLIST.md`. Remaining: run the seven-step walkthrough on a physical iPhone + the
+16 GB Mac, including Wi-Fi disconnect/reconnect and the matched-profile comparison against the
+desktop export using the full-resolution JPEG/TIFF exporter.
 
 ### P3-5 Desktop integration of synced edits — done
 Qt reads incoming device revisions and publishes Mac edits and undo/redo. File → Phone Sync… provides pairing approval (six-digit code), device revoke, conflict keep-Mac / take-device, and share/unshare of the grid selection. The same operations remain available through `latent-syncd`. C ABI v7.

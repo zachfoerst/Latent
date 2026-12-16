@@ -408,6 +408,6 @@ tools/
 
 Tracked in [`docs/BACKLOG.md`](docs/BACKLOG.md):
 
-1. **Physical hardware acceptance (`P3-4`)** — Complete the 7-step acceptance walkthrough on a physical iPhone + 16 GB Mac.
+1. **Physical hardware acceptance (`P3-4`)** — Complete the 7-step acceptance walkthrough on a physical iPhone + 16 GB Mac (Mac half: `scripts/p3-4-mac-half.sh`; checklist: `docs/P3-4_CHECKLIST.md`).
 2. **Quality & workflow (`P4`)** — Demosaic benchmarking, calibrated camera profiles, Neutral/Standard/Portrait/Vivid looks, highlights/shadows, curves, HSL, and LUT/preset support.
 3. **Optional P3-7 size pass** — Re-measure real 44 MP RW2 shares against the 1–3 MB band if needed.

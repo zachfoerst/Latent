@@ -97,8 +97,13 @@ fn build_smart_preview(path: &Path, asset_id: &str, long_edge: u32) -> Result<(V
         ),
         working_space: latent_color::WORKING_SPACE_NAME.into(),
         working_space_version: latent_color::WORKING_SPACE_VERSION.into(),
-        mantissa_bits: 0,
+        mantissa_bits: 0, // v1 only; ignored for default v2
         as_shot_kelvin: working.as_shot_kelvin(),
+        // Same policy as latent-syncd: lossy log/Haar v2 unless LATENT_SMARTPREVIEW_FORCE_V1 is set.
+        force_v1: std::env::var_os("LATENT_SMARTPREVIEW_FORCE_V1").is_some(),
+        log_steps_per_stop: 0,
+        detail_qstep: 0,
+        dwt_levels: 0,
     };
     let t = Instant::now();
     let (w, h) = (working.image.width(), working.image.height());

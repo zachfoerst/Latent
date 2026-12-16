@@ -348,6 +348,7 @@ class ServerInfo {
   final String publicKey;
   final String fingerprint;
   final String address;
+  final bool active;
 
   const ServerInfo({
     required this.serverId,
@@ -355,6 +356,7 @@ class ServerInfo {
     required this.publicKey,
     required this.fingerprint,
     required this.address,
+    this.active = false,
   });
 
   factory ServerInfo.fromJson(Map<String, dynamic> j) => ServerInfo(
@@ -363,6 +365,7 @@ class ServerInfo {
         publicKey: j['public_key'] as String,
         fingerprint: j['fingerprint'] as String,
         address: j['address'] as String,
+        active: j['active'] as bool? ?? false,
       );
 }
 
