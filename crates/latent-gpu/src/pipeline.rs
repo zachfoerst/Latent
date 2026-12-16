@@ -1,6 +1,8 @@
-//! GPU rendering pipeline for ACES display transform.
+//! GPU rendering pipeline for fused EditKernel + ACES display transform.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use crate::context::{GpuContext, GpuError};
@@ -10,6 +12,72 @@ use crate::shaders;
 /// 65535 workgroups * 64 threads = ~4M pixels max, but we use 2M for safety.
 const MAX_PIXELS_PER_TILE: usize = 2_000_000;
 
+/// Uniform block matching the WGSL `EditUniforms` layout (16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct EditUniforms {
+    /// WB matrix row 0 (xyz) + pad.
+    pub wb0: [f32; 4],
+    /// WB matrix row 1 (xyz) + pad.
+    pub wb1: [f32; 4],
+    /// WB matrix row 2 (xyz) + pad.
+    pub wb2: [f32; 4],
+    /// ACEScg luma coefficients (xyz) + pad.
+    pub luma: [f32; 4],
+    /// Exposure gain (`2^ev / reference_white`).
+    pub gain: f32,
+    /// Contrast power curve exponent.
+    pub contrast_power: f32,
+    /// Saturation factor (`1 + sat/100`).
+    pub saturation: f32,
+    /// Alignment padding to 16 bytes.
+    pub _pad: f32,
+}
+
+impl EditUniforms {
+    /// Identity edits (gain/contrast/sat = 1, WB = I).
+    pub fn identity() -> Self {
+        let luma = latent_color::acescg_luma();
+        EditUniforms {
+            wb0: [1.0, 0.0, 0.0, 0.0],
+            wb1: [0.0, 1.0, 0.0, 0.0],
+            wb2: [0.0, 0.0, 1.0, 0.0],
+            luma: [luma[0], luma[1], luma[2], 0.0],
+            gain: 1.0,
+            contrast_power: 1.0,
+            saturation: 1.0,
+            _pad: 0.0,
+        }
+    }
+
+    /// Build from CPU [`latent_edit::EditKernel`] parts.
+    pub fn from_parts(
+        wb_rows: [[f32; 3]; 3],
+        luma: [f32; 3],
+        gain: f32,
+        contrast_power: f32,
+        saturation: f32,
+    ) -> Self {
+        EditUniforms {
+            wb0: [wb_rows[0][0], wb_rows[0][1], wb_rows[0][2], 0.0],
+            wb1: [wb_rows[1][0], wb_rows[1][1], wb_rows[1][2], 0.0],
+            wb2: [wb_rows[2][0], wb_rows[2][1], wb_rows[2][2], 0.0],
+            luma: [luma[0], luma[1], luma[2], 0.0],
+            gain,
+            contrast_power,
+            saturation,
+            _pad: 0.0,
+        }
+    }
+}
+
+struct BandBuffers {
+    capacity_floats: usize,
+    input: wgpu::Buffer,
+    output: wgpu::Buffer,
+    staging: wgpu::Buffer,
+}
+
 /// GPU-accelerated renderer for the ACES display transform.
 pub struct GpuRenderer {
     context: Arc<GpuContext>,
@@ -17,16 +85,27 @@ pub struct GpuRenderer {
     srgb_pipeline: wgpu::ComputePipeline,
     aces_bind_group_layout: wgpu::BindGroupLayout,
     srgb_bind_group_layout: wgpu::BindGroupLayout,
+    edit_uniform_buffer: wgpu::Buffer,
+    band_pool: Mutex<Option<BandBuffers>>,
 }
 
 impl GpuRenderer {
     /// Create a new GPU renderer.
     pub fn new(context: Arc<GpuContext>) -> Result<Self, GpuError> {
-        // Create ACES bind group layout
+        // Create ACES bind group layout (edit uniforms + input/output storage).
         let aces_bind_group_layout = context.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ACES Bind Group Layout"),
             entries: &[
-                // Storage buffer for input
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -37,7 +116,6 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
-                // Storage buffer for output
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -122,12 +200,21 @@ impl GpuRenderer {
             cache: None,
         });
 
+        let edit_uniform_buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Edit Uniforms"),
+            size: std::mem::size_of::<EditUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Ok(Self {
             context,
             aces_pipeline,
             srgb_pipeline,
             aces_bind_group_layout,
             srgb_bind_group_layout,
+            edit_uniform_buffer,
+            band_pool: Mutex::new(None),
         })
     }
 
@@ -162,68 +249,109 @@ impl GpuRenderer {
         Ok(output)
     }
 
-    /// Transform in place, leaving the final clamp to callers collecting clipping stats.
+    /// Transform in place with identity edits (gain applied as uniform exposure).
+    /// Leaves the final clamp to callers collecting clipping stats.
     pub fn process_unclamped(&self, rgb: &mut [f32], gain: f32) -> Result<(), GpuError> {
+        let mut edits = EditUniforms::identity();
+        edits.gain = gain;
+        self.process_band_edited(rgb, &edits)
+    }
+
+    /// Apply EditKernel + ACES in one GPU pass, in place on a band (or full frame).
+    /// Leaves the final clamp to callers collecting clipping stats.
+    pub fn process_band_edited(
+        &self,
+        rgb: &mut [f32],
+        edits: &EditUniforms,
+    ) -> Result<(), GpuError> {
         if rgb.len() % 3 != 0 {
             return Err(GpuError::ComputeDispatch("incomplete RGB pixel".into()));
         }
+        self.context
+            .queue
+            .write_buffer(&self.edit_uniform_buffer, 0, bytemuck::bytes_of(edits));
         for tile in rgb.chunks_mut(MAX_PIXELS_PER_TILE * 3) {
-            // Match CPU sanitisation before upload. WGSL may assume finite arithmetic.
-            for value in tile.iter_mut() {
-                *value *= gain;
-                if !value.is_finite() {
-                    *value = if *value > 0.0 { latent_color::aces::HALF_MAX } else { 0.0 };
-                }
-            }
-            tile.copy_from_slice(&self.process_aces_tile(tile)?);
+            self.dispatch_aces_tile(tile)?;
         }
         Ok(())
     }
 
-    /// Process a single tile through the ACES transform.
-    fn process_aces_tile(&self, input: &[f32]) -> Result<Vec<f32>, GpuError> {
-        let pixel_count = input.len() / 3;
-        if pixel_count == 0 {
-            return Ok(Vec::new());
+    fn ensure_band_buffers(&self, float_count: usize) -> Result<(), GpuError> {
+        let bytes = (float_count * std::mem::size_of::<f32>()) as u64;
+        let mut pool = self.band_pool.lock().map_err(|_| {
+            GpuError::ComputeDispatch("band buffer pool lock poisoned".into())
+        })?;
+        let needs_new = match pool.as_ref() {
+            None => true,
+            Some(b) => b.capacity_floats < float_count,
+        };
+        if needs_new {
+            let capacity = float_count.max(MAX_PIXELS_PER_TILE * 3);
+            let size = (capacity * std::mem::size_of::<f32>()) as u64;
+            *pool = Some(BandBuffers {
+                capacity_floats: capacity,
+                input: self.context.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Pooled Input Buffer"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                output: self.context.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Pooled Output Buffer"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                staging: self.context.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Pooled Staging Buffer"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+            });
         }
+        let _ = bytes;
+        Ok(())
+    }
 
-        // Create input buffer
-        let input_buffer = self.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Input Buffer"),
-            contents: bytemuck::cast_slice(input),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
+    /// Process a single tile through the fused edit+ACES transform into `tile` in place.
+    fn dispatch_aces_tile(&self, tile: &mut [f32]) -> Result<(), GpuError> {
+        let pixel_count = tile.len() / 3;
+        if pixel_count == 0 {
+            return Ok(());
+        }
+        self.ensure_band_buffers(tile.len())?;
+        let pool = self.band_pool.lock().map_err(|_| {
+            GpuError::ComputeDispatch("band buffer pool lock poisoned".into())
+        })?;
+        let buffers = pool.as_ref().expect("pool just ensured");
 
-        // Create output buffer
-        let output_buffer = self.context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Output Buffer"),
-            size: (input.len() * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        self.context
+            .queue
+            .write_buffer(&buffers.input, 0, bytemuck::cast_slice(tile));
 
-        // Create bind group
         let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ACES Bind Group"),
             layout: &self.aces_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.edit_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: input_buffer.as_entire_binding(),
+                    resource: buffers.input.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: output_buffer.as_entire_binding(),
+                    resource: buffers.output.as_entire_binding(),
                 },
             ],
         });
 
-        // Create command encoder
         let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ACES Compute Encoder"),
         });
-
-        // Dispatch compute shader
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ACES Compute Pass"),
@@ -234,40 +362,30 @@ impl GpuRenderer {
             let workgroup_count = (pixel_count as u32 + 63) / 64;
             pass.dispatch_workgroups(workgroup_count, 1, 1);
         }
-
-        // Create staging buffer for readback
-        let staging_buffer = self.context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Staging Buffer"),
-            size: output_buffer.size(),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        encoder.copy_buffer_to_buffer(&output_buffer, 0, &staging_buffer, 0, output_buffer.size());
-
-        // Submit commands
+        let bytes = (tile.len() * std::mem::size_of::<f32>()) as u64;
+        encoder.copy_buffer_to_buffer(&buffers.output, 0, &buffers.staging, 0, bytes);
         self.context.queue.submit(std::iter::once(encoder.finish()));
 
-        // Read back results - map_async will block until ready
-        let buffer_slice = staging_buffer.slice(..);
+        let buffer_slice = buffers.staging.slice(0..bytes);
         let (sender, receiver) = std::sync::mpsc::channel();
         buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        
-        // Poll device to make progress on GPU operations
-        self.context.device.poll(wgpu::PollType::wait()).map_err(|e| GpuError::ComputeDispatch(e.to_string()))?;
-        
-        receiver.recv().map_err(|e| GpuError::ComputeDispatch(e.to_string()))?.map_err(|e| {
-            GpuError::ComputeDispatch(format!("buffer mapping failed: {:?}", e))
-        })?;
+        self.context
+            .device
+            .poll(wgpu::PollType::wait())
+            .map_err(|e| GpuError::ComputeDispatch(e.to_string()))?;
+        receiver
+            .recv()
+            .map_err(|e| GpuError::ComputeDispatch(e.to_string()))?
+            .map_err(|e| GpuError::ComputeDispatch(format!("buffer mapping failed: {e:?}")))?;
 
-        let data = buffer_slice.get_mapped_range();
-        let result: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
-        drop(data);
-        staging_buffer.unmap();
-
-        Ok(result)
+        {
+            let data = buffer_slice.get_mapped_range();
+            tile.copy_from_slice(bytemuck::cast_slice(&data[..bytes as usize]));
+        }
+        buffers.staging.unmap();
+        Ok(())
     }
 
     /// Process an image through the ACES display transform on the GPU (non-tiled version).

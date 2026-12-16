@@ -18,7 +18,8 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use latent_edit::{EditParams, OutputSpace};
+use latent_edit::{EditParams, EditKernel, OutputSpace, SceneImage};
+use latent_gpu::{EditUniforms, GpuContext, GpuRenderer};
 use latent_smartpreview::{SmartPreview, SourceInfo};
 use latent_sync::channel::{device_id, Identity};
 use latent_sync::client::{self, ClientStore, NewLocalAsset, PairingSession};
@@ -26,10 +27,10 @@ use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// ABI version. Bump on any signature or semantic change.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 /// The app's handle.
 pub struct LatentMobile {
@@ -38,6 +39,45 @@ pub struct LatentMobile {
     device_name: String,
     store: Mutex<ClientStore>,
     previews: Mutex<HashMap<String, Arc<SmartPreview>>>,
+}
+
+/// Process-wide GPU renderer (Metal via wgpu). `None` means init failed; CPU is used.
+fn shared_gpu() -> Option<&'static Arc<GpuRenderer>> {
+    static GPU: OnceLock<Option<Arc<GpuRenderer>>> = OnceLock::new();
+    GPU.get_or_init(|| {
+        match GpuContext::new_blocking() {
+            Ok(ctx) => match GpuRenderer::new(Arc::new(ctx)) {
+                Ok(r) => Some(Arc::new(r)),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    })
+    .as_ref()
+}
+
+/// Render a smart-preview scene with GPU EditKernel+ACES when available, else CPU.
+fn render_preview_scene(
+    scene: &SceneImage<'_>,
+    params: &EditParams,
+    max_w: u32,
+    max_h: u32,
+    space: OutputSpace,
+) -> latent_edit::Rendered {
+    if let Some(gpu) = shared_gpu() {
+        let p = params.sanitised();
+        let (mut rgb, out_w, out_h) = latent_edit::resample_for_edit(scene, &p, max_w, max_h);
+        let kernel = EditKernel::new(&p, scene.reference_white);
+        let (wb, luma, gain, contrast_power, saturation) = kernel.gpu_parts();
+        let edits = EditUniforms::from_parts(wb, luma, gain, contrast_power, saturation);
+        if gpu.process_band_edited(&mut rgb, &edits).is_ok() {
+            for s in &mut rgb {
+                *s = s.clamp(0.0, 1.0);
+            }
+            return latent_edit::encode_display_ap1(&rgb, out_w, out_h, space);
+        }
+    }
+    latent_edit::render(scene, params, max_w, max_h, space)
 }
 
 /// A pairing in progress.
@@ -143,7 +183,7 @@ pub unsafe extern "C" fn latent_m_close(h: *mut LatentMobile) {
     }
 }
 
-/// `{"device_id","fingerprint","device_name","server":ServerInfo|null,"outbox":n,"open_conflicts":n,"abi":n,"renderer":s}`
+/// `{"device_id","fingerprint","device_name","server":ServerInfo|null,"outbox":n,"open_conflicts":n,"abi":n,"renderer":s,"gpu":bool}`
 #[no_mangle]
 pub extern "C" fn latent_m_status_json(h: *const LatentMobile, err: *mut *mut c_char) -> *mut c_char {
     guard(err, std::ptr::null_mut(), || {
@@ -159,6 +199,7 @@ pub extern "C" fn latent_m_status_json(h: *const LatentMobile, err: *mut *mut c_
             "abi": ABI_VERSION,
             "renderer": latent_edit::RENDERER_VERSION,
             "edit_schema": latent_edit::EDIT_SCHEMA,
+            "gpu": shared_gpu().is_some(),
         });
         Ok(out_string(v.to_string()))
     })
@@ -321,7 +362,7 @@ pub extern "C" fn latent_m_render(
         let p = EditParams::from_json(&cstr(params_json)?).map_err(|e| e.to_string())?;
         let sp = preview(m, &cstr(asset)?)?;
         let space = if space == 1 { OutputSpace::DisplayP3 } else { OutputSpace::Srgb };
-        let r = latent_edit::render(&sp.scene(), &p, max_w, max_h, space);
+        let r = render_preview_scene(&sp.scene(), &p, max_w, max_h, space);
         let mut bytes = r.rgba.into_boxed_slice();
         let len = bytes.len();
         let ptr = bytes.as_mut_ptr();
@@ -425,6 +466,54 @@ pub extern "C" fn latent_m_forget_server(h: *const LatentMobile, err: *mut *mut 
         let m = handle(h)?;
         m.store.lock().map_err(|_| "lock")?.forget_server().map_err(|e| e.to_string())?;
         Ok(0)
+    })
+}
+
+/// JSON array of known Macs ([`latent_sync::client::KnownServer`]).
+#[no_mangle]
+pub extern "C" fn latent_m_known_servers_json(h: *const LatentMobile, err: *mut *mut c_char) -> *mut c_char {
+    guard(err, std::ptr::null_mut(), || {
+        let m = handle(h)?;
+        let v = m.store.lock().map_err(|_| "lock")?.known_servers().map_err(|e| e.to_string())?;
+        Ok(out_string(json(&v)))
+    })
+}
+
+/// Activate a previously paired Mac by public-key hex.
+#[no_mangle]
+pub extern "C" fn latent_m_activate_server(h: *const LatentMobile, public_key: *const c_char, err: *mut *mut c_char) -> i32 {
+    guard(err, -1, || {
+        let m = handle(h)?;
+        m.store
+            .lock()
+            .map_err(|_| "lock")?
+            .activate_server(&cstr(public_key)?)
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+/// Remove a Mac from the known list (and forget it if active).
+#[no_mangle]
+pub extern "C" fn latent_m_remove_known_server(h: *const LatentMobile, public_key: *const c_char, err: *mut *mut c_char) -> i32 {
+    guard(err, -1, || {
+        let m = handle(h)?;
+        m.store
+            .lock()
+            .map_err(|_| "lock")?
+            .remove_known_server(&cstr(public_key)?)
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+/// Discard the outbox so a different Mac can be activated. Returns the number removed.
+#[no_mangle]
+pub extern "C" fn latent_m_discard_outbox(h: *const LatentMobile, err: *mut *mut c_char) -> i32 {
+    guard(err, -1, || {
+        let m = handle(h)?;
+        let n = m.store.lock().map_err(|_| "lock")?.discard_outbox().map_err(|e| e.to_string())?;
+        Ok(n as i32)
     })
 }
 
@@ -641,5 +730,55 @@ mod tests {
         assert!(err_ed.is_null());
 
         unsafe { latent_m_close(h) };
+    }
+
+    #[test]
+    fn gpu_edit_kernel_matches_cpu_within_one_level() {
+        // Requires a Metal/Vulkan adapter (macOS CI / local Mac). Skip only if init fails.
+        let Some(gpu) = shared_gpu() else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let mut data = vec![0.18f32; 64 * 48 * 3];
+        for (i, px) in data.chunks_exact_mut(3).enumerate() {
+            let t = (i % 17) as f32 / 16.0;
+            px[0] = 0.02 + t;
+            px[1] = 0.04 + 0.5 * t;
+            px[2] = 0.01 + 0.25 * t;
+        }
+        let scene = SceneImage {
+            width: 64,
+            height: 48,
+            data: &data,
+            reference_white: 1.0,
+        };
+        let params = EditParams {
+            exposure: 0.7,
+            contrast: 20.0,
+            saturation: -15.0,
+            temperature: 12.0,
+            tint: -4.0,
+            ..Default::default()
+        };
+        let cpu = latent_edit::render(&scene, &params, 64, 48, OutputSpace::Srgb);
+        let (mut rgb, w, h) = latent_edit::resample_for_edit(&scene, &params, 64, 48);
+        let kernel = EditKernel::new(&params, scene.reference_white);
+        let (wb, luma, gain, cp, sat) = kernel.gpu_parts();
+        let edits = EditUniforms::from_parts(wb, luma, gain, cp, sat);
+        gpu.process_band_edited(&mut rgb, &edits).expect("gpu");
+        for s in &mut rgb {
+            *s = s.clamp(0.0, 1.0);
+        }
+        let gpu_out = latent_edit::encode_display_ap1(&rgb, w, h, OutputSpace::Srgb);
+        assert_eq!((cpu.width, cpu.height), (gpu_out.width, gpu_out.height));
+        let mut worst = 0u8;
+        for (&a, &b) in cpu.rgba.iter().zip(&gpu_out.rgba) {
+            worst = worst.max(a.abs_diff(b));
+        }
+        assert!(
+            worst <= 1,
+            "GPU vs CPU worst channel delta {worst} (allow 1 level)"
+        );
+        let _ = gpu;
     }
 }

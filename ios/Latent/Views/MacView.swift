@@ -8,6 +8,8 @@ struct MacView: View {
     @State private var manualAddress = ""
     @State private var pairing: PairingState = .idle
     @State private var confirmForget = false
+    @State private var confirmDiscard = false
+    @State private var pendingActivate: KnownServer?
     @State private var reconnectError: String?
 
     enum PairingState: Equatable {
@@ -21,6 +23,16 @@ struct MacView: View {
                     pairedSection(s)
                 } else {
                     pairSection
+                }
+                if !model.knownServers.isEmpty { knownMacsSection }
+                if model.pendingEdits > 0 {
+                    Section {
+                        Button("Discard \(model.pendingEdits) unsent edit(s)", role: .destructive) {
+                            confirmDiscard = true
+                        }
+                    } footer: {
+                        Text("Needed before switching to another Mac if edits for the previous Mac are still waiting to send.")
+                    }
                 }
                 if !model.conflicts.isEmpty { conflictSection }
                 Section("This iPhone") {
@@ -40,6 +52,58 @@ struct MacView: View {
             .onAppear { discovery.start() }
             .onDisappear { discovery.stop() }
             .task { await autoPairIfRequested() }
+            .confirmationDialog(
+                "Discard unsent edits?",
+                isPresented: $confirmDiscard
+            ) {
+                Button("Discard", role: .destructive) { model.discardPendingEdits() }
+            } message: {
+                Text("Edits waiting to send to the previous Mac will be deleted on this iPhone.")
+            }
+            .confirmationDialog(
+                "Switch to \(pendingActivate?.info.server_name ?? "this Mac")?",
+                isPresented: Binding(
+                    get: { pendingActivate != nil },
+                    set: { if !$0 { pendingActivate = nil } }
+                )
+            ) {
+                Button("Switch") {
+                    if let s = pendingActivate {
+                        model.activateKnownMac(s)
+                        pendingActivate = nil
+                    }
+                }
+            } message: {
+                Text("Synced previews for the other Mac are cleared when the outbox is empty. Pairing is not required again if that Mac still trusts this iPhone.")
+            }
+        }
+    }
+
+    private var knownMacsSection: some View {
+        Section("Known Macs") {
+            ForEach(model.knownServers) { mac in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(mac.info.server_name)
+                        Text(mac.info.fingerprint)
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if mac.active {
+                        Text("Active").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Button("Use") { pendingActivate = mac }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+                .swipeActions {
+                    Button("Remove", role: .destructive) { model.removeKnownMac(mac) }
+                }
+            }
+        } footer: {
+            Text("You can pair with more than one Mac over time. Only one is active for sync; switch when there are no unsent edits.")
         }
     }
 

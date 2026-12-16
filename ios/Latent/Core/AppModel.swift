@@ -19,6 +19,7 @@ final class AppModel: ObservableObject {
     let displayColorSpace: OutputColorSpace = .preferredDisplay
     @Published var assets: [Asset] = []
     @Published var conflicts: [Conflict] = []
+    @Published var knownServers: [KnownServer] = []
     @Published var status: CoreStatus?
     @Published var syncState: SyncState = .notPaired
     @Published var lastReport: SyncReport?
@@ -44,6 +45,9 @@ final class AppModel: ObservableObject {
             core = nil
             startupError = error.localizedDescription
         }
+        BackgroundSync.performSync = { [weak self] in
+            await self?.syncNowAwaiting()
+        }
         reload()
     }
 
@@ -56,6 +60,7 @@ final class AppModel: ObservableObject {
             status = try core.status()
             assets = try core.assets()
             conflicts = try core.conflicts().filter { $0.state == "open" }
+            knownServers = (try? core.knownServers()) ?? []
             if status?.server == nil { syncState = .notPaired }
             else if case .notPaired = syncState { syncState = .idle(last: nil) }
         } catch {
@@ -91,11 +96,16 @@ final class AppModel: ObservableObject {
     }
 
     func syncNow(address overrideAddress: String? = nil) {
+        Task { await syncNowAwaiting(address: overrideAddress) }
+    }
+
+    /// Awaitable sync used by the UI and background refresh.
+    func syncNowAwaiting(address overrideAddress: String? = nil) async {
         guard let core, isPaired, syncTask == nil else { return }
         let serverName = status?.server?.server_name
         let candidateMac = serverName.flatMap { name in discovery.macs.first { $0.name == name } }
         syncState = .syncing
-        syncTask = Task.detached(priority: .utility) { [core] in
+        let task = Task.detached(priority: .utility) { [core] in
             var result = Result { try core.sync(address: overrideAddress) }
             // If the saved LAN IP went stale (e.g. DHCP changed), resolve the paired Mac via
             // Bonjour and retry once; the Rust core still enforces the pinned Noise key.
@@ -106,22 +116,61 @@ final class AppModel: ObservableObject {
                let freshAddr = try? await Discovery.resolve(mac.endpoint) {
                 result = Result { try core.sync(address: freshAddr) }
             }
-            let finalResult = result
-            await MainActor.run {
-                self.syncTask = nil
-                switch finalResult {
-                case .success(let r):
-                    self.lastReport = r
-                    self.syncState = .idle(last: Date())
-                case .failure(let e as CoreError) where e.kind == "network":
-                    self.syncState = .offline(e.message)
-                case .failure(let e as CoreError):
-                    self.syncState = .failed(kind: e.kind, message: e.message)
-                case .failure(let e):
-                    self.syncState = .failed(kind: "error", message: e.localizedDescription)
-                }
-                self.reload()
-            }
+            return result
+        }
+        syncTask = Task { _ = await task.value }
+        let finalResult = await task.value
+        syncTask = nil
+        switch finalResult {
+        case .success(let r):
+            lastReport = r
+            syncState = .idle(last: Date())
+        case .failure(let e as CoreError) where e.kind == "network":
+            syncState = .offline(e.message)
+        case .failure(let e as CoreError):
+            syncState = .failed(kind: e.kind, message: e.message)
+        case .failure(let e):
+            syncState = .failed(kind: "error", message: e.localizedDescription)
+        }
+        reload()
+    }
+
+    func activateKnownMac(_ server: KnownServer) {
+        guard let core else { return }
+        do {
+            try core.activateServer(publicKey: server.info.public_key)
+            paired()
+        } catch {
+            syncState = .failed(kind: "store", message: error.localizedDescription)
+        }
+    }
+
+    func removeKnownMac(_ server: KnownServer) {
+        guard let core else { return }
+        do {
+            try core.removeKnownServer(publicKey: server.info.public_key)
+            reload()
+        } catch {
+            syncState = .failed(kind: "store", message: error.localizedDescription)
+        }
+    }
+
+    func discardPendingEdits() {
+        guard let core else { return }
+        do {
+            _ = try core.discardOutbox()
+            reload()
+        } catch {
+            syncState = .failed(kind: "store", message: error.localizedDescription)
+        }
+    }
+
+    /// Schedule BGAppRefresh and optionally flush the outbox before suspension.
+    func prepareForBackground() {
+        stopAutoSync()
+        BackgroundSync.schedule()
+        BackgroundSync.runBriefSyncIfNeeded(pendingEdits: pendingEdits) { [weak self] in
+            await self?.syncNowAwaiting()
         }
     }
 

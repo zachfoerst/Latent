@@ -58,6 +58,7 @@ add_library(latent_shell STATIC
     src/LibraryActions.cpp
     src/PhotoListModel.cpp
     src/PhotoView.cpp
+    src/SyncDialog.cpp
     src/DisplayProfile.mm
 )
 

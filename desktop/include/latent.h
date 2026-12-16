@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* ABI version. Must match LATENT_ABI_VERSION checked by the shell at startup. */
-#define LATENT_ABI_VERSION 5
+#define LATENT_ABI_VERSION 7
 
 /* Status codes. */
 #define LATENT_OK 0
@@ -465,6 +465,10 @@ int32_t latent_library_set_auto_write_xmp(void *handle, int32_t enabled);
 #define LATENT_EXPORT_JPEG 0
 #define LATENT_EXPORT_TIFF8 1
 #define LATENT_EXPORT_TIFF16 2
+#define LATENT_EXPORT_PROFILE_SRGB 0
+#define LATENT_EXPORT_PROFILE_DISPLAY_P3 1
+#define LATENT_EXPORT_PROFILE_ADOBE_RGB 2
+#define LATENT_EXPORT_PROFILE_PROPHOTO 3
 #define LATENT_META_ALL 0
 #define LATENT_META_NO_LOCATION 1
 #define LATENT_META_COPYRIGHT_ONLY 2
@@ -473,7 +477,8 @@ int32_t latent_library_export(void *handle, const char *photo_id, const char *de
                               int32_t format, int32_t jpeg_quality, LatentExportReport *out);
 int32_t latent_library_export_with_metadata(void *handle, const char *photo_id, const char *dest,
                                             int32_t format, int32_t jpeg_quality,
-                                            int32_t metadata_policy, LatentExportReport *out);
+                                            int32_t metadata_policy, int32_t export_profile,
+                                            LatentExportReport *out);
 
 /* ---- preferences and cache ---- */
 int32_t latent_library_preferences(void *handle, LatentPreferences *out);
@@ -514,6 +519,63 @@ void latent_backup_list_free(void *list);
 int32_t latent_backup_verify(const char *backup_dir, char *summary_buf, size_t summary_len);
 int32_t latent_backup_restore(const char *backup_dir, const char *catalog_path,
                               const char *asset_dir, char *summary_buf, size_t summary_len);
+
+/* ---- sync management (P3-5) ---- */
+typedef struct LatentSyncPairing {
+    int64_t id;
+    char device_id[LATENT_TEXT_MAX];
+    char device_name[LATENT_TEXT_MAX];
+    int64_t created_at;
+} LatentSyncPairing;
+
+typedef struct LatentSyncDevice {
+    char device_id[LATENT_TEXT_MAX];
+    char name[LATENT_TEXT_MAX];
+    char status[32];
+    int64_t last_seen;
+} LatentSyncDevice;
+
+typedef struct LatentSyncConflict {
+    int64_t conflict_id;
+    char asset_id[LATENT_TEXT_MAX];
+    char field[64];
+    char server_value[LATENT_TEXT_MAX];
+    char incoming_value[LATENT_TEXT_MAX];
+    char state[32];
+    int64_t server_revision;
+} LatentSyncConflict;
+
+typedef struct LatentSyncAsset {
+    char asset_id[LATENT_TEXT_MAX];
+    char file_name[LATENT_TEXT_MAX];
+    int32_t shared;
+    int64_t revision;
+} LatentSyncAsset;
+
+int32_t latent_library_sync_fingerprint(void *handle, char *buf, size_t buf_len);
+void *latent_library_sync_pending(void *handle);
+int32_t latent_library_sync_approve(void *handle, int64_t request_id, const char *code);
+int32_t latent_library_sync_deny(void *handle, int64_t request_id);
+void *latent_library_sync_devices(void *handle);
+int32_t latent_library_sync_revoke(void *handle, const char *device_prefix);
+void *latent_library_sync_conflicts(void *handle, int32_t open_only);
+int32_t latent_library_sync_resolve(void *handle, int64_t conflict_id, int32_t take_device);
+void *latent_library_sync_assets(void *handle);
+int32_t latent_library_sync_share(void *handle, const char *photo_id, uint32_t long_edge);
+int32_t latent_library_sync_unshare(void *handle, const char *asset_id);
+
+int32_t latent_sync_pairing_list_count(void *list);
+int32_t latent_sync_pairing_list_at(void *list, int32_t index, LatentSyncPairing *out);
+void latent_sync_pairing_list_free(void *list);
+int32_t latent_sync_device_list_count(void *list);
+int32_t latent_sync_device_list_at(void *list, int32_t index, LatentSyncDevice *out);
+void latent_sync_device_list_free(void *list);
+int32_t latent_sync_conflict_list_count(void *list);
+int32_t latent_sync_conflict_list_at(void *list, int32_t index, LatentSyncConflict *out);
+void latent_sync_conflict_list_free(void *list);
+int32_t latent_sync_asset_list_count(void *list);
+int32_t latent_sync_asset_list_at(void *list, int32_t index, LatentSyncAsset *out);
+void latent_sync_asset_list_free(void *list);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -278,6 +278,9 @@ fn migrate_session_columns(conn: &Connection) -> Result<()> {
 /// The Mac-side store.
 pub struct ServerStore {
     conn: Connection,
+    /// Absolute path of `sync.sqlite` (Keychain account on macOS).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    path: PathBuf,
 }
 
 /// Seconds since the epoch (used only for display and expiry, never for ordering).
@@ -321,7 +324,8 @@ impl ServerStore {
             tx.commit()?;
         }
         crate::private::secure_files(path).map_err(|e| StoreError::Invalid(e.to_string()))?;
-        Ok(ServerStore { conn })
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        Ok(ServerStore { conn, path })
     }
 
     fn ensure_culling_columns(conn: &Connection) -> Result<()> {
@@ -357,13 +361,35 @@ impl ServerStore {
     }
 
     /// Stored server identity (hex), creating one on first use.
+    ///
+    /// On macOS the key lives in the Keychain (P3-9). A value still present in
+    /// `sync.sqlite` is migrated once and then deleted from the database.
     pub fn identity_hex(&self, generate: impl FnOnce() -> String) -> Result<String> {
-        if let Some(v) = self.meta("identity")? {
+        #[cfg(target_os = "macos")]
+        {
+            match crate::mac_identity::load(&self.path) {
+                Ok(Some(v)) => return Ok(v),
+                Ok(None) => {}
+                Err(e) => return Err(StoreError::Invalid(e)),
+            }
+            if let Some(v) = self.meta("identity")? {
+                crate::mac_identity::save(&self.path, &v).map_err(StoreError::Invalid)?;
+                self.conn.execute("DELETE FROM meta WHERE key='identity'", [])?;
+                return Ok(v);
+            }
+            let v = generate();
+            crate::mac_identity::save(&self.path, &v).map_err(StoreError::Invalid)?;
             return Ok(v);
         }
-        let v = generate();
-        Self::set_meta(&self.conn, "identity", &v)?;
-        Ok(v)
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(v) = self.meta("identity")? {
+                return Ok(v);
+            }
+            let v = generate();
+            Self::set_meta(&self.conn, "identity", &v)?;
+            Ok(v)
+        }
     }
 
     /// Server display name.

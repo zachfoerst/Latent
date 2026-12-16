@@ -89,8 +89,7 @@ fn store(p: &Paths) -> Result<ServerStore, String> {
 }
 
 fn identity(p: &Paths) -> Result<Identity, String> {
-    // The Mac's static key lives in the sync store (file mode 0600 directory, see docs).
-    // Moving it to the Keychain is backlog P3-9.
+    // On macOS the static key lives in the Keychain (P3-9); elsewhere in sync.sqlite.
     let s = store(p)?;
     let hex = s.identity_hex(|| Identity::generate().to_hex()).map_err(|e| e.to_string())?;
     Identity::from_hex(&hex).ok_or_else(|| "stored identity is malformed".to_string())
@@ -157,7 +156,7 @@ fn run(p: &Paths, args: &mut Vec<String>, take: impl Fn(&mut Vec<String>, &str) 
         "share" | "share-all" => {
             let long_edge = take(args, "--long-edge").map(|v| v.parse::<u32>()).transpose().map_err(|e| e.to_string())?;
             let long_edge = long_edge.unwrap_or(latent_smartpreview::DEFAULT_LONG_EDGE);
-            let lib = library(p)?;
+            let mut lib = library(p)?;
             let needles: Vec<String> = if cmd == "share-all" {
                 lib.photos(latent_app::SortOrder::ImportOrderAsc).map_err(|e| e.to_string())?.iter().map(|x| x.photo_id.to_hex()).collect()
             } else {
@@ -168,7 +167,7 @@ fn run(p: &Paths, args: &mut Vec<String>, take: impl Fn(&mut Vec<String>, &str) 
             }
             let mut failed = 0;
             for n in &needles {
-                match latent_syncd::share_photo(p, &lib, n, long_edge) {
+                match latent_syncd::share_photo(p, &mut lib, n, long_edge) {
                     Ok(r) => print_share(&r),
                     Err(e) => {
                         failed += 1;

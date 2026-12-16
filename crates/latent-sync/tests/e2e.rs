@@ -668,6 +668,41 @@ fn an_edit_during_push_survives_the_acknowledgement() {
 }
 
 #[test]
+fn known_servers_registry_supports_switching_when_outbox_is_empty() {
+    let mac_a = Mac::start("mac-a");
+    mac_a.share(A, 100);
+    let mut phone = Phone::new("multi");
+    pair(&mac_a, &mut phone);
+    phone.sync(&mac_a).unwrap();
+    let known = phone.store.known_servers().unwrap();
+    assert_eq!(known.len(), 1);
+    assert!(known[0].active);
+    let a_key = known[0].info.public_key.clone();
+
+    phone.store.forget_server().unwrap();
+    assert!(phone.store.server().unwrap().is_none());
+    assert_eq!(phone.store.known_servers().unwrap().len(), 1);
+
+    let mac_b = Mac::start("mac-b");
+    mac_b.store().set_server_name("Other Mac").unwrap();
+    mac_b.share(A, 50);
+    pair(&mac_b, &mut phone);
+    assert_eq!(phone.store.known_servers().unwrap().len(), 2);
+    let b_key = phone.store.server().unwrap().unwrap().public_key;
+    assert_ne!(a_key, b_key);
+
+    // Outbox empty → can switch back to A (clears B's synced assets).
+    phone.store.activate_server(&a_key).unwrap();
+    assert_eq!(phone.store.server().unwrap().unwrap().public_key, a_key);
+    phone.sync(&mac_a).unwrap();
+    phone.edit(A, |p| p.exposure = 0.5);
+    assert!(phone.store.activate_server(&b_key).is_err());
+    phone.store.discard_outbox().unwrap();
+    phone.store.activate_server(&b_key).unwrap();
+    assert_eq!(phone.store.server().unwrap().unwrap().public_key, b_key);
+}
+
+#[test]
 fn forgetting_a_mac_does_not_transfer_its_outbox_to_another_mac() {
     let mac = Mac::start("original");
     mac.share(A, 100);

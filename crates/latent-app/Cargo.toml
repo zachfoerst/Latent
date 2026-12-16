@@ -16,6 +16,8 @@ latent-catalog.workspace = true
 latent-edit.workspace = true
 latent-meta.workspace = true
 latent-sync.workspace = true
+latent-smartpreview.workspace = true
+blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

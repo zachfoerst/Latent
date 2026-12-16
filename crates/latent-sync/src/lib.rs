@@ -18,7 +18,10 @@ pub mod protocol;
 pub mod server;
 pub mod server_store;
 
+#[cfg(target_os = "macos")]
+mod mac_identity;
+
 pub use channel::{Channel, Identity};
-pub use client::{sync, ClientStore, PairingSession, SyncError, SyncReport};
+pub use client::{sync, ClientStore, KnownServer, PairingSession, ServerInfo, SyncError, SyncReport};
 pub use server::{serve, Faults, ServerConfig};
 pub use server_store::ServerStore;

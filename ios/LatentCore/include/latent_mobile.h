@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define LATENT_M_ABI_VERSION 3
+#define LATENT_M_ABI_VERSION 4
 
 typedef struct LatentMobile LatentMobile;
 typedef struct LatentMPairing LatentMPairing;
@@ -63,6 +63,10 @@ void latent_m_pair_cancel(LatentMPairing *session);
 char *latent_m_sync(const LatentMobile *h, const char *address, char **err);
 int32_t latent_m_resolve_conflict(const LatentMobile *h, int64_t conflict_id, int32_t keep_device, char **err);
 int32_t latent_m_forget_server(const LatentMobile *h, char **err);
+char *latent_m_known_servers_json(const LatentMobile *h, char **err);
+int32_t latent_m_activate_server(const LatentMobile *h, const char *public_key, char **err);
+int32_t latent_m_remove_known_server(const LatentMobile *h, const char *public_key, char **err);
+int32_t latent_m_discard_outbox(const LatentMobile *h, char **err);
 
 /* On-device local photo import (color_space: 0 = sRGB, 1 = Display P3). Returns asset_id. */
 char *latent_m_import_local(const LatentMobile *h, const char *file_name, uint32_t width, uint32_t height,

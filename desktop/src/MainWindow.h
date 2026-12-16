@@ -50,6 +50,7 @@ private slots:
     void onMoveToTrash();
     void onBatchRename();
     void onBackups();
+    void onSync();
     void importFolder(bool allowDuplicates);
     void editCollection(bool create);
     void deleteCollection();
@@ -124,6 +125,7 @@ private:
     QDockWidget *m_metaDock = nullptr;
     MetadataPanel *m_metaPanel = nullptr;
     int m_exportMetadataPolicy = LATENT_META_ALL;
+    int m_exportProfile = LATENT_EXPORT_PROFILE_SRGB;
     QLabel *m_statusLabel = nullptr;
     QLabel *m_zoomLabel = nullptr;
     QTimer *m_previewDebounce = nullptr;

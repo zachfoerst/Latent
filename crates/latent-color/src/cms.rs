@@ -49,6 +49,11 @@ mod ffi {
             err: *mut c_char,
             err_len: usize,
         ) -> *mut c_void;
+        pub fn latent_cms_prophoto_rgb_icc(
+            out_len: *mut usize,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> *mut c_void;
         pub fn latent_cms_validate_rgb_profile(
             icc: *const c_void,
             icc_len: usize,
@@ -427,6 +432,96 @@ pub fn adobe_rgb_profile_bytes() -> Result<Vec<u8>> {
         return build();
     }
     Ok(icc.clone())
+}
+
+/// Bytes of a standard ProPhoto RGB (ROMM) ICC profile (D50, ProPhoto primaries, gamma 1.8).
+pub fn prophoto_rgb_profile_bytes() -> Result<Vec<u8>> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+    fn build() -> Result<Vec<u8>> {
+        let mut len: usize = 0;
+        let mut err = [0i8; ERR_BUF];
+        let ptr = unsafe { ffi::latent_cms_prophoto_rgb_icc(&mut len, err.as_mut_ptr(), ERR_BUF) };
+        if ptr.is_null() {
+            return Err(Error::engine("build ProPhoto RGB ICC profile", c_str(&err)));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
+        unsafe { ffi::latent_cms_free(ptr) };
+        Ok(bytes)
+    }
+    let icc = CACHE.get_or_init(|| build().unwrap_or_default());
+    if icc.is_empty() {
+        return build();
+    }
+    Ok(icc.clone())
+}
+
+/// Output colour profile for full-resolution export (spec §2 / P2-3).
+///
+/// The same ICC bytes are used for the Little CMS destination transform and embedded in the
+/// written file, so the file never claims a different space than it was rendered into.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportProfile {
+    /// IEC 61966-2-1 sRGB (default).
+    #[default]
+    Srgb,
+    /// Display P3 (D65, P3 primaries, sRGB TRC).
+    DisplayP3,
+    /// Adobe RGB (1998).
+    AdobeRgb,
+    /// ProPhoto RGB (ROMM), D50, gamma 1.8.
+    ProPhotoRgb,
+}
+
+impl ExportProfile {
+    /// CLI / UI token for this profile.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExportProfile::Srgb => "srgb",
+            ExportProfile::DisplayP3 => "display-p3",
+            ExportProfile::AdobeRgb => "adobe-rgb",
+            ExportProfile::ProPhotoRgb => "prophoto",
+        }
+    }
+
+    /// Parse a CLI / UI token. Accepts common aliases.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "srgb" | "s-rgb" => Some(ExportProfile::Srgb),
+            "display-p3" | "displayp3" | "p3" => Some(ExportProfile::DisplayP3),
+            "adobe-rgb" | "adobergb" | "adobe" => Some(ExportProfile::AdobeRgb),
+            "prophoto" | "prophoto-rgb" | "prophotorgb" | "romm" => {
+                Some(ExportProfile::ProPhotoRgb)
+            }
+            _ => None,
+        }
+    }
+
+    /// Human-readable label for reports and menus.
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportProfile::Srgb => "sRGB",
+            ExportProfile::DisplayP3 => "Display P3",
+            ExportProfile::AdobeRgb => "Adobe RGB (1998)",
+            ExportProfile::ProPhotoRgb => "ProPhoto RGB",
+        }
+    }
+
+    /// ICC profile bytes for rendering and embedding.
+    pub fn icc_bytes(self) -> Result<Vec<u8>> {
+        match self {
+            ExportProfile::Srgb => srgb_profile_bytes(),
+            ExportProfile::DisplayP3 => display_p3_profile_bytes(),
+            ExportProfile::AdobeRgb => adobe_rgb_profile_bytes(),
+            ExportProfile::ProPhotoRgb => prophoto_rgb_profile_bytes(),
+        }
+    }
+
+    /// A [`crate::display::DisplayProfile`] built from this export profile's ICC.
+    pub fn display_profile(self) -> Result<crate::display::DisplayProfile> {
+        let icc = self.icc_bytes()?;
+        crate::display::DisplayProfile::from_icc(icc, ProfileSource::Explicit)
+    }
 }
 
 /// Version of the Little CMS headers the shim was compiled against, e.g. `(2, 19)`.

@@ -11,8 +11,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use latent_color::display::{DisplayPrecision, DisplayProfile};
-use latent_color::srgb_profile_bytes;
+use latent_color::display::DisplayPrecision;
+use latent_color::ExportProfile;
 use latent_core::error::{Error, Result};
 use latent_core::PhotoId;
 use latent_edit::EditParams;
@@ -43,6 +43,8 @@ pub struct ExportReport {
     pub edits: EditParams,
     /// Description of the profile embedded in the file.
     pub embedded_profile: String,
+    /// Output profile that was rendered against and embedded.
+    pub export_profile: ExportProfile,
     /// Precision the display transform ran at.
     pub precision: &'static str,
     /// Which metadata categories were embedded or stripped.
@@ -75,7 +77,13 @@ impl Library {
         dest: &Path,
         format: ExportFormat,
     ) -> Result<ExportReport> {
-        self.export_photo_with_options(photo_id, dest, format, ExportMetadataOptions::default())
+        self.export_photo_with_profile(
+            photo_id,
+            dest,
+            format,
+            ExportProfile::Srgb,
+            ExportMetadataOptions::default(),
+        )
     }
 
     /// Export a catalogued photo with explicit metadata preservation / opt-out options.
@@ -86,18 +94,37 @@ impl Library {
         format: ExportFormat,
         metadata_options: ExportMetadataOptions,
     ) -> Result<ExportReport> {
+        self.export_photo_with_profile(
+            photo_id,
+            dest,
+            format,
+            ExportProfile::Srgb,
+            metadata_options,
+        )
+    }
+
+    /// Export a catalogued photo with an explicit output colour profile.
+    pub fn export_photo_with_profile(
+        &self,
+        photo_id: &PhotoId,
+        dest: &Path,
+        format: ExportFormat,
+        profile: ExportProfile,
+        metadata_options: ExportMetadataOptions,
+    ) -> Result<ExportReport> {
         let record = self
             .catalog
             .photo(photo_id)?
             .ok_or_else(|| Error::NotFound(format!("no photo with id {photo_id} in this catalog")))?;
         let edits = self.edit(photo_id)?;
         let metadata = self.metadata(photo_id)?;
-        self.export_file_with_options(
+        self.export_file_with_profile(
             &record.file_path,
             dest,
             format,
             &edits,
             Some(&metadata),
+            profile,
             metadata_options,
         )
     }
@@ -111,12 +138,13 @@ impl Library {
         format: ExportFormat,
         edits: &EditParams,
     ) -> Result<ExportReport> {
-        self.export_file_with_options(
+        self.export_file_with_profile(
             source,
             dest,
             format,
             edits,
             None,
+            ExportProfile::Srgb,
             ExportMetadataOptions::default(),
         )
     }
@@ -132,6 +160,28 @@ impl Library {
         metadata: Option<&PhotoMetadata>,
         metadata_options: ExportMetadataOptions,
     ) -> Result<ExportReport> {
+        self.export_file_with_profile(
+            source,
+            dest,
+            format,
+            edits,
+            metadata,
+            ExportProfile::Srgb,
+            metadata_options,
+        )
+    }
+
+    /// Export any file with an explicit output colour profile.
+    pub fn export_file_with_profile(
+        &self,
+        source: &Path,
+        dest: &Path,
+        format: ExportFormat,
+        edits: &EditParams,
+        metadata: Option<&PhotoMetadata>,
+        profile: ExportProfile,
+        metadata_options: ExportMetadataOptions,
+    ) -> Result<ExportReport> {
         // Reject an existing RAW even when a different catalog photo was selected or a
         // symlink names the destination. Identification only reads the file header.
         if dest.exists() && latent_render::identify(dest).is_ok() {
@@ -139,13 +189,9 @@ impl Library {
         }
         let working = decode_to_working_space(source, &DecodeOptions::full_quality())?;
 
-        // sRGB is the default output space (spec section 2). The profile embedded in the
-        // file is the same bytes the transform renders against.
-        let icc = srgb_profile_bytes()?;
-        let display = DisplayProfile::from_icc(
-            icc.clone(),
-            latent_color::ProfileSource::Explicit,
-        )?;
+        // The profile embedded in the file is the same bytes the transform renders against.
+        let icc = profile.icc_bytes()?;
+        let display = profile.display_profile()?;
 
         let options = latent_render::RenderOptions {
             edits: edits.sanitised(),
@@ -207,6 +253,7 @@ impl Library {
             height: result.image.height(),
             edits: edits.sanitised(),
             embedded_profile: display.label(),
+            export_profile: profile,
             precision: "High (16-bit linear into Little CMS)",
             metadata_policy: metadata_options.describe().to_string(),
         })

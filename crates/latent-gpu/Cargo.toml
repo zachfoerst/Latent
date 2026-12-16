@@ -8,11 +8,13 @@ publish.workspace = true
 description = "GPU-accelerated rendering for Latent: wgpu compute shaders for ACES transform and edit pipeline."
 
 [dependencies]
-latent-color.workspace = true
+# No Little CMS: shaders only need pure-Rust ACES/luma helpers so iOS can link this crate.
+latent-color = { path = "../latent-color", default-features = false }
 latent-core.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
+pollster.workspace = true
 
 [dev-dependencies]
 latent-dng-fixture.workspace = true

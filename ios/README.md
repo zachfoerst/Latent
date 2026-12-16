@@ -99,8 +99,10 @@ call the same model methods as the UI. They cannot bypass approval: pairing stil
 
 ## Known limitations (0.1)
 
-- Rendering is the CPU reference (`latent_edit::render` with the shared ACES 1.3.1 RRT/ODT display transform). It is fast in the simulator; it has not been measured on a physical iPhone yet.
+- Rendering prefers wgpu/Metal EditKernel+ACES with CPU fallback; on-device timings are still a P3-4 measurement.
 - Exports are limited to the smart preview's resolution and labelled as such in the file
   name (`…_latent_preview_2048x1365.jpg`), the embedded description and the UI.
-- Sync runs while the app is in the foreground: every 20 s, and 1.5 s after an edit.
-- Only one paired Mac is supported at a time.
+- Sync runs every 20 s in the foreground (and 1.5 s after an edit), plus `BGAppRefreshTask` /
+  brief background flush when leaving with a non-empty outbox. The OS controls refresh timing.
+- One Mac is active for sync; previously paired Macs stay in a Known Macs list and can be
+  reactivated when the outbox is empty (or after discarding unsent edits).

@@ -28,13 +28,15 @@ rendered tile never passes for a camera preview. Covered by `latent-app` tests.
 ### P2-2 Basic editing with undo/redo and persistence — done (phase 2)
 Qt, the CLI and the iPhone share `latent-edit/v1`. The Mac stores edit revisions, the undo timeline and cursor in `sync.sqlite`. Qt supports preview during drag, commit on release, crop, reset and hold-to-compare. [Store and migration](decisions/0006-one-edit-store.md)
 
-### P2-3 JPEG and TIFF export with an embedded output profile — done for sRGB (phase 2)
+### P2-3 JPEG and TIFF export with an embedded output profile — done
 Shipped: full-resolution JPEG (`jpeg-encoder`) and uncompressed TIFF at 8 or 16 bits per
-sample, each embedding the exact sRGB profile the render used (JPEG APP2 `ICC_PROFILE`, TIFF
+sample, each embedding the exact ICC profile the render used (JPEG APP2 `ICC_PROFILE`, TIFF
 tag 34675), always through the full-quality path and with the stored edits applied. The
 16-bit TIFF honestly reports that it zero-extends 8-bit display-encoded values rather than
-claiming recovered precision. Remaining: output profiles beyond sRGB (Adobe RGB, Display P3,
-ProPhoto) — the display transform can target them, but export and the UI offer sRGB only.
+claiming recovered precision. Output profiles: sRGB (default), Display P3, Adobe RGB (1998),
+and ProPhoto RGB via `ExportProfile`, CLI `--profile`, C ABI v6
+(`LATENT_EXPORT_PROFILE_*`), and the desktop Export → Output Profile menu. Embedded ICC
+bytes always match the profile rendered against.
 
 ### P2-4 Real gamut mapping and a proper display transform — done
 Shipped: the phase-1 per-channel clip is replaced by a faithful Rust port of the
@@ -55,12 +57,16 @@ splines and RRT helpers cost more per pixel; P2-5 targets this cost). Decision
 documented deviations (non-finite sanitisation, AP1 clamp before Little CMS), the
 look changes and the remaining open items.
 
-### P2-5 Tile-based, GPU-accelerated rendering with bounded caches — in progress
-`--gpu` runs ACES in tiles of at most two million pixels within the Little CMS bands.
-CPU and GPU share scene edits, clipping statistics and destination profile conversion.
-GPU requests fail explicitly if no adapter is available. The parity test requires an
-adapter and allows one 8-bit level per channel. Cache limits, memory enforcement and
-fresh performance measurements remain open.
+### P2-5 Tile-based, GPU-accelerated rendering with bounded caches — done
+Shipped: `latent-gpu` fuses EditKernel (WB, exposure, contrast, saturation) with the ACES
+1.3.1 RRT/ODT in one WGSL compute pass per band; pooled GPU buffers avoid per-tile alloc
+storms; tiles stay ≤2M pixels within Little CMS bands. CPU and GPU share clipping statistics
+and destination-profile conversion (clamp + LCMS remain on the host). GPU requests fail
+explicitly if no adapter is available. Parity test
+`gpu_matches_cpu_through_colour_management` allows one 8-bit level per channel. Memory/disk
+cache enforcement lives in P2-7. Full-frame scene buffers are still allocated at decode
+(bounded interactive caches are P2-7); further speedups (persistent device in `Library`,
+EditKernel-free decode banding) remain optional follow-ups.
 
 ### P2-6 Per-monitor display profiles — done
 Shipped: `DisplayProfile.mm` reads the ICC profile, display ID, localized monitor name, and
@@ -172,8 +178,8 @@ Spec §2. Run the seven-step walkthrough on a physical iPhone + the 16 GB Mac, i
 Wi-Fi disconnect/reconnect and the matched-profile comparison against the desktop export
 using the full-resolution JPEG/TIFF exporter.
 
-### P3-5 Desktop integration of synced edits — editing complete
-Qt reads incoming device revisions and publishes Mac edits and undo/redo. Share/unshare, pairing approval and conflict resolution are available through `latent-syncd`. Their Qt interfaces remain open.
+### P3-5 Desktop integration of synced edits — done
+Qt reads incoming device revisions and publishes Mac edits and undo/redo. File → Phone Sync… provides pairing approval (six-digit code), device revoke, conflict keep-Mac / take-device, and share/unshare of the grid selection. The same operations remain available through `latent-syncd`. C ABI v7.
 
 ### P3-6 Kelvin temperature labels — done
 Qt and the iPhone both estimate as-shot Kelvin from LibRaw camera data (`working.as_shot_kelvin()`), stored as optional `as_shot_kelvin` metadata in `.lsp` v1 smart previews, and display Kelvin labels (`latent_m_kelvin_label`) while falling back to relative mireds when camera WB data is absent or off-locus.
@@ -182,17 +188,27 @@ Qt and the iPhone both estimate as-shot Kelvin from LibRaw camera data (`working
 Lossy wavelet/transform codec on log-encoded data (target 1–3 MB at 2048 px), with the
 precision documented and tested like `.lsp` v1.
 
-### P3-8 GPU renderer on iOS and macOS
-wgpu/Metal compute pass for `EditKernel`, validated against the CPU reference.
+### P3-8 GPU renderer on iOS and macOS — done
+Shipped earlier on macOS (P2-5): fused EditKernel + ACES WGSL in `latent-gpu`. iOS
+`latent_m_render` now uses the same Metal/wgpu pass when an adapter is available, then the
+shared CPU output matrix + OETF (`encode_display_ap1`); falls back to the CPU reference
+otherwise. Status JSON reports `"gpu": true|false`. Parity test allows one 8-bit level.
 
-### P3-9 Mac sync key in the Keychain
-Move the Mac's static Noise key from `sync.sqlite` to the macOS Keychain.
+### P3-9 Mac sync key in the Keychain — done
+The Mac's static Noise key lives in the macOS Keychain
+(`app.latent.desktop.sync-identity`, `AfterFirstUnlockThisDeviceOnly`). A legacy value
+in `sync.sqlite` is migrated once and deleted from the database.
 
 ### P3-10 Full-resolution export of synced edits — done
 Qt and `latent export` produce JPEG, TIFF8 and TIFF16 from the original RAW with the synced parameters and embedded sRGB. The endpoint's `render-full` PNG command remains available for comparison.
 
-### P3-11 Phone niceties — partially done
-Shipped: persisted phone undo/redo timeline (`ClientStore` + `latent_m_undo`/`latent_m_redo`/`latent_m_history_json` + Editor toolbar), Display P3 rendering (`OutputSpace::DisplayP3` on wide-gamut displays + selectable sRGB/Display P3 JPEG export with Save to Photos), interactive Before/After split view + pinch-to-zoom, two-way culling metadata sync (`rating`, `color_label`, `pick_flag` + catalog `keywords`), Library search/filter/sort (matching desktop P2-9), EXIF/pipeline Photo Info inspector, and automatic Bonjour IP refresh on LAN DHCP changes. Remaining: background sync, multiple Macs.
+### P3-11 Phone niceties — done
+Shipped earlier: undo/redo timeline, Display P3, Before/After + pinch-zoom, culling sync,
+library filter/sort, Photo Info, Bonjour IP refresh. **P3-11 remainder:** iOS
+`BGAppRefreshTask` background sync (`app.latent.mobile.refresh`) plus a brief
+`UIApplication` background flush when leaving with a non-empty outbox; multi-Mac
+`known_servers` registry with activate / remove / discard-outbox (one active pin at a
+time; switch refused while unsent edits exist). Mobile C ABI v4.
 
 ## P4 — quality and workflow
 

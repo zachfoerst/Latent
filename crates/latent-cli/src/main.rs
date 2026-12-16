@@ -60,7 +60,8 @@ CATALOG COMMANDS
 IMAGE COMMANDS
     render <file> -o <out.png>   Decode and render through the real pipeline to PNG
     export <id|file> -o <out>    Full-resolution JPEG/TIFF export with embedded sRGB
-                                 (container: --tiff or --tiff-bits 8|16, else the output
+                                 (--profile srgb|display-p3|adobe-rgb|prophoto;
+                                  container: --tiff or --tiff-bits 8|16, else the output
                                  extension .tif/.tiff; --quality N sets JPEG quality;
                                  --metadata all|no-location|copyright-only|none,
                                  --strip-gps, --strip-metadata)
@@ -1162,8 +1163,16 @@ fn cmd_export(args: &Args) -> Result<(), String> {
     } else {
         latent_app::ExportMetadataOptions::all()
     };
+    let profile = match args.flag(&["profile"]) {
+        Some(token) => latent_app::ExportProfile::parse(&token).ok_or_else(|| {
+            format!(
+                "unknown --profile {token:?} (try srgb, display-p3, adobe-rgb, prophoto)"
+            )
+        })?,
+        None => latent_app::ExportProfile::Srgb,
+    };
     let report = library
-        .export_photo_with_options(&photo.photo_id, &out, format, meta_opts)
+        .export_photo_with_profile(&photo.photo_id, &out, format, profile, meta_opts)
         .map_err(|e| e.to_string())?;
     println!("{}", report.summary());
     println!("edits applied: {}", report.edits.to_json());

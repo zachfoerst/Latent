@@ -87,7 +87,7 @@ The subsequent desktop integration completed Qt display, Mac Kelvin labels and f
 - **No physical-iPhone run.** It needs the owner's Apple ID or team for signing (steps in `ios/README.md`). Phone render times have been measured only in the simulator: 68 ms for the first full-screen render including the preview decode, 6–8 ms for re-renders.
 - **The Qt desktop does not show synced edits yet.** Phase 2 owns desktop editing. Synced edits live in `sync.sqlite` and are visible and editable through `latent-syncd` (`edits`, `edit`, `render`, `render-full`). Full-resolution **JPEG/TIFF** export of synced edits depends on phase 2's exporter; `render-full` writes PNG.
 - **Kelvin labels.** Temperature is a relative (mired) offset until `cam_mul` is exposed (P3-6).
-- Smart previews are larger than ideal at 5–8 MB (P3-7). The renderer is CPU only, with no GPU path (P3-8). The Mac key is stored in a file rather than the Keychain (P3-9).
+- Smart previews are larger than ideal at 5–8 MB (P3-7 follow-up). GPU EditKernel+ACES is on Mac and iOS via wgpu/Metal with CPU fallback (P3-8). Keychain Mac key (P3-9), Qt Phone Sync (P3-5), and background sync / multi-Mac registry (P3-11) are done.
 
 ## Decisions
 

@@ -1,19 +1,13 @@
 //! GPU-accelerated rendering for Latent.
 //!
-//! The host applies edits and sends scene-linear AP1 tiles to wgpu.
-//! Little CMS converts the returned display-linear AP1 to the destination profile.
+//! EditKernel + ACES RRT/ODT run fused in one compute pass per band. The host still runs
+//! Little CMS against the destination display/export profile after a counted clamp.
 //!
 //! ## Pipeline
 //!
 //! ```text
 //!   scene-linear ACEScg (f32)
-//!     |  EditKernel (exposure, temperature, tint, contrast, saturation, crop)
-//!     v
-//!   edited scene-linear (f32)
-//!     |  ACES RRT (glow, red modifier, desaturation, c5 spline)
-//!     v
-//!   OCES (AP0, display-referred nits)
-//!     |  ACES ODT front (c9 spline, cinema scaling, dim-surround, ODT desat)
+//!     |  fused EditKernel + ACES RRT/ODT (wgpu)
 //!     v
 //!   display-linear AP1 (f32)
 //!     |  counted clamp + Little CMS (host)
@@ -31,4 +25,4 @@ mod shaders;
 mod tests;
 
 pub use context::{GpuContext, GpuError};
-pub use pipeline::GpuRenderer;
+pub use pipeline::{EditUniforms, GpuRenderer};

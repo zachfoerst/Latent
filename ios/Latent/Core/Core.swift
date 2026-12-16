@@ -123,6 +123,28 @@ final class Core: @unchecked Sendable {
         if latent_m_forget_server(handle, &err) != 0 { throw Core.error(err) }
     }
 
+    func knownServers() throws -> [KnownServer] {
+        try json([KnownServer].self) { latent_m_known_servers_json(handle, $0) }
+    }
+
+    func activateServer(publicKey: String) throws {
+        var err: UnsafeMutablePointer<CChar>?
+        if latent_m_activate_server(handle, publicKey, &err) != 0 { throw Core.error(err) }
+    }
+
+    func removeKnownServer(publicKey: String) throws {
+        var err: UnsafeMutablePointer<CChar>?
+        if latent_m_remove_known_server(handle, publicKey, &err) != 0 { throw Core.error(err) }
+    }
+
+    @discardableResult
+    func discardOutbox() throws -> Int {
+        var err: UnsafeMutablePointer<CChar>?
+        let n = latent_m_discard_outbox(handle, &err)
+        if n < 0 { throw Core.error(err) }
+        return Int(n)
+    }
+
     // MARK: - rendering
 
     /// Render the smart preview with `params`, fitted in `maxWidth x maxHeight` pixels,

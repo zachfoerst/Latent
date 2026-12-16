@@ -46,6 +46,18 @@ struct RenameReportDeleter {
 struct BackupListDeleter {
     void operator()(void *h) const noexcept { latent_backup_list_free(h); }
 };
+struct SyncPairingListDeleter {
+    void operator()(void *h) const noexcept { latent_sync_pairing_list_free(h); }
+};
+struct SyncDeviceListDeleter {
+    void operator()(void *h) const noexcept { latent_sync_device_list_free(h); }
+};
+struct SyncConflictListDeleter {
+    void operator()(void *h) const noexcept { latent_sync_conflict_list_free(h); }
+};
+struct SyncAssetListDeleter {
+    void operator()(void *h) const noexcept { latent_sync_asset_list_free(h); }
+};
 struct ListDeleter {
     void operator()(void *h) const noexcept { latent_photo_list_free(h); }
 };
@@ -64,6 +76,10 @@ using ImportPlanHandle = std::unique_ptr<void, detail::ImportPlanDeleter>;
 using RenamePlanHandle = std::unique_ptr<void, detail::RenamePlanDeleter>;
 using RenameReportHandle = std::unique_ptr<void, detail::RenameReportDeleter>;
 using BackupListHandle = std::unique_ptr<void, detail::BackupListDeleter>;
+using SyncPairingListHandle = std::unique_ptr<void, detail::SyncPairingListDeleter>;
+using SyncDeviceListHandle = std::unique_ptr<void, detail::SyncDeviceListDeleter>;
+using SyncConflictListHandle = std::unique_ptr<void, detail::SyncConflictListDeleter>;
+using SyncAssetListHandle = std::unique_ptr<void, detail::SyncAssetListDeleter>;
 using ListHandle = std::unique_ptr<void, detail::ListDeleter>;
 using ThumbHandle = std::unique_ptr<void, detail::ThumbDeleter>;
 using RenderHandle = std::unique_ptr<void, detail::RenderDeleter>;
@@ -226,6 +242,41 @@ struct BackupEntry {
     int schemaVersion = 0;
 };
 
+/// Pending pairing request awaiting Mac approval.
+struct SyncPairingEntry {
+    qint64 id = 0;
+    QString deviceId;
+    QString deviceName;
+    qint64 createdAt = 0;
+};
+
+/// Paired (or revoked) device.
+struct SyncDeviceEntry {
+    QString deviceId;
+    QString name;
+    QString status;
+    qint64 lastSeen = 0;
+};
+
+/// Sync field conflict.
+struct SyncConflictEntry {
+    qint64 conflictId = 0;
+    QString assetId;
+    QString field;
+    QString serverValue;
+    QString incomingValue;
+    QString state;
+    qint64 serverRevision = 0;
+};
+
+/// Shared asset row.
+struct SyncAssetEntry {
+    QString assetId;
+    QString fileName;
+    bool shared = false;
+    qint64 revision = 0;
+};
+
 /// Owns the Latent library handle.
 ///
 /// One instance per thread. The handle owns a SQLite connection, which must not be used
@@ -332,10 +383,11 @@ public:
     /// Full-resolution export of the photo with its current edits applied.
     bool exportImage(const QString &photoId, const QString &dest, int format, int jpegQuality,
                      LatentExportReport *out, QString *error);
-    /// Full-resolution export with explicit metadata preservation policy (`LATENT_META_*`).
+    /// Full-resolution export with metadata policy (`LATENT_META_*`) and output profile
+    /// (`LATENT_EXPORT_PROFILE_*`).
     bool exportImageWithMetadata(const QString &photoId, const QString &dest, int format,
-                                 int jpegQuality, int metadataPolicy, LatentExportReport *out,
-                                 QString *error);
+                                 int jpegQuality, int metadataPolicy, int exportProfile,
+                                 LatentExportReport *out, QString *error);
 
     bool preferences(LatentPreferences *out, QString *error) const;
     bool setPreferences(const LatentPreferences &prefs, QString *error);
@@ -351,6 +403,20 @@ public:
     /// `created` is false when no automatic backup was due (not an error).
     bool maybeAutoBackup(bool *created, BackupEntry *out, QString *error);
     QVector<BackupEntry> listBackups(const QString &destDir = QString()) const;
+
+    /// Sync key fingerprint (Keychain on macOS).
+    QString syncFingerprint(QString *error) const;
+    QVector<SyncPairingEntry> syncPending(QString *error) const;
+    bool syncApprove(qint64 requestId, const QString &code, QString *error);
+    bool syncDeny(qint64 requestId, QString *error);
+    QVector<SyncDeviceEntry> syncDevices(QString *error) const;
+    bool syncRevoke(const QString &devicePrefix, QString *error);
+    QVector<SyncConflictEntry> syncConflicts(bool openOnly, QString *error) const;
+    bool syncResolve(qint64 conflictId, bool takeDevice, QString *error);
+    QVector<SyncAssetEntry> syncAssets(QString *error) const;
+    bool syncShare(const QString &photoId, QString *error);
+    bool syncUnshare(const QString &assetId, QString *error);
+
     /// Close the open library handle (needed before restoring a backup over the live files).
     void close() { m_handle.reset(); }
 

@@ -54,27 +54,17 @@ Safety rules are the same as on the desktop:
 - **Little CMS is not linked on iOS.** The phone needs only the working-space matrices, the Bradford CAT and the tone curve, which are pure Rust in `latent-color`. That crate now has a default-on `lcms` cargo feature, and `latent-edit` depends on it with `default-features = false`; this is the only change to a shared crate. Output encoding to sRGB / Display P3 is a matrix plus the sRGB transfer curve. For matrix/TRC profiles this is mathematically the transform Little CMS performs, because Bradford adaptations through the D50 PCS compose exactly. It is **measured**: `crates/latent-syncd/tests/consistency.rs::ios_output_encoding_matches_little_cms_srgb` renders a hue-sweep fixture both ways at three exposures. Worst difference: 1 level of 255. Mean: 0.001–0.003.
 - The rendered CGImage is tagged sRGB, and iOS colour-manages it to the panel. Exported JPEGs embed the sRGB profile through ImageIO.
 
-## 4. GPU (wgpu/Metal) vs CPU reference: CPU for 0.1
+## 4. GPU (wgpu/Metal) with CPU reference fallback (P3-8)
 
-The phone renders on the **CPU reference implementation** (`latent_edit::render`):
-- Box-filter resample of the crop region to the display size.
-- One 3×3 WB matrix, the gain, the contrast power curve, saturation, the shared shoulder curve, then the output matrix plus a LUT-interpolated OETF.
-- Rows split across up to 8 threads.
+The phone prefers the **same fused EditKernel + ACES WGSL compute pass** as the Mac
+(`latent-gpu`, Metal backend via wgpu), after a CPU box-filter resample of the crop.
+Display encoding (AP1 → sRGB / Display P3 matrix + OETF) stays on the CPU so it matches
+the LCMS-free mobile path. If no adapter is available, or the GPU dispatch fails, the
+phone falls back to the full CPU reference (`latent_edit::render`).
 
-Measured in the iOS 27.2 simulator on the M6 for a full-screen render of a 2048×1365 smart
-preview (≈1179×786 output pixels), as reported by the app's own render timer:
-- **68 ms** on first render, including decoding the `.lsp` (inflate plus f16 widen) into the cache.
-- **6–8 ms** for later re-renders while dragging a slider.
+`latent_m_status_json` reports `"gpu": true` when the process-wide renderer initialised.
+Parity is covered by `gpu_edit_kernel_matches_cpu_within_one_level` (≤1 level of 255).
 
-The same code on the Mac renders a 1200 px preview in about 200 ms when the preview decode
-is included. On-device numbers for a physical iPhone have **not** been measured (see the
-report's blockers section).
-
-Why not wgpu/Metal now:
-- These timings already meet the 16–33 ms slider target on the simulator host.
-- A GPU path doubles the number of implementations that must agree pixel-for-pixel before there is a reference to compare against.
-- The spec (§3) asks for the CPU reference first.
-
-GPU work is backlog P3-8. It should be a wgpu compute pass over the same `EditKernel`
-maths, validated against `latent_edit::render` with the same tolerance machinery as the
-consistency tests.
+Earlier CPU-only timings (iOS 27.2 simulator on M6, 2048×1365 preview → ≈1179×786):
+- **68 ms** first render including `.lsp` decode; **6–8 ms** later slider re-renders.
+On-device GPU timings on a physical iPhone remain a P3-4 measurement.

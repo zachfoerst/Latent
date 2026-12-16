@@ -398,6 +398,31 @@ void *latent_cms_adobe_rgb_icc(size_t *out_len, char *err, size_t err_len) {
                              err_len);
 }
 
+/* Build a standard ProPhoto RGB (ROMM) ICC profile (D50, ProPhoto primaries, gamma 1.8). */
+void *latent_cms_prophoto_rgb_icc(size_t *out_len, char *err, size_t err_len) {
+    cmsCIExyY wp = {0.3457, 0.3585, 1.0};
+    cmsCIExyYTRIPLE prim = {
+        {0.7347, 0.2653, 1.0},
+        {0.1596, 0.8404, 1.0},
+        {0.0366, 0.0001, 1.0},
+    };
+    cmsToneCurve *trc = cmsBuildGamma(NULL, 1.8);
+    cmsToneCurve *trcs[3];
+    cmsHPROFILE prof;
+
+    if (out_len != NULL) *out_len = 0;
+    if (trc == NULL) {
+        set_err(err, err_len, "lcms2 could not build the ProPhoto RGB gamma curve");
+        return NULL;
+    }
+    trcs[0] = trcs[1] = trcs[2] = trc;
+    prof = cmsCreateRGBProfile(&wp, &prim, trcs);
+    cmsFreeToneCurve(trc);
+    if (prof != NULL) set_profile_description(prof, "ProPhoto RGB");
+    return serialise_profile(prof, out_len, "lcms2 could not build the ProPhoto RGB profile", err,
+                             err_len);
+}
+
 /* Human-readable description of an ICC profile, for diagnostics and the UI status bar.
  *
  * Writes a NUL-terminated UTF-8 string into `buf`. Returns the number of characters

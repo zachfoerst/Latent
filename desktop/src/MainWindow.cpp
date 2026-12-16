@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 
+#include "SyncDialog.h"
+
 #include <QAbstractItemView>
 #include <QActionGroup>
 #include <QApplication>
@@ -496,6 +498,7 @@ void MainWindow::buildActions() {
     file->addAction(QStringLiteral("&Batch Rename Selected…"), this, &MainWindow::onBatchRename)
         ->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+R")));
     file->addAction(QStringLiteral("Catalog &Backups && Restore…"), this, &MainWindow::onBackups);
+    file->addAction(QStringLiteral("Phone &Sync…"), this, &MainWindow::onSync);
     file->addAction(QStringLiteral("&Refresh Availability"), this,
                     &MainWindow::onRefreshAvailability);
     file->addSeparator();
@@ -526,13 +529,33 @@ void MainWindow::buildActions() {
     edit->addAction(QStringLiteral("Re&set Adjustments"), this, &MainWindow::onResetEdit);
 
     QMenu *exportMenu = menuBar()->addMenu(QStringLiteral("E&xport"));
-    exportMenu->addAction(QStringLiteral("Full-resolution &JPEG (sRGB)…"), this,
-                          &MainWindow::onExportJpeg);
-    exportMenu->addAction(QStringLiteral("Full-resolution TIFF &8-bit (sRGB)…"), this,
+    exportMenu->addAction(QStringLiteral("Full-resolution &JPEG…"), this, &MainWindow::onExportJpeg);
+    exportMenu->addAction(QStringLiteral("Full-resolution TIFF &8-bit…"), this,
                           &MainWindow::onExportTiff8);
-    exportMenu->addAction(QStringLiteral("Full-resolution TIFF 1&6-bit (sRGB)…"), this,
+    exportMenu->addAction(QStringLiteral("Full-resolution TIFF 1&6-bit…"), this,
                           &MainWindow::onExportTiff16);
     exportMenu->addSeparator();
+    QMenu *profileMenu = exportMenu->addMenu(QStringLiteral("Output &Profile"));
+    auto *profileGroup = new QActionGroup(this);
+    profileGroup->setExclusive(true);
+    const struct {
+        const char *label;
+        int code;
+    } kProfiles[] = {
+        {"sRGB (default)", LATENT_EXPORT_PROFILE_SRGB},
+        {"Display P3", LATENT_EXPORT_PROFILE_DISPLAY_P3},
+        {"Adobe RGB (1998)", LATENT_EXPORT_PROFILE_ADOBE_RGB},
+        {"ProPhoto RGB", LATENT_EXPORT_PROFILE_PROPHOTO},
+    };
+    for (const auto &p : kProfiles) {
+        QAction *act = profileMenu->addAction(QString::fromUtf8(p.label));
+        act->setCheckable(true);
+        act->setChecked(p.code == m_exportProfile);
+        profileGroup->addAction(act);
+        connect(act, &QAction::triggered, this, [this, code = p.code] {
+            m_exportProfile = code;
+        });
+    }
     QMenu *metaPolicyMenu = exportMenu->addMenu(QStringLiteral("&Metadata Policy"));
     auto *metaGroup = new QActionGroup(this);
     metaGroup->setExclusive(true);
@@ -978,6 +1001,22 @@ void MainWindow::onBatchRename() {
                     QMessageBox::Ok, this);
     box.setTextInteractionFlags(Qt::TextSelectableByMouse);
     box.exec();
+}
+
+void MainWindow::onSync() {
+    if (!m_core.isValid()) {
+        return;
+    }
+    QStringList selectedIds;
+    const QModelIndexList selected = m_grid->selectionModel()->selectedIndexes();
+    selectedIds.reserve(selected.size());
+    for (const QModelIndex &idx : selected) {
+        const QString id = idx.data(PhotoIdRole).toString();
+        if (!id.isEmpty() && !selectedIds.contains(id)) {
+            selectedIds.append(id);
+        }
+    }
+    showSyncDialog(m_core, selectedIds, this);
 }
 
 void MainWindow::onBackups() {
@@ -1653,7 +1692,8 @@ void MainWindow::exportCurrent(int formatCode, const QString &filter,
     LatentExportReport report{};
     QString error;
     const bool ok = m_core.exportImageWithMetadata(photoId, dest, formatCode, kExportJpegQuality,
-                                                   m_exportMetadataPolicy, &report, &error);
+                                                   m_exportMetadataPolicy, m_exportProfile, &report,
+                                                   &error);
     QApplication::restoreOverrideCursor();
 
     if (!ok) {

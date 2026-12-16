@@ -306,6 +306,13 @@ struct ServerInfo: Codable, Equatable, Sendable {
     let address: String
 }
 
+struct KnownServer: Codable, Equatable, Sendable, Identifiable {
+    let info: ServerInfo
+    let last_paired: Int64
+    let active: Bool
+    var id: String { info.public_key }
+}
+
 struct CoreStatus: Codable, Equatable, Sendable {
     let device_id: String
     let fingerprint: String
@@ -316,6 +323,7 @@ struct CoreStatus: Codable, Equatable, Sendable {
     let abi: Int
     let renderer: String
     let edit_schema: String
+    let gpu: Bool?
 }
 
 struct SyncReport: Codable, Equatable, Sendable {

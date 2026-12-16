@@ -13,7 +13,6 @@ use latent_core::PhotoId;
 use latent_edit::{EditParams, OutputSpace};
 use latent_render::{decode_to_working_space, DecodeOptions};
 use latent_smartpreview::SourceInfo;
-use latent_sync::server_store::{NewAsset, ServerStore};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -132,45 +131,19 @@ pub fn find_photo(lib: &Library, needle: &str) -> Result<latent_app::PhotoSummar
 }
 
 /// Generate a smart preview for a catalog photo and share it with paired devices.
-pub fn share_photo(paths: &Paths, lib: &Library, needle: &str, long_edge: u32) -> Result<ShareReport, String> {
-    let photo = find_photo(lib, needle)?;
-    let id = photo.photo_id.to_hex();
-    let (bytes, report) = build_smart_preview(&photo.path, &id, long_edge)?;
-    latent_sync::create_state_dir(&paths.previews()).map_err(|e| e.to_string())?;
-    let out = paths.previews().join(format!("{id}.lsp"));
-    // Write-then-rename so a device never downloads a half-written preview.
-    let tmp = out.with_extension("lsp.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
-    let keywords = lib.keywords(&photo.photo_id).unwrap_or_default();
-    let mut store = ServerStore::open(&paths.store()).map_err(|e| e.to_string())?;
-    store
-        .share_asset(&NewAsset {
-            asset_id: id,
-            file_name: photo.file_name.clone(),
-            camera: photo.camera.clone(),
-            capture_time_unix: photo.captured_at_unix,
-            preview_path: out,
-            preview_hash: blake3::hash(&bytes).to_hex().to_string(),
-            preview_size: bytes.len() as u64,
-            preview_width: report.preview.0,
-            preview_height: report.preview.1,
-            source_width: report.source.0,
-            source_height: report.source.1,
-            session_id: lib.session_id().unwrap_or("").to_string(),
-            session_name: lib.session_name().unwrap_or("").to_string(),
-            folder: lib
-                .session()
-                .and_then(|s| latent_app::folder_of(&s.paths.root, &photo.path))
-                .map(|f| f.wire_name().to_string())
-                .unwrap_or_default(),
-            rating: photo.rating,
-            color_label: photo.color_label,
-            pick_flag: photo.pick_flag,
-            keywords,
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(report)
+pub fn share_photo(paths: &Paths, lib: &mut Library, needle: &str, long_edge: u32) -> Result<ShareReport, String> {
+    let _ = paths; // preview dir is derived from the library's edit-store path
+    let report = lib.share_photo(needle, long_edge).map_err(|e| e.to_string())?;
+    Ok(ShareReport {
+        asset_id: report.asset_id,
+        file_name: report.file_name,
+        preview: report.preview,
+        source: report.source,
+        bytes: report.bytes,
+        decode_ms: report.decode_ms,
+        encode_ms: report.encode_ms,
+        reference_white: report.reference_white,
+    })
 }
 
 /// Render the synchronised edits of an asset on its smart preview (what the phone shows).

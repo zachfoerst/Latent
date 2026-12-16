@@ -845,6 +845,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 name = "latent-app"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "jpeg-decoder",
  "latent-catalog",
  "latent-color",
@@ -854,6 +855,7 @@ dependencies = [
  "latent-meta",
  "latent-raw",
  "latent-render",
+ "latent-smartpreview",
  "latent-sync",
  "serde",
  "serde_json",
@@ -950,6 +952,7 @@ dependencies = [
  "latent-color",
  "latent-core",
  "latent-dng-fixture",
+ "pollster",
  "thiserror 2.0.21",
  "tokio",
  "wgpu",
@@ -970,6 +973,7 @@ name = "latent-mobile"
 version = "0.1.0"
 dependencies = [
  "latent-edit",
+ "latent-gpu",
  "latent-smartpreview",
  "latent-sync",
  "serde",
@@ -1290,6 +1294,12 @@ dependencies = [
  "flate2",
  "miniz_oxide 0.8.9",
 ]
+
+[[package]]
+name = "pollster"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "poly1305"

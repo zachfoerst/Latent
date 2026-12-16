@@ -15,5 +15,6 @@ crate-type = ["staticlib", "rlib"]
 latent-edit.workspace = true
 latent-smartpreview.workspace = true
 latent-sync.workspace = true
+latent-gpu.workspace = true
 serde_json.workspace = true
 serde.workspace = true

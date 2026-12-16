@@ -172,6 +172,17 @@ impl EditKernel {
             px.copy_from_slice(&p);
         }
     }
+
+    /// Parts needed to run this kernel on the GPU (WB matrix rows, luma, gain, contrast, sat).
+    pub fn gpu_parts(&self) -> ([[f32; 3]; 3], [f32; 3], f32, f32, f32) {
+        (
+            self.wb.rows(),
+            self.luma,
+            self.gain,
+            self.contrast_power,
+            self.saturation,
+        )
+    }
 }
 
 /// Size of the output for a given crop and bounding box (never upscales).
@@ -257,7 +268,7 @@ where
     });
 }
 
-/// Render `params` applied to `src`, fitted inside `max_w x max_h`.
+/// Render `params` applied to `src`, fitted inside `max_w x max_h` (CPU reference).
 pub fn render(src: &SceneImage<'_>, params: &EditParams, max_w: u32, max_h: u32, space: OutputSpace) -> Rendered {
     let p = params.sanitised();
     let (out_w, out_h) = output_size(src.width, src.height, &p, max_w, max_h);
@@ -269,39 +280,58 @@ pub fn render(src: &SceneImage<'_>, params: &EditParams, max_w: u32, max_h: u32,
     );
     let mut scene = resample_region(src.data, src.width, src.height, region, out_w, out_h);
     let kernel = EditKernel::new(&p, src.reference_white);
-    let out_m = space.from_ap1();
-    let lut = oetf_lut();
-    let mut rgba = vec![255u8; out_w as usize * out_h as usize * 4];
     {
         let rows: Vec<&mut [f32]> = scene.chunks_mut(out_w as usize * 3).collect();
-        let rgba_ptr = SendPtr(rgba.as_mut_ptr());
-        let w = out_w as usize;
-        parallel_rows(rows, |y, row| {
+        parallel_rows(rows, |_y, row| {
             let mut scratch = Vec::with_capacity(row.len());
             kernel.process_row(row, &mut scratch);
-            // SAFETY: each row index is visited exactly once, and row `y` writes only to
-            // bytes [y*w*4, (y+1)*w*4) of a buffer that outlives the scope.
-            let out = unsafe { std::slice::from_raw_parts_mut(rgba_ptr.get().add(y * w * 4), w * 4) };
-            for (px, o) in row.chunks_exact(3).zip(out.chunks_exact_mut(4)) {
-                let lin = out_m.transform([px[0], px[1], px[2]]);
-                for c in 0..3 {
-                    o[c] = encode(&lut, lin[c]);
-                }
-            }
         });
     }
-    Rendered { width: out_w, height: out_h, rgba, space }
+    encode_display_ap1(&scene, out_w, out_h, space)
 }
 
-#[derive(Clone, Copy)]
-struct SendPtr(*mut u8);
-// SAFETY: used only to hand disjoint row ranges to scoped worker threads.
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
-impl SendPtr {
-    fn get(self) -> *mut u8 {
-        self.0
+/// Encode display-linear AP1 RGB (interleaved, typically clamped to 0..1) to 8-bit RGBA.
+///
+/// Used after the CPU EditKernel or the GPU fused EditKernel+ACES pass, so both paths share
+/// the same output matrix and OETF.
+pub fn encode_display_ap1(ap1_rgb: &[f32], width: u32, height: u32, space: OutputSpace) -> Rendered {
+    let pixels = width as usize * height as usize;
+    assert_eq!(ap1_rgb.len(), pixels * 3, "AP1 buffer size must match width*height*3");
+    let out_m = space.from_ap1();
+    let lut = oetf_lut();
+    let mut rgba = vec![255u8; pixels * 4];
+    for (px, o) in ap1_rgb.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+        let lin = out_m.transform([px[0], px[1], px[2]]);
+        for c in 0..3 {
+            o[c] = encode(&lut, lin[c]);
+        }
     }
+    Rendered {
+        width,
+        height,
+        rgba,
+        space,
+    }
+}
+
+/// Crop/resample `src` for `params` into a scene-linear ACEScg buffer ready for EditKernel
+/// or the GPU fused pass. Returns `(rgb, out_w, out_h)`.
+pub fn resample_for_edit(
+    src: &SceneImage<'_>,
+    params: &EditParams,
+    max_w: u32,
+    max_h: u32,
+) -> (Vec<f32>, u32, u32) {
+    let p = params.sanitised();
+    let (out_w, out_h) = output_size(src.width, src.height, &p, max_w, max_h);
+    let region = (
+        p.crop.x * src.width as f32,
+        p.crop.y * src.height as f32,
+        p.crop.w * src.width as f32,
+        p.crop.h * src.height as f32,
+    );
+    let scene = resample_region(src.data, src.width, src.height, region, out_w, out_h);
+    (scene, out_w, out_h)
 }
 
 const LUT_SIZE: usize = 4096;

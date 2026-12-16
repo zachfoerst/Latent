@@ -11,6 +11,18 @@
 /// - Dim-surround gamma
 /// - ODT desaturation (0.93)
 const ACES_RRT_ODT_SHADER: &str = r#"
+struct EditUniforms {
+    wb0: vec4<f32>,
+    wb1: vec4<f32>,
+    wb2: vec4<f32>,
+    luma: vec4<f32>,
+    gain: f32,
+    contrast_power: f32,
+    saturation: f32,
+    _pad: f32,
+}
+
+@group(0) @binding(0) var<uniform> edits: EditUniforms;
 @group(0) @binding(1) var<storage, read> input: array<f32>;
 @group(0) @binding(2) var<storage, read_write> output: array<f32>;
 
@@ -18,6 +30,7 @@ const ACES_RRT_ODT_SHADER: &str = r#"
 const HALF_MIN: f32 = 6.103515625e-05;
 const HALF_MAX: f32 = 65504.0;
 const TINY: f32 = 1e-10;
+const CONTRAST_PIVOT: f32 = 0.18;
 
 const RRT_GLOW_GAIN: f32 = 0.05;
 const RRT_GLOW_MID: f32 = 0.08;
@@ -183,30 +196,53 @@ fn odt_front(oces: vec3<f32>) -> vec3<f32> {
     return sat_adjust(linear_cv, ODT_SAT_FACTOR);
 }
 
+fn sanitize(x: f32) -> f32 {
+    if (x != x) {
+        return 0.0;
+    }
+    if (abs(x) > HALF_MAX) {
+        return select(0.0, HALF_MAX, x > 0.0);
+    }
+    return x;
+}
+
+fn apply_edits(rgb_in: vec3<f32>) -> vec3<f32> {
+    // Columns are CPU matrix rows so `v * wb` matches Mat3f::transform.
+    let wb = mat3x3<f32>(edits.wb0.xyz, edits.wb1.xyz, edits.wb2.xyz);
+    var p = rgb_in * wb;
+    p = p * edits.gain;
+    let l = edits.luma.xyz;
+    if (edits.contrast_power != 1.0) {
+        let y = dot(l, p);
+        if (y > 1e-6) {
+            let y2 = CONTRAST_PIVOT * pow(y / CONTRAST_PIVOT, edits.contrast_power);
+            p = p * (y2 / y);
+        }
+    }
+    if (edits.saturation != 1.0) {
+        let y = dot(l, p);
+        p = y + (p - y) * edits.saturation;
+    }
+    return vec3<f32>(sanitize(p.r), sanitize(p.g), sanitize(p.b));
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let idx = global_id.x;
     if (idx * 3u >= arrayLength(&input)) {
         return;
     }
-    
-    // Read input pixel (scene-linear AP1)
-    let scene_ap1 = vec3<f32>(
+
+    let scene_ap1 = apply_edits(vec3<f32>(
         input[idx * 3u],
         input[idx * 3u + 1u],
         input[idx * 3u + 2u]
-    );
-    
-    // AP1 -> AP0
+    ));
+
     let aces = scene_ap1 * AP1_2_AP0;
-    
-    // RRT
     let oces = rrt(aces);
-    
-    // ODT front
-    var display_ap1 = odt_front(oces);
-    
-    // Write output
+    let display_ap1 = odt_front(oces);
+
     output[idx * 3u] = display_ap1.r;
     output[idx * 3u + 1u] = display_ap1.g;
     output[idx * 3u + 2u] = display_ap1.b;

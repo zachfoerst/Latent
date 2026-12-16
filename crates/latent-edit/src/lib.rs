@@ -15,4 +15,7 @@ pub mod render;
 pub mod wb;
 
 pub use params::{Crop, EditParams, Field, ParamError, EDIT_SCHEMA};
-pub use render::{render, EditKernel, OutputSpace, Rendered, SceneImage, RENDERER_VERSION};
+pub use render::{
+    encode_display_ap1, render, resample_for_edit, EditKernel, OutputSpace, Rendered, SceneImage,
+    RENDERER_VERSION,
+};

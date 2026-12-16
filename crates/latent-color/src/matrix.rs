@@ -136,6 +136,12 @@ impl Mat3 {
 pub struct Mat3f([[f32; 3]; 3]);
 
 impl Mat3f {
+    /// Row-major 3×3 elements.
+    #[inline]
+    pub fn rows(&self) -> [[f32; 3]; 3] {
+        self.0
+    }
+
     /// Apply the matrix to an RGB triplet.
     #[inline]
     pub fn transform(&self, v: [f32; 3]) -> [f32; 3] {

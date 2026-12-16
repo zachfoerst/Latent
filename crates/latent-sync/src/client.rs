@@ -131,6 +131,14 @@ CREATE TABLE IF NOT EXISTS conflicts (
     server_origin TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('open','resolving','resolved'))
 );
+CREATE TABLE IF NOT EXISTS known_servers (
+    public_key TEXT PRIMARY KEY,
+    server_id TEXT NOT NULL,
+    server_name TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    last_address TEXT NOT NULL,
+    last_paired INTEGER NOT NULL
+);
 "#;
 
 /// An asset as the app shows it.
@@ -275,6 +283,17 @@ pub struct ServerInfo {
     pub address: String,
 }
 
+/// A Mac this phone has paired with before (multi-Mac registry, P3-11).
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct KnownServer {
+    /// Server identity.
+    pub info: ServerInfo,
+    /// Unix seconds when last activated / paired.
+    pub last_paired: i64,
+    /// True when this is the currently active pin.
+    pub active: bool,
+}
+
 /// The device-side store.
 pub struct ClientStore {
     conn: Connection,
@@ -337,10 +356,48 @@ impl ClientStore {
         }
         migrate_client_session_columns(&tx)?;
         Self::ensure_client_columns(&tx)?;
+        Self::migrate_active_into_known(&tx)?;
         tx.commit()?;
         crate::private::secure_files(&path)?;
         conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('schema','latent-sync-client/1')", [])?;
         Ok(ClientStore { conn, dir: dir.to_path_buf() })
+    }
+
+    /// Seed `known_servers` from the active pin for stores created before P3-11.
+    fn migrate_active_into_known(conn: &Connection) -> Result<()> {
+        let pk: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='server_public_key'", [], |r| r.get(0))
+            .optional()?;
+        let Some(pk) = pk else {
+            return Ok(());
+        };
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM known_servers WHERE public_key=?1)",
+            [&pk],
+            |r| r.get(0),
+        )?;
+        if exists {
+            return Ok(());
+        }
+        let sid: String = conn
+            .query_row("SELECT value FROM meta WHERE key='server_id'", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default();
+        let name: String = conn
+            .query_row("SELECT value FROM meta WHERE key='server_name'", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or_else(|| "Latent on Mac".into());
+        let addr: String = conn
+            .query_row("SELECT value FROM meta WHERE key='server_address'", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default();
+        let fp = unhex(&pk).map(|k| crate::channel::fingerprint(&k)).unwrap_or_default();
+        conn.execute(
+            "INSERT OR IGNORE INTO known_servers(public_key, server_id, server_name, fingerprint, last_address, last_paired)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![pk, sid, name, fp, addr, now()],
+        )?;
+        Ok(())
     }
 
     fn ensure_client_columns(conn: &Connection) -> Result<()> {
@@ -385,6 +442,7 @@ impl ClientStore {
 
     /// Record the paired Mac (pins its key). Pairing with a *different* Mac clears the
     /// previous Mac's assets but refuses while unsent edits exist, so nothing is lost.
+    /// Successful pairs are remembered in [`Self::known_servers`].
     pub fn set_server(&mut self, info: &ServerInfo) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Forgetting the pin leaves local assets and unsent edits on this phone.
@@ -408,22 +466,105 @@ impl ClientStore {
         ] {
             Self::set_meta(&tx, k, v)?;
         }
+        let fp = unhex(&info.public_key)
+            .map(|k| crate::channel::fingerprint(&k))
+            .unwrap_or_else(|| info.fingerprint.clone());
+        tx.execute(
+            "INSERT INTO known_servers(public_key, server_id, server_name, fingerprint, last_address, last_paired)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(public_key) DO UPDATE SET
+               server_id=excluded.server_id, server_name=excluded.server_name,
+               fingerprint=excluded.fingerprint, last_address=excluded.last_address,
+               last_paired=excluded.last_paired",
+            params![
+                info.public_key,
+                info.server_id,
+                info.server_name,
+                fp,
+                info.address,
+                now()
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
     /// Remember the last working address.
     pub fn set_server_address(&self, addr: &str) -> Result<()> {
-        Self::set_meta(&self.conn, "server_address", addr)
+        Self::set_meta(&self.conn, "server_address", addr)?;
+        if let Some(pk) = self.meta("server_public_key")? {
+            self.conn.execute(
+                "UPDATE known_servers SET last_address=?2 WHERE public_key=?1",
+                params![pk, addr],
+            )?;
+        }
+        Ok(())
     }
 
-    /// Forget the paired Mac (keeps previews and edits; unsent edits stay in the outbox).
+    /// Forget the active Mac pin (keeps previews, outbox, and the known-servers registry entry).
     pub fn forget_server(&self) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("INSERT OR REPLACE INTO meta(key,value) SELECT 'asset_owner',value FROM meta WHERE key='server_public_key'", [])?;
         tx.execute("DELETE FROM meta WHERE key IN ('server_public_key','server_id','server_name','server_address')", [])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Macs this phone has paired with (most recently activated first).
+    pub fn known_servers(&self) -> Result<Vec<KnownServer>> {
+        let active = self.meta("server_public_key")?;
+        let mut st = self.conn.prepare(
+            "SELECT public_key, server_id, server_name, fingerprint, last_address, last_paired
+             FROM known_servers ORDER BY last_paired DESC",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(KnownServer {
+                info: ServerInfo {
+                    public_key: r.get(0)?,
+                    server_id: r.get(1)?,
+                    server_name: r.get(2)?,
+                    fingerprint: r.get(3)?,
+                    address: r.get(4)?,
+                },
+                last_paired: r.get(5)?,
+                active: false,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let mut k = row?;
+            k.active = active.as_ref() == Some(&k.info.public_key);
+            out.push(k);
+        }
+        Ok(out)
+    }
+
+    /// Make a previously paired Mac the active pin (same outbox / asset rules as [`Self::set_server`]).
+    pub fn activate_server(&mut self, public_key: &str) -> Result<ServerInfo> {
+        let known = self
+            .known_servers()?
+            .into_iter()
+            .find(|k| k.info.public_key == public_key)
+            .ok_or_else(|| SyncError::new("store", "that Mac is not in the known list"))?;
+        self.set_server(&known.info)?;
+        Ok(known.info)
+    }
+
+    /// Remove a Mac from the known list. If it is active, also clears the pin.
+    pub fn remove_known_server(&self, public_key: &str) -> Result<()> {
+        if self.meta("server_public_key")?.as_deref() == Some(public_key) {
+            self.forget_server()?;
+        }
+        self.conn
+            .execute("DELETE FROM known_servers WHERE public_key=?1", [public_key])?;
+        Ok(())
+    }
+
+    /// Drop every unsent outbox op (lets the user switch Macs after abandoning pending edits).
+    pub fn discard_outbox(&self) -> Result<i64> {
+        let n = self.outbox_len()?;
+        self.conn.execute("DELETE FROM outbox", [])?;
+        Ok(n)
     }
 
     fn cursor(&self) -> Result<i64> {

@@ -21,6 +21,7 @@ pub mod memory_cache;
 pub mod metadata;
 pub mod prefs;
 pub mod sessions;
+pub mod syncing;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,7 @@ pub use latent_meta::{
     DescriptiveMetadata, Exif, ExportMetadataOptions, Gps, GpsPosition, PhotoMetadata, Rational,
     XmpCulling,
 };
+pub use latent_color::ExportProfile;
 pub use latent_render::export::{ExportFormat, TiffDepth};
 pub use backup::{
     cleanup_incomplete_backups, default_backup_dir, list_backups, prune_auto_backups,
@@ -76,6 +78,7 @@ pub use memory_cache::{
     effective_memory_budget_bytes, MemoryCacheStats, AUTOMATIC_MEMORY_BUDGET_MB,
 };
 pub use prefs::Preferences;
+pub use syncing::{ShareReport, default_share_long_edge};
 pub use latent_render::{
     camera_count, camera_list, decoder_summary, dng_version_text, libraw_version, DecodeOptions,
     Demosaic, HighlightMode, OutputSpace, RawFileInfo,

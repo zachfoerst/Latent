@@ -1059,12 +1059,13 @@ bool Core::setAutoWriteXmp(bool enabled, QString *error) {
 
 bool Core::exportImage(const QString &photoId, const QString &dest, int format, int jpegQuality,
                        LatentExportReport *out, QString *error) {
-    return exportImageWithMetadata(photoId, dest, format, jpegQuality, LATENT_META_ALL, out, error);
+    return exportImageWithMetadata(photoId, dest, format, jpegQuality, LATENT_META_ALL,
+                                   LATENT_EXPORT_PROFILE_SRGB, out, error);
 }
 
 bool Core::exportImageWithMetadata(const QString &photoId, const QString &dest, int format,
-                                   int jpegQuality, int metadataPolicy, LatentExportReport *out,
-                                   QString *error) {
+                                   int jpegQuality, int metadataPolicy, int exportProfile,
+                                   LatentExportReport *out, QString *error) {
     const QByteArray id = photoId.toUtf8();
     const QByteArray path = QFile::encodeName(dest);
     LatentExportReport report{};
@@ -1072,6 +1073,7 @@ bool Core::exportImageWithMetadata(const QString &photoId, const QString &dest, 
                                             static_cast<int32_t>(format),
                                             static_cast<int32_t>(jpegQuality),
                                             static_cast<int32_t>(metadataPolicy),
+                                            static_cast<int32_t>(exportProfile),
                                             &report) != LATENT_OK) {
         if (error != nullptr) {
             *error = lastError();
@@ -1304,4 +1306,187 @@ bool restoreBackupDir(const QString &backupDir, const QString &catalogPath,
     return true;
 }
 
+QString Core::syncFingerprint(QString *error) const {
+    char buf[LATENT_TEXT_MAX] = {'\0'};
+    if (latent_library_sync_fingerprint(m_handle.get(), buf, sizeof(buf)) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return {};
+    }
+    return fromFixed(buf, sizeof(buf));
+}
+
+QVector<SyncPairingEntry> Core::syncPending(QString *error) const {
+    QVector<SyncPairingEntry> out;
+    SyncPairingListHandle list(latent_library_sync_pending(m_handle.get()));
+    if (!list) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return out;
+    }
+    const int n = latent_sync_pairing_list_count(list.get());
+    out.reserve(qMax(0, n));
+    for (int i = 0; i < n; ++i) {
+        LatentSyncPairing raw{};
+        if (latent_sync_pairing_list_at(list.get(), i, &raw) != LATENT_OK) {
+            continue;
+        }
+        SyncPairingEntry e;
+        e.id = raw.id;
+        e.deviceId = fromFixed(raw.device_id, sizeof(raw.device_id));
+        e.deviceName = fromFixed(raw.device_name, sizeof(raw.device_name));
+        e.createdAt = raw.created_at;
+        out.append(e);
+    }
+    return out;
+}
+
+bool Core::syncApprove(qint64 requestId, const QString &code, QString *error) {
+    const QByteArray codeBytes = code.toUtf8();
+    if (latent_library_sync_approve(m_handle.get(), requestId, codeBytes.constData()) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool Core::syncDeny(qint64 requestId, QString *error) {
+    if (latent_library_sync_deny(m_handle.get(), requestId) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
+QVector<SyncDeviceEntry> Core::syncDevices(QString *error) const {
+    QVector<SyncDeviceEntry> out;
+    SyncDeviceListHandle list(latent_library_sync_devices(m_handle.get()));
+    if (!list) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return out;
+    }
+    const int n = latent_sync_device_list_count(list.get());
+    out.reserve(qMax(0, n));
+    for (int i = 0; i < n; ++i) {
+        LatentSyncDevice raw{};
+        if (latent_sync_device_list_at(list.get(), i, &raw) != LATENT_OK) {
+            continue;
+        }
+        SyncDeviceEntry e;
+        e.deviceId = fromFixed(raw.device_id, sizeof(raw.device_id));
+        e.name = fromFixed(raw.name, sizeof(raw.name));
+        e.status = fromFixed(raw.status, sizeof(raw.status));
+        e.lastSeen = raw.last_seen;
+        out.append(e);
+    }
+    return out;
+}
+
+bool Core::syncRevoke(const QString &devicePrefix, QString *error) {
+    const QByteArray prefix = devicePrefix.toUtf8();
+    if (latent_library_sync_revoke(m_handle.get(), prefix.constData()) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
+QVector<SyncConflictEntry> Core::syncConflicts(bool openOnly, QString *error) const {
+    QVector<SyncConflictEntry> out;
+    SyncConflictListHandle list(latent_library_sync_conflicts(m_handle.get(), openOnly ? 1 : 0));
+    if (!list) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return out;
+    }
+    const int n = latent_sync_conflict_list_count(list.get());
+    out.reserve(qMax(0, n));
+    for (int i = 0; i < n; ++i) {
+        LatentSyncConflict raw{};
+        if (latent_sync_conflict_list_at(list.get(), i, &raw) != LATENT_OK) {
+            continue;
+        }
+        SyncConflictEntry e;
+        e.conflictId = raw.conflict_id;
+        e.assetId = fromFixed(raw.asset_id, sizeof(raw.asset_id));
+        e.field = fromFixed(raw.field, sizeof(raw.field));
+        e.serverValue = fromFixed(raw.server_value, sizeof(raw.server_value));
+        e.incomingValue = fromFixed(raw.incoming_value, sizeof(raw.incoming_value));
+        e.state = fromFixed(raw.state, sizeof(raw.state));
+        e.serverRevision = raw.server_revision;
+        out.append(e);
+    }
+    return out;
+}
+
+bool Core::syncResolve(qint64 conflictId, bool takeDevice, QString *error) {
+    if (latent_library_sync_resolve(m_handle.get(), conflictId, takeDevice ? 1 : 0) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
+QVector<SyncAssetEntry> Core::syncAssets(QString *error) const {
+    QVector<SyncAssetEntry> out;
+    SyncAssetListHandle list(latent_library_sync_assets(m_handle.get()));
+    if (!list) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return out;
+    }
+    const int n = latent_sync_asset_list_count(list.get());
+    out.reserve(qMax(0, n));
+    for (int i = 0; i < n; ++i) {
+        LatentSyncAsset raw{};
+        if (latent_sync_asset_list_at(list.get(), i, &raw) != LATENT_OK) {
+            continue;
+        }
+        SyncAssetEntry e;
+        e.assetId = fromFixed(raw.asset_id, sizeof(raw.asset_id));
+        e.fileName = fromFixed(raw.file_name, sizeof(raw.file_name));
+        e.shared = raw.shared != 0;
+        e.revision = raw.revision;
+        out.append(e);
+    }
+    return out;
+}
+
+bool Core::syncShare(const QString &photoId, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    if (latent_library_sync_share(m_handle.get(), id.constData(), 0) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool Core::syncUnshare(const QString &assetId, QString *error) {
+    const QByteArray id = assetId.toUtf8();
+    if (latent_library_sync_unshare(m_handle.get(), id.constData()) != LATENT_OK) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return false;
+    }
+    return true;
+}
+
 }  // namespace latent
+

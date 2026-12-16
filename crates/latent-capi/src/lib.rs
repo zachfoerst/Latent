@@ -43,7 +43,7 @@ use latent_core::PhotoId;
 
 /// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
 /// against a core whose version does not match.
-pub const ABI_VERSION: i32 = 5;
+pub const ABI_VERSION: i32 = 7;
 
 /// Success.
 pub const LATENT_OK: i32 = 0;
@@ -3269,6 +3269,14 @@ pub struct LatentExportReport {
 }
 
 /// Preserve all source and catalog metadata in exports (the default).
+pub const LATENT_EXPORT_PROFILE_SRGB: i32 = 0;
+/// Display P3 output profile.
+pub const LATENT_EXPORT_PROFILE_DISPLAY_P3: i32 = 1;
+/// Adobe RGB (1998) output profile.
+pub const LATENT_EXPORT_PROFILE_ADOBE_RGB: i32 = 2;
+/// ProPhoto RGB output profile.
+pub const LATENT_EXPORT_PROFILE_PROPHOTO: i32 = 3;
+
 pub const LATENT_META_ALL: i32 = 0;
 /// Preserve all metadata except GPS and IPTC location fields.
 pub const LATENT_META_NO_LOCATION: i32 = 1;
@@ -3453,11 +3461,13 @@ pub unsafe extern "C" fn latent_library_export(
         format,
         jpeg_quality,
         LATENT_META_ALL,
+        LATENT_EXPORT_PROFILE_SRGB,
         out,
     )
 }
 
-/// Export a catalogued photo with an explicit metadata policy (`LATENT_META_*`).
+/// Export a catalogued photo with an explicit metadata policy (`LATENT_META_*`) and
+/// output colour profile (`LATENT_EXPORT_PROFILE_*`).
 #[no_mangle]
 pub unsafe extern "C" fn latent_library_export_with_metadata(
     handle: *mut c_void,
@@ -3466,6 +3476,7 @@ pub unsafe extern "C" fn latent_library_export_with_metadata(
     format: i32,
     jpeg_quality: i32,
     metadata_policy: i32,
+    export_profile: i32,
     out: *mut LatentExportReport,
 ) -> i32 {
     match guard("latent_library_export_with_metadata", || {
@@ -3491,8 +3502,15 @@ pub unsafe extern "C" fn latent_library_export_with_metadata(
             LATENT_META_STRIP_ALL => latent_app::ExportMetadataOptions::strip_all(),
             other => return Err(format!("unknown export metadata policy {other}")),
         };
+        let profile = match export_profile {
+            LATENT_EXPORT_PROFILE_SRGB => latent_app::ExportProfile::Srgb,
+            LATENT_EXPORT_PROFILE_DISPLAY_P3 => latent_app::ExportProfile::DisplayP3,
+            LATENT_EXPORT_PROFILE_ADOBE_RGB => latent_app::ExportProfile::AdobeRgb,
+            LATENT_EXPORT_PROFILE_PROPHOTO => latent_app::ExportProfile::ProPhotoRgb,
+            other => return Err(format!("unknown export profile {other}")),
+        };
         let report = lib
-            .export_photo_with_options(&id, &dest, fmt, meta_opts)
+            .export_photo_with_profile(&id, &dest, fmt, profile, meta_opts)
             .map_err(|e| e.to_string())?;
         if !out.is_null() {
             let mut r = LatentExportReport {
@@ -3980,6 +3998,430 @@ pub unsafe extern "C" fn latent_backup_restore(
 }
 
 // ---------------------------------------------------------------------------
+// Sync management (P3-5): pairing, devices, conflicts, share/unshare
+// ---------------------------------------------------------------------------
+
+/// Pending pairing request.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentSyncPairing {
+    /// Request id (approve / deny with this).
+    pub id: i64,
+    /// Device id.
+    pub device_id: [c_char; LATENT_TEXT_MAX],
+    /// Device display name.
+    pub device_name: [c_char; LATENT_TEXT_MAX],
+    /// Created, Unix seconds.
+    pub created_at: i64,
+}
+
+/// Authorised or revoked device.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentSyncDevice {
+    /// Device id.
+    pub device_id: [c_char; LATENT_TEXT_MAX],
+    /// Display name.
+    pub name: [c_char; LATENT_TEXT_MAX],
+    /// `"authorized"` or `"revoked"`.
+    pub status: [c_char; 32],
+    /// Last seen, Unix seconds; 0 if never.
+    pub last_seen: i64,
+}
+
+/// Open (or resolved) sync conflict.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentSyncConflict {
+    /// Conflict id.
+    pub conflict_id: i64,
+    /// Asset id.
+    pub asset_id: [c_char; LATENT_TEXT_MAX],
+    /// Field wire name.
+    pub field: [c_char; 64],
+    /// Current Mac value (JSON text).
+    pub server_value: [c_char; LATENT_TEXT_MAX],
+    /// Incoming device value (JSON text).
+    pub incoming_value: [c_char; LATENT_TEXT_MAX],
+    /// `"open"` or `"resolved"`.
+    pub state: [c_char; 32],
+    /// Server field revision.
+    pub server_revision: i64,
+}
+
+/// Shared asset row for the Sync dialog.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentSyncAsset {
+    /// Asset id.
+    pub asset_id: [c_char; LATENT_TEXT_MAX],
+    /// File name.
+    pub file_name: [c_char; LATENT_TEXT_MAX],
+    /// Non-zero when currently shared.
+    pub shared: i32,
+    /// Edit revision.
+    pub revision: i64,
+}
+
+struct SyncPairingListHandle {
+    items: Vec<LatentSyncPairing>,
+}
+struct SyncDeviceListHandle {
+    items: Vec<LatentSyncDevice>,
+}
+struct SyncConflictListHandle {
+    items: Vec<LatentSyncConflict>,
+}
+struct SyncAssetListHandle {
+    items: Vec<LatentSyncAsset>,
+}
+
+fn json_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// This Mac's sync key fingerprint (creates the Keychain/store identity on first use).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_fingerprint(
+    handle: *mut c_void,
+    buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    match guard("latent_library_sync_fingerprint", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let fp = lib.sync_identity_fingerprint().map_err(|e| e.to_string())?;
+        write_fixed(buf, buf_len, &fp);
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// List pending pairing requests. Free with [`latent_sync_pairing_list_free`].
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_pending(handle: *mut c_void) -> *mut c_void {
+    match guard("latent_library_sync_pending", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let rows = lib.sync_pending_pairings().map_err(|e| e.to_string())?;
+        let items = rows
+            .into_iter()
+            .map(|r| {
+                let mut device_id = [0 as c_char; LATENT_TEXT_MAX];
+                let mut device_name = [0 as c_char; LATENT_TEXT_MAX];
+                write_fixed(device_id.as_mut_ptr(), LATENT_TEXT_MAX, &r.device_id);
+                write_fixed(device_name.as_mut_ptr(), LATENT_TEXT_MAX, &r.device_name);
+                LatentSyncPairing {
+                    id: r.id,
+                    device_id,
+                    device_name,
+                    created_at: r.created_at,
+                }
+            })
+            .collect();
+        Ok(Box::into_raw(Box::new(SyncPairingListHandle { items })).cast())
+    }) {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Approve a pairing request with the six-digit code shown on the phone.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_approve(
+    handle: *mut c_void,
+    request_id: i64,
+    code: *const c_char,
+) -> i32 {
+    match guard("latent_library_sync_approve", || {
+        let code = cstr_to_str(code)?;
+        as_library(handle)?
+            .library_ref_mut()?
+            .sync_approve(request_id, &code)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Deny a pending pairing request.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_deny(handle: *mut c_void, request_id: i64) -> i32 {
+    match guard("latent_library_sync_deny", || {
+        as_library(handle)?
+            .library_ref_mut()?
+            .sync_deny(request_id)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// List paired devices. Free with [`latent_sync_device_list_free`].
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_devices(handle: *mut c_void) -> *mut c_void {
+    match guard("latent_library_sync_devices", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let rows = lib.sync_devices().map_err(|e| e.to_string())?;
+        let items = rows
+            .into_iter()
+            .map(|d| {
+                let mut device_id = [0 as c_char; LATENT_TEXT_MAX];
+                let mut name = [0 as c_char; LATENT_TEXT_MAX];
+                let mut status = [0 as c_char; 32];
+                write_fixed(device_id.as_mut_ptr(), LATENT_TEXT_MAX, &d.device_id);
+                write_fixed(name.as_mut_ptr(), LATENT_TEXT_MAX, &d.name);
+                write_fixed(status.as_mut_ptr(), 32, &d.status);
+                LatentSyncDevice {
+                    device_id,
+                    name,
+                    status,
+                    last_seen: d.last_seen.unwrap_or(0),
+                }
+            })
+            .collect();
+        Ok(Box::into_raw(Box::new(SyncDeviceListHandle { items })).cast())
+    }) {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Revoke a device by id or unique prefix.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_revoke(
+    handle: *mut c_void,
+    device_prefix: *const c_char,
+) -> i32 {
+    match guard("latent_library_sync_revoke", || {
+        let prefix = cstr_to_str(device_prefix)?;
+        as_library(handle)?
+            .library_ref_mut()?
+            .sync_revoke(&prefix)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// List conflicts. `open_only` non-zero lists only open ones.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_conflicts(
+    handle: *mut c_void,
+    open_only: i32,
+) -> *mut c_void {
+    match guard("latent_library_sync_conflicts", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let rows = lib.sync_conflicts(open_only != 0).map_err(|e| e.to_string())?;
+        let items = rows
+            .into_iter()
+            .map(|c| {
+                let mut asset_id = [0 as c_char; LATENT_TEXT_MAX];
+                let mut field = [0 as c_char; 64];
+                let mut server_value = [0 as c_char; LATENT_TEXT_MAX];
+                let mut incoming_value = [0 as c_char; LATENT_TEXT_MAX];
+                let mut state = [0 as c_char; 32];
+                write_fixed(asset_id.as_mut_ptr(), LATENT_TEXT_MAX, &c.asset_id);
+                write_fixed(field.as_mut_ptr(), 64, &c.field);
+                write_fixed(server_value.as_mut_ptr(), LATENT_TEXT_MAX, &json_text(&c.server_value));
+                write_fixed(
+                    incoming_value.as_mut_ptr(),
+                    LATENT_TEXT_MAX,
+                    &json_text(&c.incoming_value),
+                );
+                write_fixed(state.as_mut_ptr(), 32, &c.state);
+                LatentSyncConflict {
+                    conflict_id: c.conflict_id,
+                    asset_id,
+                    field,
+                    server_value,
+                    incoming_value,
+                    state,
+                    server_revision: c.server_revision,
+                }
+            })
+            .collect();
+        Ok(Box::into_raw(Box::new(SyncConflictListHandle { items })).cast())
+    }) {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Resolve a conflict: `take_device` non-zero takes the device value; else keep Mac.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_resolve(
+    handle: *mut c_void,
+    conflict_id: i64,
+    take_device: i32,
+) -> i32 {
+    match guard("latent_library_sync_resolve", || {
+        as_library(handle)?
+            .library_ref_mut()?
+            .sync_resolve(conflict_id, take_device != 0)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// List shared (and previously shared) assets. Free with [`latent_sync_asset_list_free`].
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_assets(handle: *mut c_void) -> *mut c_void {
+    match guard("latent_library_sync_assets", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let rows = lib.sync_shared_assets().map_err(|e| e.to_string())?;
+        let items = rows
+            .into_iter()
+            .map(|a| {
+                let mut asset_id = [0 as c_char; LATENT_TEXT_MAX];
+                let mut file_name = [0 as c_char; LATENT_TEXT_MAX];
+                write_fixed(asset_id.as_mut_ptr(), LATENT_TEXT_MAX, &a.asset_id);
+                write_fixed(file_name.as_mut_ptr(), LATENT_TEXT_MAX, &a.file_name);
+                LatentSyncAsset {
+                    asset_id,
+                    file_name,
+                    shared: if a.shared { 1 } else { 0 },
+                    revision: a.revision,
+                }
+            })
+            .collect();
+        Ok(Box::into_raw(Box::new(SyncAssetListHandle { items })).cast())
+    }) {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Share a catalog photo (builds a smart preview). `long_edge` 0 uses the default.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_share(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    long_edge: u32,
+) -> i32 {
+    match guard("latent_library_sync_share", || {
+        let id = cstr_to_str(photo_id)?;
+        let edge = if long_edge == 0 {
+            latent_app::default_share_long_edge()
+        } else {
+            long_edge
+        };
+        as_library(handle)?
+            .library_ref_mut()?
+            .share_photo(&id, edge)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Stop sharing an asset (edits are kept).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_sync_unshare(
+    handle: *mut c_void,
+    asset_id: *const c_char,
+) -> i32 {
+    match guard("latent_library_sync_unshare", || {
+        let id = cstr_to_str(asset_id)?;
+        as_library(handle)?
+            .library_ref_mut()?
+            .unshare_photo(&id)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+macro_rules! sync_list_accessors {
+    ($count:ident, $at:ident, $free:ident, $handle:ty, $item:ty) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $count(handle: *mut c_void) -> i32 {
+            match guard(stringify!($count), || {
+                let h = handle.cast::<$handle>();
+                if h.is_null() {
+                    return Err("null list".into());
+                }
+                Ok((&*h).items.len() as i32)
+            }) {
+                Ok(n) => n,
+                Err(_) => LATENT_ERR,
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $at(handle: *mut c_void, index: i32, out: *mut $item) -> i32 {
+            match guard(stringify!($at), || {
+                let h = handle.cast::<$handle>();
+                if h.is_null() || out.is_null() {
+                    return Err("null pointer".into());
+                }
+                let item = (&*h)
+                    .items
+                    .get(index as usize)
+                    .ok_or_else(|| "index out of range".to_string())?;
+                *out = *item;
+                Ok(())
+            }) {
+                Ok(()) => LATENT_OK,
+                Err(code) => code,
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $free(handle: *mut c_void) {
+            if !handle.is_null() {
+                drop(Box::from_raw(handle.cast::<$handle>()));
+            }
+        }
+    };
+}
+
+sync_list_accessors!(
+    latent_sync_pairing_list_count,
+    latent_sync_pairing_list_at,
+    latent_sync_pairing_list_free,
+    SyncPairingListHandle,
+    LatentSyncPairing
+);
+sync_list_accessors!(
+    latent_sync_device_list_count,
+    latent_sync_device_list_at,
+    latent_sync_device_list_free,
+    SyncDeviceListHandle,
+    LatentSyncDevice
+);
+sync_list_accessors!(
+    latent_sync_conflict_list_count,
+    latent_sync_conflict_list_at,
+    latent_sync_conflict_list_free,
+    SyncConflictListHandle,
+    LatentSyncConflict
+);
+sync_list_accessors!(
+    latent_sync_asset_list_count,
+    latent_sync_asset_list_at,
+    latent_sync_asset_list_free,
+    SyncAssetListHandle,
+    LatentSyncAsset
+);
+
+// ---------------------------------------------------------------------------
 // Handle accessors
 //
 // `Library` is held behind a `&mut` borrow in the import/availability paths and a `&`
@@ -4401,6 +4843,7 @@ mod tests {
                     LATENT_EXPORT_JPEG,
                     90,
                     LATENT_META_STRIP_ALL,
+                    LATENT_EXPORT_PROFILE_SRGB,
                     &mut rep,
                 )
             },

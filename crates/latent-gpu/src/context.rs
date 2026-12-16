@@ -35,7 +35,8 @@ pub struct GpuContext {
 impl GpuContext {
     /// Create a new GPU context with default settings.
     ///
-    /// Requests a discrete GPU if available, falls back to integrated.
+    /// Requests a discrete GPU if available, falls back to integrated. Uses downlevel
+    /// limits so the same path works on iOS Metal and desktop.
     pub async fn new() -> Result<Self, GpuError> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
@@ -50,12 +51,14 @@ impl GpuContext {
             })
             .await?;
 
+        let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Latent GPU Device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                ..Default::default()
+                required_limits: limits,
+                memory_hints: Default::default(),
+                trace: Default::default(),
             })
             .await?;
 
@@ -64,6 +67,11 @@ impl GpuContext {
             queue: Arc::new(queue),
             adapter,
         })
+    }
+
+    /// Blocking wrapper around [`Self::new`] for sync call sites (mobile C ABI, CLI).
+    pub fn new_blocking() -> Result<Self, GpuError> {
+        pollster::block_on(Self::new())
     }
 
     /// Get adapter info for diagnostics.

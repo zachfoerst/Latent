@@ -31,7 +31,11 @@ pub mod tone;
 
 pub use aces::{segmented_spline_c5_fwd, segmented_spline_c9_fwd, AcesRrtOdt};
 #[cfg(feature = "lcms")]
-pub use cms::{lcms_version, srgb_profile_bytes, working_space_profile, IccProfile, PixelFormat, ProfileSource, RenderIntent, Transform};
+pub use cms::{
+    adobe_rgb_profile_bytes, display_p3_profile_bytes, lcms_version, prophoto_rgb_profile_bytes,
+    srgb_profile_bytes, working_space_profile, ExportProfile, IccProfile, PixelFormat,
+    ProfileSource, RenderIntent, Transform,
+};
 #[cfg(feature = "lcms")]
 pub use display::{render_to_display, DisplayOutput, DisplayProfile, ExposureMode};
 pub use exposure::{analyse as analyse_exposure, ExposureStats};

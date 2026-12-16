@@ -654,11 +654,14 @@ fn render_scene_on(
     let tone_stats = if out_w == 0 || out_h == 0 {
         ToneStats::default()
     } else if let Some(renderer) = gpu {
+        let (wb, luma, gain, contrast_power, saturation) = kernel.gpu_parts();
+        let edits = latent_gpu::EditUniforms::from_parts(wb, luma, gain, contrast_power, saturation);
         latent_color::display::try_render_bands_with(
             scene, out_w, out_h, display, intent, precision, &mut out,
             |band| {
-                kernel.process_scene_row(band);
-                renderer.process_unclamped(band, 1.0).map_err(Error::gpu)?;
+                renderer
+                    .process_band_edited(band, &edits)
+                    .map_err(Error::gpu)?;
                 let mut stats = ToneStats::default();
                 DisplayTransform::clamp_display(band, &mut stats);
                 Ok(stats)

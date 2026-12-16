@@ -74,6 +74,7 @@ pkg-config = "=0.3.34"
 # Phase 2 performance: GPU rendering.
 wgpu = "=26.0.1"
 bytemuck = { version = "=1.23.0", features = ["derive"] }
+pollster = "=0.4.0"
 
 # Phase 2 metadata depth: pure-Rust XML reader/writer for XMP packets and sidecars (MIT).
 quick-xml = "=0.40.1"

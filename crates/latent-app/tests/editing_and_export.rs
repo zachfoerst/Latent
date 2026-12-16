@@ -12,8 +12,9 @@ use std::path::Path;
 
 use common::{mid_grey_spec, neutral_ramp_spec, primary_patches_spec, write_fixture, TestLibrary};
 use latent_app::prefs::Preferences;
-use latent_app::{Crop, EditParams, ExportFormat, RenderRequest, TiffDepth};
+use latent_app::{Crop, EditParams, ExportFormat, ExportProfile, RenderRequest, TiffDepth};
 use latent_color::ExposureMode;
+use latent_meta::ExportMetadataOptions;
 use latent_core::meta::PreviewKind;
 use latent_render::export::{read_icc_from_jpeg, read_icc_from_tiff, read_tiff_tags};
 
@@ -533,6 +534,51 @@ fn jpeg_export_embeds_the_srgb_profile_and_matches_full_resolution() {
         "export measured {decoded} but the view renders {view_luma}; export must match the view"
     );
     assert!(out.width == view.image.width());
+}
+
+#[test]
+fn wide_gamut_export_profiles_embed_matching_icc_bytes() {
+    let mut t = TestLibrary::new("export-profiles");
+    write_fixture(&t.photos(), "patches.dng", primary_patches_spec());
+    let id = t.import().imported[0].photo_id;
+    let profiles = [
+        ExportProfile::Srgb,
+        ExportProfile::DisplayP3,
+        ExportProfile::AdobeRgb,
+        ExportProfile::ProPhotoRgb,
+    ];
+    for profile in profiles {
+        let dest = t.dir.join(format!("export-{}.jpg", profile.as_str()));
+        let out = t
+            .library
+            .export_photo_with_profile(
+                &id,
+                &dest,
+                ExportFormat::Jpeg { quality: 95 },
+                profile,
+                ExportMetadataOptions::strip_all(),
+            )
+            .unwrap();
+        assert_eq!(out.export_profile, profile);
+        let bytes = fs::read(&dest).unwrap();
+        let icc = read_icc_from_jpeg(&bytes).expect("exported JPEG must embed its profile");
+        assert_eq!(
+            icc,
+            profile.icc_bytes().unwrap(),
+            "embedded ICC must match the profile used for {}",
+            profile.label()
+        );
+        assert!(
+            out.embedded_profile.contains(profile.label())
+                || out.embedded_profile.to_ascii_lowercase().contains("prophoto")
+                || out.embedded_profile.to_ascii_lowercase().contains("adobe")
+                || out.embedded_profile.to_ascii_lowercase().contains("p3")
+                || out.embedded_profile.contains("sRGB"),
+            "report label {} for {}",
+            out.embedded_profile,
+            profile.label()
+        );
+    }
 }
 
 #[test]
