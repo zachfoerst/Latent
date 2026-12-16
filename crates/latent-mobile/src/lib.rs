@@ -589,6 +589,10 @@ pub extern "C" fn latent_m_import_local(
             working_space_version: "latent-working/v1".into(),
             mantissa_bits: 0,
             as_shot_kelvin: None,
+            force_v1: false,
+            log_steps_per_stop: 0,
+            detail_qstep: 0,
+            dwt_levels: 0,
         };
         let bytes = latent_smartpreview::encode_exact(&scene, width, height, src_w, src_h, &info).map_err(|e| e.to_string())?;
         let sp_meta = latent_smartpreview::read_metadata(&bytes).map_err(|e| e.to_string())?;

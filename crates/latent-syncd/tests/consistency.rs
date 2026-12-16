@@ -58,16 +58,36 @@ fn ios_output_encoding_matches_little_cms_srgb() {
     }
 }
 
-#[test]
-fn smart_preview_render_matches_full_resolution_render() {
-    let path = fixture("hue-large.dng", Pattern::HueSweep { max: 15000 }, 1600, 1200);
+fn preview_vs_full(force_v1: bool, mean_limit: f64, worst_limit: u8) {
+    let tag = if force_v1 { "v1" } else { "v2" };
+    let path = fixture(
+        &format!("hue-large-{tag}.dng"),
+        Pattern::HueSweep { max: 15000 },
+        1600,
+        1200,
+    );
     let w = decode_to_working_space(&path, &DecodeOptions::full_quality()).unwrap();
     let rw = latent_color::exposure::analyse_default(&w.image).reference_white;
-    let info = SourceInfo { asset_id: "ab".repeat(16), reference_white: rw, ..Default::default() };
+    let info = SourceInfo {
+        asset_id: "ab".repeat(16),
+        reference_white: rw,
+        force_v1,
+        ..Default::default()
+    };
     let lsp = latent_smartpreview::encode(w.image.data(), w.image.width(), w.image.height(), 400, &info).unwrap();
     let sp = latent_smartpreview::decode(&lsp).unwrap();
     assert_eq!((sp.meta.width, sp.meta.height), (400, 300));
-    let full = SceneImage { width: w.image.width(), height: w.image.height(), data: w.image.data(), reference_white: rw };
+    if force_v1 {
+        assert_eq!(sp.meta.encoding, latent_smartpreview::ENCODING_V1);
+    } else {
+        assert_eq!(sp.meta.encoding, latent_smartpreview::ENCODING_V2);
+    }
+    let full = SceneImage {
+        width: w.image.width(),
+        height: w.image.height(),
+        data: w.image.data(),
+        reference_white: rw,
+    };
     let edits = [
         EditParams::default(),
         EditParams { exposure: 1.3, temperature: 35.0, tint: -12.0, ..Default::default() },
@@ -80,10 +100,25 @@ fn smart_preview_render_matches_full_resolution_render() {
         assert_eq!((a.width, a.height), (b.width, b.height));
         let rgb_b: Vec<u8> = b.rgba.chunks(4).flat_map(|px| [px[0], px[1], px[2]]).collect();
         let (worst, mean) = max_diff(&a.rgba, &rgb_b);
-        println!("{}: preview vs full worst {worst}, mean {mean:.4}", p.to_json());
-        // The worst case is a saturated hue whose smallest channel is near zero after the WB
-        // matrix: the 8-bit-mantissa rounding (≤0.24 % relative) of the large inputs becomes a
-        // few levels where sRGB's slope near black is steepest. Measured: worst 6, mean < 0.05.
-        assert!(mean < 0.25 && worst <= 8, "{p:?}: worst {worst}, mean {mean}");
+        println!("{tag} {}: preview vs full worst {worst}, mean {mean:.4}", p.to_json());
+        assert!(
+            mean < mean_limit && worst <= worst_limit,
+            "{tag} {p:?}: worst {worst}, mean {mean} (limits mean<{mean_limit}, worst<={worst_limit})"
+        );
     }
+}
+
+#[test]
+fn smart_preview_v1_render_matches_full_resolution_render() {
+    // Near-lossless v1: worst case is a saturated hue whose smallest channel is near zero after
+    // the WB matrix; 8-bit-mantissa rounding becomes a few levels where sRGB's slope near black
+    // is steepest. Measured: worst 6, mean < 0.05.
+    preview_vs_full(true, 0.25, 8);
+}
+
+#[test]
+fn smart_preview_render_matches_full_resolution_render() {
+    // Default lossy v2 (signed log₂ + Haar). Log quantisation dominates; measured on this
+    // hue-sweep fixture: mean typically < 0.3, worst ≤ ~12.
+    preview_vs_full(false, 0.5, 16);
 }

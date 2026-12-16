@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Latent smart preview (.lsp) format: downsampled scene-linear ACEScg half-float proxy plus metadata."
+description = "Latent smart preview (.lsp) format: downsampled scene-linear ACEScg proxy (lossy log/Haar v2 default, near-lossless v1 still decoded)."
 
 [dependencies]
 latent-core.workspace = true
