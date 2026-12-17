@@ -132,12 +132,17 @@ fn print_share(r: &ShareReport) {
 fn parse_change(kv: &str) -> Result<(Field, serde_json::Value), String> {
     let (k, v) = kv.split_once('=').ok_or_else(|| format!("expected field=value, got `{kv}`"))?;
     let f = Field::parse(k).ok_or_else(|| format!("unknown field `{k}`"))?;
-    let val = if f == Field::Crop {
+    let val = if f == Field::Look {
+        serde_json::json!(v.trim())
+    } else if f == Field::Crop {
         let n: Vec<f64> = v.split(',').map(|x| x.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
         if n.len() != 4 {
             return Err("crop=x,y,w,h (fractions of the frame)".into());
         }
         serde_json::json!({"x": n[0], "y": n[1], "w": n[2], "h": n[3]})
+    } else if matches!(f, Field::Levels | Field::Curves | Field::Hsl) {
+        serde_json::from_str::<serde_json::Value>(v)
+            .map_err(|e| format!("{k} expects JSON: {e}"))?
     } else {
         serde_json::json!(v.parse::<f64>().map_err(|e| format!("{k}: {e}"))?)
     };

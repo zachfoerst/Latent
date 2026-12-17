@@ -52,7 +52,10 @@ pub use importing::{
     SidecarFile, SidecarStyle, TemplateItem, KNOWN_SIDECAR_EXTENSIONS,
 };
 pub use latent_color::display::DisplayPrecision;
-pub use latent_edit::{Crop, EditParams, Field, EDIT_SCHEMA};
+pub use latent_edit::{
+    Crop, CurveChannel, EditParams, Field, HslAdjustments, HslBand, HslColor, Levels, Look,
+    ToneCurve, EDIT_SCHEMA,
+};
 pub use sessions::{
     create_session, default_sessions_root, folder_of, list_sessions, open_session_paths,
     session_paths, unique_dest, validate_session_name, SessionFolder, SessionInfo, SessionPaths,

@@ -23,7 +23,12 @@
 //! adaptations compose exactly), and `latent-syncd`'s tests assert the two agree within one
 //! 8-bit level against the real Little CMS on the Mac.
 
+use crate::curves::{
+    log_decode_tone, log_encode_tone, sample_curve_lut, Levels, CURVE_LUT_SIZE,
+};
+use crate::hsl::{apply_hsl_pixel, HSL_BAND_COUNT};
 use crate::params::EditParams;
+use crate::spatial;
 use crate::wb::wb_matrix_f32;
 use latent_color::{
     acescg_luma, acescg_to_xyz, bradford_cat, rgb_to_xyz_from_primaries, srgb_to_xyz, DisplayTransform,
@@ -102,14 +107,61 @@ pub struct Rendered {
     pub space: OutputSpace,
 }
 
+/// Uniform parts needed to mirror [`EditKernel`] identically on the GPU.
+#[derive(Clone, Debug)]
+pub struct GpuKernelParts {
+    /// White-balance 3×3 matrix rows (AP1).
+    pub wb: [[f32; 3]; 3],
+    /// Look colour-grade 3×3 matrix rows (AP1, neutral-preserving).
+    pub look_matrix: [[f32; 3]; 3],
+    /// AP1 luminance weights.
+    pub luma: [f32; 3],
+    /// Linear exposure gain (`2^ev / reference_white`).
+    pub gain: f32,
+    /// Effective contrast power (slider combined with look).
+    pub contrast_power: f32,
+    /// Effective saturation factor (slider combined with look).
+    pub saturation: f32,
+    /// Effective highlights amount (`-1.05..1.05`, slider + look bias).
+    pub highlights: f32,
+    /// Effective shadows amount (`-1.05..1.05`, slider + look bias).
+    pub shadows: f32,
+    /// Effective whites amount (`-1.05..1.05`, slider + look bias).
+    pub whites: f32,
+    /// Effective blacks amount (`-1.05..1.05`, slider + look bias).
+    pub blacks: f32,
+    /// Levels `[black, gamma, white, active_flag (0 or 1)]`.
+    pub levels: [f32; 4],
+    /// Feature flags `[has_luma_curve, has_rgb_curves, has_hsl, 0.0]`.
+    pub flags: [f32; 4],
+    /// 8-band HSL rows `[hue_rad, sat_delta, lum_stops, 0.0]`.
+    pub hsl: [[f32; 4]; HSL_BAND_COUNT],
+    /// Baked 256-entry `[luma, r, g, b]` tone-curve lookup table.
+    pub curve_lut: [[f32; 4]; CURVE_LUT_SIZE],
+}
+
 /// The per-pixel edit kernel (everything after resampling, before output encoding).
 /// Exposed so a full-resolution desktop path can run exactly the same maths.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct EditKernel {
     wb: Mat3f,
+    look_matrix: Mat3f,
+    look_is_identity: bool,
     gain: f32,
     contrast_power: f32,
     saturation: f32,
+    highlights: f32,
+    shadows: f32,
+    whites: f32,
+    blacks: f32,
+    has_tonal: bool,
+    levels: Levels,
+    has_levels: bool,
+    has_luma_curve: bool,
+    has_rgb_curves: bool,
+    curve_lut: [[f32; 4]; CURVE_LUT_SIZE],
+    hsl_rows: [[f32; 4]; HSL_BAND_COUNT],
+    has_hsl: bool,
     luma: [f32; 3],
     tone: DisplayTransform,
 }
@@ -117,17 +169,74 @@ pub struct EditKernel {
 /// Contrast pivot in display-normalised luminance (18% grey).
 pub const CONTRAST_PIVOT: f32 = 0.18;
 
+/// Smooth Hermite interpolation identical to WGSL `smoothstep(edge0, edge1, x)`.
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Scene-linear tonal stop delta for luminance `y` (stops relative to 18% grey).
+///
+/// The zone widths and ±1.25-stop peak amplitudes guarantee `ev + tonal_delta_ev(ev)` is
+/// strictly monotonic for every valid combination of sliders in `[-1.05, 1.05]`.
+#[inline]
+pub(crate) fn tonal_delta_ev(
+    y: f32,
+    highlights: f32,
+    shadows: f32,
+    whites: f32,
+    blacks: f32,
+) -> f32 {
+    let ev = (y / CONTRAST_PIVOT).log2();
+    let w_shadows = 1.0 - smoothstep(-3.5, 0.5, ev);
+    let w_highlights = smoothstep(-0.5, 3.5, ev);
+    let w_blacks = 1.0 - smoothstep(-5.5, -1.0, ev);
+    let w_whites = smoothstep(1.0, 5.5, ev);
+    (shadows * w_shadows + highlights * w_highlights + blacks * w_blacks + whites * w_whites)
+        * 1.25
+}
+
 impl EditKernel {
     /// Build the kernel for one parameter set.
     pub fn new(params: &EditParams, reference_white: f32) -> Self {
         let p = params.sanitised();
+        let lp = p.look.profile();
         let c = p.contrast / 100.0;
-        let contrast_power = if c >= 0.0 { 1.0 + 0.6 * c } else { 1.0 / (1.0 - 0.6 * c) };
+        let base_contrast = if c >= 0.0 { 1.0 + 0.6 * c } else { 1.0 / (1.0 - 0.6 * c) };
+        let contrast_power = base_contrast * lp.contrast_scale;
+        let saturation = ((1.0 + p.saturation / 100.0) * lp.saturation_scale).max(0.0);
+        let highlights = (p.highlights / 100.0 + lp.highlights_bias).clamp(-1.05, 1.05);
+        let shadows = (p.shadows / 100.0 + lp.shadows_bias).clamp(-1.05, 1.05);
+        let whites = (p.whites / 100.0 + lp.whites_bias).clamp(-1.05, 1.05);
+        let blacks = (p.blacks / 100.0 + lp.blacks_bias).clamp(-1.05, 1.05);
+        let has_tonal = highlights != 0.0 || shadows != 0.0 || whites != 0.0 || blacks != 0.0;
+        let look_is_identity = lp.matrix == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let has_levels = !p.levels.is_identity();
+        let has_luma_curve = !p.curves.luma.is_identity();
+        let has_rgb_curves = p.curves.has_rgb_curves();
+        let curve_lut = p.curves.bake_packed_lut();
+        let has_hsl = !p.hsl.is_neutral();
+        let hsl_rows = p.hsl.to_uniform_rows();
         EditKernel {
             wb: wb_matrix_f32(p.temperature, p.tint),
+            look_matrix: Mat3f::from_rows(lp.matrix),
+            look_is_identity,
             gain: DisplayTransform { exposure_stops: p.exposure, reference_white, ..Default::default() }.gain(),
             contrast_power,
-            saturation: 1.0 + p.saturation / 100.0,
+            saturation,
+            highlights,
+            shadows,
+            whites,
+            blacks,
+            has_tonal,
+            levels: p.levels,
+            has_levels,
+            has_luma_curve,
+            has_rgb_curves,
+            curve_lut,
+            hsl_rows,
+            has_hsl,
             luma: acescg_luma(),
             // exposure/reference white are folded into `gain` above, so the shared tone
             // curve runs with unit gain and only contributes the ACES transform and clamp.
@@ -153,6 +262,53 @@ impl EditKernel {
             for c in p.iter_mut() {
                 *c *= self.gain;
             }
+            if self.has_tonal {
+                let y = l[0] * p[0] + l[1] * p[1] + l[2] * p[2];
+                if y > 1e-6 {
+                    let delta = tonal_delta_ev(
+                        y,
+                        self.highlights,
+                        self.shadows,
+                        self.whites,
+                        self.blacks,
+                    );
+                    let scale = delta.exp2();
+                    for c in p.iter_mut() {
+                        *c *= scale;
+                    }
+                }
+            }
+            if self.has_levels {
+                let y = l[0] * p[0] + l[1] * p[1] + l[2] * p[2];
+                if y > 1e-6 {
+                    let t = log_encode_tone(y);
+                    let t2 = self.levels.apply_tone(t);
+                    let scale = log_decode_tone(t2) / y;
+                    for c in p.iter_mut() {
+                        *c *= scale;
+                    }
+                }
+            }
+            if self.has_luma_curve {
+                let y = l[0] * p[0] + l[1] * p[1] + l[2] * p[2];
+                if y > 1e-6 {
+                    let t = log_encode_tone(y);
+                    let t2 = sample_curve_lut(&self.curve_lut, 0, t);
+                    let scale = log_decode_tone(t2) / y;
+                    for c in p.iter_mut() {
+                        *c *= scale;
+                    }
+                }
+            }
+            if self.has_rgb_curves {
+                for ch in 0..3 {
+                    if p[ch] > 1e-6 {
+                        let t = log_encode_tone(p[ch]);
+                        let t2 = sample_curve_lut(&self.curve_lut, ch + 1, t);
+                        p[ch] = log_decode_tone(t2);
+                    }
+                }
+            }
             if self.contrast_power != 1.0 {
                 let y = l[0] * p[0] + l[1] * p[1] + l[2] * p[2];
                 if y > 1e-6 {
@@ -163,25 +319,50 @@ impl EditKernel {
                     }
                 }
             }
+            if self.has_hsl {
+                p = apply_hsl_pixel(p, l, &self.hsl_rows);
+            }
             if self.saturation != 1.0 {
                 let y = l[0] * p[0] + l[1] * p[1] + l[2] * p[2];
                 for c in p.iter_mut() {
                     *c = y + (*c - y) * self.saturation;
                 }
             }
+            if !self.look_is_identity {
+                p = self.look_matrix.transform(p);
+            }
             px.copy_from_slice(&p);
         }
     }
 
-    /// Parts needed to run this kernel on the GPU (WB matrix rows, luma, gain, contrast, sat).
-    pub fn gpu_parts(&self) -> ([[f32; 3]; 3], [f32; 3], f32, f32, f32) {
-        (
-            self.wb.rows(),
-            self.luma,
-            self.gain,
-            self.contrast_power,
-            self.saturation,
-        )
+    /// Uniform values needed to run this kernel on the GPU.
+    pub fn gpu_parts(&self) -> GpuKernelParts {
+        GpuKernelParts {
+            wb: self.wb.rows(),
+            look_matrix: self.look_matrix.rows(),
+            luma: self.luma,
+            gain: self.gain,
+            contrast_power: self.contrast_power,
+            saturation: self.saturation,
+            highlights: self.highlights,
+            shadows: self.shadows,
+            whites: self.whites,
+            blacks: self.blacks,
+            levels: [
+                self.levels.black,
+                self.levels.gamma,
+                self.levels.white,
+                if self.has_levels { 1.0 } else { 0.0 },
+            ],
+            flags: [
+                if self.has_luma_curve { 1.0 } else { 0.0 },
+                if self.has_rgb_curves { 1.0 } else { 0.0 },
+                if self.has_hsl { 1.0 } else { 0.0 },
+                0.0,
+            ],
+            hsl: self.hsl_rows,
+            curve_lut: self.curve_lut,
+        }
     }
 }
 
@@ -279,6 +460,9 @@ pub fn render(src: &SceneImage<'_>, params: &EditParams, max_w: u32, max_h: u32,
         p.crop.h * src.height as f32,
     );
     let mut scene = resample_region(src.data, src.width, src.height, region, out_w, out_h);
+    if spatial::has_scene_spatial(&p) {
+        spatial::apply_scene_spatial(&mut scene, out_w, out_h, src.reference_white, &p);
+    }
     let kernel = EditKernel::new(&p, src.reference_white);
     {
         let rows: Vec<&mut [f32]> = scene.chunks_mut(out_w as usize * 3).collect();
@@ -286,6 +470,9 @@ pub fn render(src: &SceneImage<'_>, params: &EditParams, max_w: u32, max_h: u32,
             let mut scratch = Vec::with_capacity(row.len());
             kernel.process_row(row, &mut scratch);
         });
+    }
+    if spatial::has_display_sharpening(&p) {
+        spatial::apply_display_sharpening(&mut scene, out_w, out_h, &p);
     }
     encode_display_ap1(&scene, out_w, out_h, space)
 }
@@ -553,5 +740,96 @@ mod tests {
                 "patch {i}: expected ~{expected}, got {got}"
             );
         }
+    }
+
+    #[test]
+    fn tonal_controls_are_strictly_monotonic_at_all_extremes() {
+        use crate::params::Look;
+        let extremes = [-100.0f32, 0.0, 100.0];
+        for look in Look::ALL {
+            for &h in &extremes {
+                for &s in &extremes {
+                    for &w in &extremes {
+                        for &b in &extremes {
+                            let p = EditParams {
+                                look,
+                                highlights: h,
+                                shadows: s,
+                                whites: w,
+                                blacks: b,
+                                ..Default::default()
+                            };
+                            let k = EditKernel::new(&p, 1.0);
+                            let mut prev = -1.0f32;
+                            for step in -80..=80 {
+                                let ev = step as f32 * 0.1;
+                                let y = CONTRAST_PIVOT * ev.exp2();
+                                let mut px = [y, y, y];
+                                k.process_scene_row(&mut px);
+                                assert!(
+                                    px[1].is_finite() && px[1] > prev,
+                                    "non-monotonic at look={look:?} h={h} s={s} w={w} b={b} ev={ev}: {} <= {prev}",
+                                    px[1]
+                                );
+                                prev = px[1];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn highlights_and_shadows_target_their_zones_and_preserve_hue() {
+        // Recovering highlights reduces bright pixels much more than dark pixels.
+        let dark = flat(2, 2, [0.02, 0.02, 0.02]);
+        let bright = flat(2, 2, [1.5, 1.5, 1.5]);
+        let p_hi = EditParams { highlights: -80.0, ..Default::default() };
+        let mut d = dark.clone();
+        let mut b = bright.clone();
+        EditKernel::new(&p_hi, 1.0).process_scene_row(&mut d);
+        EditKernel::new(&p_hi, 1.0).process_scene_row(&mut b);
+        assert!(b[0] / bright[0] < 0.65, "bright should drop substantially: {}", b[0] / bright[0]);
+        assert!((d[0] / dark[0] - 1.0).abs() < 0.02, "dark should barely move: {}", d[0] / dark[0]);
+
+        // Lifting shadows boosts dark pixels much more than bright pixels.
+        let p_sh = EditParams { shadows: 80.0, ..Default::default() };
+        let mut d = dark.clone();
+        let mut b = bright.clone();
+        EditKernel::new(&p_sh, 1.0).process_scene_row(&mut d);
+        EditKernel::new(&p_sh, 1.0).process_scene_row(&mut b);
+        assert!(d[0] / dark[0] > 1.5, "dark should lift substantially: {}", d[0] / dark[0]);
+        assert!((b[0] / bright[0] - 1.0).abs() < 0.02, "bright should barely move: {}", b[0] / bright[0]);
+
+        // Hue ratio R:G:B stays identical under tonal adjustments.
+        let mut col = [0.6f32, 0.3, 0.15];
+        let p_both = EditParams { highlights: -60.0, shadows: 40.0, whites: -30.0, blacks: 20.0, ..Default::default() };
+        EditKernel::new(&p_both, 1.0).process_scene_row(&mut col);
+        assert!((col[0] / col[1] - 2.0).abs() < 1e-4, "R/G drifted: {:?}", col);
+        assert!((col[1] / col[2] - 2.0).abs() < 1e-4, "G/B drifted: {:?}", col);
+    }
+
+    #[test]
+    fn looks_keep_neutrals_neutral_and_differ_on_colour_patches() {
+        use crate::params::Look;
+        let grey = flat(2, 2, [0.18, 0.18, 0.18]);
+        let img_g = SceneImage { width: 2, height: 2, data: &grey, reference_white: 1.0 };
+        for look in Look::ALL {
+            let r = render(&img_g, &EditParams { look, ..Default::default() }, 2, 2, OutputSpace::Srgb);
+            let px = &r.rgba[..3];
+            assert!(
+                px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1,
+                "{look:?} broke neutral grey: {px:?}"
+            );
+        }
+
+        let colour = flat(2, 2, [0.45, 0.20, 0.08]);
+        let img_c = SceneImage { width: 2, height: 2, data: &colour, reference_white: 1.0 };
+        let neutral = render(&img_c, &EditParams { look: Look::Neutral, ..Default::default() }, 2, 2, OutputSpace::Srgb);
+        let vivid = render(&img_c, &EditParams { look: Look::Vivid, ..Default::default() }, 2, 2, OutputSpace::Srgb);
+        let portrait = render(&img_c, &EditParams { look: Look::Portrait, ..Default::default() }, 2, 2, OutputSpace::Srgb);
+        assert_ne!(&neutral.rgba[..3], &vivid.rgba[..3], "Vivid should visibly differ from Neutral");
+        assert_ne!(&neutral.rgba[..3], &portrait.rgba[..3], "Portrait should visibly differ from Neutral");
     }
 }

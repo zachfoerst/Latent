@@ -273,12 +273,15 @@ impl Default for RenderOptions {
     }
 }
 
-/// One-line description of a `latent-edit/v1` parameter set, for reports and the CLI.
+/// One-line description of a `latent-edit/v2` parameter set, for reports and the CLI.
 pub fn describe_params(p: &EditParams) -> String {
     if p.is_neutral() {
-        return "none (latent-edit/v1 identity)".to_string();
+        return "none (latent-edit/v2 identity)".to_string();
     }
     let mut parts: Vec<String> = Vec::new();
+    if p.look != latent_edit::Look::Neutral {
+        parts.push(format!("look {}", p.look.name()));
+    }
     if p.exposure != 0.0 {
         parts.push(format!("exposure {:+.2} stops", p.exposure));
     }
@@ -291,8 +294,44 @@ pub fn describe_params(p: &EditParams) -> String {
     if p.contrast != 0.0 {
         parts.push(format!("contrast {:+.1}", p.contrast));
     }
+    if p.highlights != 0.0 {
+        parts.push(format!("highlights {:+.1}", p.highlights));
+    }
+    if p.shadows != 0.0 {
+        parts.push(format!("shadows {:+.1}", p.shadows));
+    }
+    if p.whites != 0.0 {
+        parts.push(format!("whites {:+.1}", p.whites));
+    }
+    if p.blacks != 0.0 {
+        parts.push(format!("blacks {:+.1}", p.blacks));
+    }
+    if !p.levels.is_identity() {
+        parts.push(format!(
+            "levels ({:.2}/{:.2}/{:.2})",
+            p.levels.black, p.levels.gamma, p.levels.white
+        ));
+    }
+    if !p.curves.is_identity() {
+        parts.push("curves".to_string());
+    }
+    if !p.hsl.is_neutral() {
+        parts.push("hsl".to_string());
+    }
     if p.saturation != 0.0 {
         parts.push(format!("saturation {:+.1}", p.saturation));
+    }
+    if p.clarity != 0.0 {
+        parts.push(format!("clarity {:+.1}", p.clarity));
+    }
+    if p.sharpen_amount > 0.0 {
+        parts.push(format!(
+            "sharpen {:.0} (r={:.2}, t={:.0})",
+            p.sharpen_amount, p.sharpen_radius, p.sharpen_threshold
+        ));
+    }
+    if p.luma_nr > 0.0 || p.chroma_nr > 0.0 {
+        parts.push(format!("nr (luma {:.0}, chroma {:.0})", p.luma_nr, p.chroma_nr));
     }
     if !p.crop.is_full() {
         parts.push(format!(
@@ -300,7 +339,7 @@ pub fn describe_params(p: &EditParams) -> String {
             p.crop.x, p.crop.y, p.crop.w, p.crop.h
         ));
     }
-    format!("latent-edit/v1: {}", parts.join(", "))
+    format!("latent-edit/v2: {}", parts.join(", "))
 }
 
 /// The scene-linear working-space image plus the decode report, before any display
@@ -647,15 +686,75 @@ fn render_scene_on(
         }
         Some(buf)
     };
-    let scene: &[f32] = cropped.as_deref().unwrap_or(image.data());
     let (out_w, out_h) = if cropped.is_some() { (out_w, out_h) } else { (src_w, src_h) };
+    let spatial_buf: Option<Vec<f32>> = if latent_edit::spatial::has_scene_spatial(&params) && out_w > 0 && out_h > 0 {
+        let mut buf = match cropped {
+            Some(c) => c,
+            None => image.data().to_vec(),
+        };
+        latent_edit::spatial::apply_scene_spatial(&mut buf, out_w, out_h, reference_white, &params);
+        Some(buf)
+    } else {
+        cropped
+    };
+    let scene: &[f32] = spatial_buf.as_deref().unwrap_or(image.data());
     let kernel = EditKernel::new(&params, reference_white);
     let mut out = ImageRgb8::new(out_w, out_h);
     let tone_stats = if out_w == 0 || out_h == 0 {
         ToneStats::default()
+    } else if latent_edit::spatial::has_display_sharpening(&params) {
+        // Run EditKernel/GPU to display-linear AP1, apply sharpening in display space, then ICC-encode.
+        let mut disp = scene.to_vec();
+        let mut stats = ToneStats::default();
+        if let Some(renderer) = gpu {
+            let gp = kernel.gpu_parts();
+            let edits = latent_gpu::EditUniforms::from_parts(
+                gp.wb,
+                gp.look_matrix,
+                gp.luma,
+                gp.gain,
+                gp.contrast_power,
+                gp.saturation,
+                [gp.highlights, gp.shadows, gp.whites, gp.blacks],
+                gp.levels,
+                gp.flags,
+                gp.hsl,
+                gp.curve_lut,
+            );
+            renderer
+                .process_band_edited(&mut disp, &edits)
+                .map_err(Error::gpu)?;
+            DisplayTransform::clamp_display(&mut disp, &mut stats);
+        } else {
+            let mut scratch = Vec::with_capacity(out_w as usize * 3);
+            for row in disp.chunks_exact_mut(out_w as usize * 3) {
+                let s = kernel.process_row(row, &mut scratch);
+                stats.clipped_high += s.clipped_high;
+                stats.clipped_low += s.clipped_low;
+                stats.total_samples += s.total_samples;
+            }
+        }
+        latent_edit::spatial::apply_display_sharpening(&mut disp, out_w, out_h, &params);
+        latent_color::display::render_bands_with(
+            &disp, out_w, out_h, display, intent, precision, &mut out,
+            |_row| ToneStats::default(),
+        )?;
+        stats
     } else if let Some(renderer) = gpu {
-        let (wb, luma, gain, contrast_power, saturation) = kernel.gpu_parts();
-        let edits = latent_gpu::EditUniforms::from_parts(wb, luma, gain, contrast_power, saturation);
+        let gp = kernel.gpu_parts();
+        let edits = latent_gpu::EditUniforms::from_parts(
+            gp.wb,
+            gp.look_matrix,
+            gp.luma,
+            gp.gain,
+            gp.contrast_power,
+            gp.saturation,
+            [gp.highlights, gp.shadows, gp.whites, gp.blacks],
+            gp.levels,
+            gp.flags,
+            gp.hsl,
+            gp.curve_lut,
+        );
         latent_color::display::try_render_bands_with(
             scene, out_w, out_h, display, intent, precision, &mut out,
             |band| {

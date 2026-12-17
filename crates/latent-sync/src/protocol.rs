@@ -17,6 +17,7 @@ pub const MIN_PROTOCOL_VERSION: u32 = 1;
 /// did not advertise.
 pub const CAPABILITIES: &[&str] = &[
     "edit/latent-edit/v1",
+    "edit/latent-edit/v2",
     "preview/lsp1",
     "conflicts/v1",
     "preview-resume/v1",

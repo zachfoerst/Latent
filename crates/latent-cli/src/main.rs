@@ -80,8 +80,9 @@ METADATA & XMP COMMANDS
 
 EDIT COMMANDS
     edit <id|file> show          Print the stored edit state
-    edit <id|file> set           Apply --exposure/--temperature/--tint/--contrast/
-                                 --saturation/--crop and commit a new revision
+    edit <id|file> set           Apply --look/--exposure/--temperature/--tint/--contrast/
+                                 --highlights/--shadows/--whites/--blacks/--saturation/--crop
+                                 and commit a new revision
     edit <id|file> reset         Commit the identity state
     edit <id|file> undo|redo     Walk the persisted edit history
     edit <id|file> history       List committed revisions
@@ -327,15 +328,6 @@ impl Args {
         self.flag(&["sessions-root"])
             .map(PathBuf::from)
             .unwrap_or_else(default_sessions_root)
-    }
-
-    fn f32_flag(&self, names: &[&str], default: f32) -> Result<f32, String> {
-        match self.flag(names) {
-            Some(v) => v
-                .parse::<f32>()
-                .map_err(|_| format!("{} expects a number, got {v:?}", names[0])),
-            None => Ok(default),
-        }
     }
 
     fn usize_flag(&self, names: &[&str], default: usize) -> Result<usize, String> {
@@ -1017,15 +1009,149 @@ fn resolve_photo(
 fn print_edit_state(id: &str, state: &latent_app::EditParams) {
     println!("photo {id}: {}", state.to_json());
     println!(
-        "  exposure {:+.3} stops | temperature {:+.3} | tint {:+.3} | contrast {:+.3} | saturation {:+.3}",
-        state.exposure, state.temperature, state.tint, state.contrast, state.saturation
+        "  look {} | exposure {:+.3} stops | temperature {:+.3} | tint {:+.3}",
+        state.look.name(), state.exposure, state.temperature, state.tint
     );
+    println!(
+        "  contrast {:+.3} | highlights {:+.3} | shadows {:+.3} | whites {:+.3} | blacks {:+.3} | saturation {:+.3}",
+        state.contrast, state.highlights, state.shadows, state.whites, state.blacks, state.saturation
+    );
+    if !state.levels.is_identity()
+        || !state.curves.is_identity()
+        || !state.hsl.is_neutral()
+        || state.clarity != 0.0
+        || state.sharpen_amount > 0.0
+        || state.luma_nr > 0.0
+        || state.chroma_nr > 0.0
+    {
+        println!(
+            "  clarity {:+.1} | sharpen {:.1} (r={:.2}, t={:.1}) | nr luma {:.1} chroma {:.1} | levels {:.2}/{:.2}/{:.2}",
+            state.clarity, state.sharpen_amount, state.sharpen_radius, state.sharpen_threshold,
+            state.luma_nr, state.chroma_nr, state.levels.black, state.levels.gamma, state.levels.white
+        );
+    }
     if !state.crop.is_full() {
         println!(
             "  crop x={:.4} y={:.4} w={:.4} h={:.4}",
             state.crop.x, state.crop.y, state.crop.w, state.crop.h
         );
     }
+}
+
+fn parse_curve_flag(spec: &str) -> Result<latent_app::CurveChannel, String> {
+    let mut pts = Vec::new();
+    for pair in spec.split(',') {
+        let (xs, ys) = pair
+            .split_once(':')
+            .ok_or("curve expects x:y,x:y,... in 0..1 (e.g. 0:0,0.25:0.18,0.75:0.84,1:1)")?;
+        let x: f32 = xs.trim().parse().map_err(|_| "curve x must be a number in 0..1")?;
+        let y: f32 = ys.trim().parse().map_err(|_| "curve y must be a number in 0..1")?;
+        pts.push([x, y]);
+    }
+    Ok(latent_app::CurveChannel::from_points(&pts))
+}
+
+fn apply_edit_flags(args: &Args, state: &mut latent_app::EditParams) -> Result<(), String> {
+    if let Some(v) = args.flag(&["look"]) {
+        state.look = latent_app::Look::parse(&v)
+            .ok_or("--look expects neutral, standard, portrait, or vivid")?;
+    }
+    if let Some(v) = args.flag(&["exposure"]) {
+        state.exposure = v.parse().map_err(|_| "--exposure expects a number")?;
+    }
+    if let Some(v) = args.flag(&["temperature"]) {
+        state.temperature = v.parse().map_err(|_| "--temperature expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["tint"]) {
+        state.tint = v.parse().map_err(|_| "--tint expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["contrast"]) {
+        state.contrast = v.parse().map_err(|_| "--contrast expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["highlights"]) {
+        state.highlights = v.parse().map_err(|_| "--highlights expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["shadows"]) {
+        state.shadows = v.parse().map_err(|_| "--shadows expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["whites"]) {
+        state.whites = v.parse().map_err(|_| "--whites expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["blacks"]) {
+        state.blacks = v.parse().map_err(|_| "--blacks expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["saturation"]) {
+        state.saturation = v.parse().map_err(|_| "--saturation expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["clarity"]) {
+        state.clarity = v.parse().map_err(|_| "--clarity expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["sharpen"]) {
+        state.sharpen_amount = v.parse().map_err(|_| "--sharpen expects 0..150")?;
+    }
+    if let Some(v) = args.flag(&["sharpen-radius"]) {
+        state.sharpen_radius = v.parse().map_err(|_| "--sharpen-radius expects 0.5..3.0")?;
+    }
+    if let Some(v) = args.flag(&["sharpen-threshold"]) {
+        state.sharpen_threshold = v.parse().map_err(|_| "--sharpen-threshold expects 0..50")?;
+    }
+    if let Some(v) = args.flag(&["luma-nr"]) {
+        state.luma_nr = v.parse().map_err(|_| "--luma-nr expects 0..100")?;
+    }
+    if let Some(v) = args.flag(&["chroma-nr"]) {
+        state.chroma_nr = v.parse().map_err(|_| "--chroma-nr expects 0..100")?;
+    }
+    if let Some(v) = args.flag(&["levels"]) {
+        let n: Vec<f32> = v
+            .split(',')
+            .map(|p| p.trim().parse::<f32>().map_err(|_| "--levels expects black,gamma,white"))
+            .collect::<Result<_, _>>()?;
+        if n.len() != 3 {
+            return Err("--levels expects black,gamma,white (e.g. 0.04,1.15,0.96)".into());
+        }
+        state.levels = latent_app::Levels { black: n[0], gamma: n[1], white: n[2] };
+    }
+    if let Some(v) = args.flag(&["curve-luma"]) {
+        state.curves.luma = parse_curve_flag(&v)?;
+    }
+    if let Some(v) = args.flag(&["curve-r"]) {
+        state.curves.red = parse_curve_flag(&v)?;
+    }
+    if let Some(v) = args.flag(&["curve-g"]) {
+        state.curves.green = parse_curve_flag(&v)?;
+    }
+    if let Some(v) = args.flag(&["curve-b"]) {
+        state.curves.blue = parse_curve_flag(&v)?;
+    }
+    if let Some(v) = args.flag(&["hsl"]) {
+        let (color_name, vals) = v
+            .split_once(':')
+            .ok_or("--hsl expects <color>:<h>,<s_val>,<l_val> (e.g. red:10,-20,5)")?;
+        let color = latent_app::HslColor::parse(color_name)
+            .ok_or("unknown HSL colour (use red, orange, yellow, green, aqua, blue, purple, magenta)")?;
+        let n: Vec<f32> = vals
+            .split(',')
+            .map(|p| p.trim().parse::<f32>().map_err(|_| "--hsl expects h,s,l numbers in -100..100"))
+            .collect::<Result<_, _>>()?;
+        if n.len() != 3 {
+            return Err("--hsl expects <color>:h,s,l".into());
+        }
+        *state.hsl.band_mut(color) = latent_app::HslBand { hue: n[0], saturation: n[1], luminance: n[2] };
+    }
+    if let Some(c) = args.flag(&["crop"]) {
+        let n: Vec<f32> = c
+            .split(',')
+            .map(|p| p.parse::<f32>().map_err(|_| "--crop expects x,y,w,h"))
+            .collect::<Result<_, _>>()?;
+        if n.len() != 4 {
+            return Err("--crop expects x,y,w,h".into());
+        }
+        state.crop = latent_app::Crop { x: n[0], y: n[1], w: n[2], h: n[3] };
+    }
+    if args.boolean(&["no-crop"]) {
+        state.crop = latent_app::Crop::default();
+    }
+    Ok(())
 }
 
 fn cmd_edit(args: &Args) -> Result<(), String> {
@@ -1051,34 +1177,7 @@ fn cmd_edit(args: &Args) -> Result<(), String> {
         "set" => {
             let base = library.edit(&id).map_err(|e| e.to_string())?;
             let mut state = base;
-            if let Some(v) = args.flag(&["exposure"]) {
-                state.exposure = v.parse().map_err(|_| "--exposure expects a number")?;
-            }
-            if let Some(v) = args.flag(&["temperature"]) {
-                state.temperature = v.parse().map_err(|_| "--temperature expects -100..100")?;
-            }
-            if let Some(v) = args.flag(&["tint"]) {
-                state.tint = v.parse().map_err(|_| "--tint expects -100..100")?;
-            }
-            if let Some(v) = args.flag(&["contrast"]) {
-                state.contrast = v.parse().map_err(|_| "--contrast expects -100..100")?;
-            }
-            if let Some(v) = args.flag(&["saturation"]) {
-                state.saturation = v.parse().map_err(|_| "--saturation expects -100..100")?;
-            }
-            if let Some(c) = args.flag(&["crop"]) {
-                let n: Vec<f32> = c
-                    .split(',')
-                    .map(|p| p.parse::<f32>().map_err(|_| "--crop expects x,y,w,h"))
-                    .collect::<Result<_, _>>()?;
-                if n.len() != 4 {
-                    return Err("--crop expects x,y,w,h".into());
-                }
-                state.crop = latent_app::Crop { x: n[0], y: n[1], w: n[2], h: n[3] };
-            }
-            if args.boolean(&["no-crop"]) {
-                state.crop = latent_app::Crop::default();
-            }
+            apply_edit_flags(args, &mut state)?;
             let revision = library.set_edit_from(&id, Some(&base), &state).map_err(|e| e.to_string())?;
             println!("committed revision {revision}");
             print_edit_state(&id.to_hex(), &library.edit(&id).map_err(|e| e.to_string())?);
@@ -1932,28 +2031,36 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
 /// Edit overrides from the command line, or `None` when none were given (meaning "use the
 /// photo's stored edits").
 fn edit_overrides(args: &Args) -> Result<Option<latent_app::EditParams>, String> {
-    let names = ["exposure", "temperature", "tint", "contrast", "saturation", "crop"];
+    let names = [
+        "look",
+        "exposure",
+        "temperature",
+        "tint",
+        "contrast",
+        "highlights",
+        "shadows",
+        "whites",
+        "blacks",
+        "levels",
+        "curve-luma",
+        "curve-r",
+        "curve-g",
+        "curve-b",
+        "hsl",
+        "saturation",
+        "clarity",
+        "sharpen",
+        "sharpen-radius",
+        "sharpen-threshold",
+        "luma-nr",
+        "chroma-nr",
+        "crop",
+    ];
     if !names.iter().any(|n| args.flag(&[n]).is_some()) {
         return Ok(None);
     }
     let mut e = latent_app::EditParams::default();
-    e.exposure = args.f32_flag(&["exposure"], 0.0)?;
-    e.temperature = args.f32_flag(&["temperature"], 0.0)?;
-    e.tint = args.f32_flag(&["tint"], 0.0)?;
-    e.contrast = args.f32_flag(&["contrast"], 0.0)?;
-    e.saturation = args.f32_flag(&["saturation"], 0.0)?;
-    if let Some(c) = args.flag(&["crop"]) {
-        let parts: Vec<&str> = c.split(',').collect();
-        if parts.len() != 4 {
-            return Err("--crop expects x,y,width,height as fractions, e.g. 0.1,0.1,0.8,0.8".into());
-        }
-        let nums: Result<Vec<f32>, String> = parts
-            .iter()
-            .map(|p| p.parse::<f32>().map_err(|_| format!("--crop part {p:?} is not a number")))
-            .collect();
-        let n = nums?;
-        e.crop = latent_app::Crop { x: n[0], y: n[1], w: n[2], h: n[3] };
-    }
+    apply_edit_flags(args, &mut e)?;
     Ok(Some(e.sanitised()))
 }
 

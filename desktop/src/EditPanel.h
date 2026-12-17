@@ -1,23 +1,58 @@
-// The adjustment panel: exposure, white balance, contrast, saturation, crop controls.
+// The adjustment panel: looks, exposure, white balance, tonal controls, levels,
+// tone curves, 8-band HSL, clarity, sharpening, noise reduction, and crop controls.
 //
 // The panel holds no imaging logic. It edits a plain LatentEditState and tells the window
 // when it changed, distinguishing a drag (preview only, nothing written) from a release
-// (commit a revision to the shared edit store). That distinction is what keeps a slider drag from writing a
-// history row per tick while still persisting the result (spec section 2).
+// (commit a revision to the shared edit store).
 
 #pragma once
 
 #include <latent.h>
 
+#include <QPointF>
+#include <QVector>
 #include <QWidget>
 
+#include <array>
 #include <cmath>
 
-class QSlider;
+class QComboBox;
 class QLabel;
 class QPushButton;
+class QSlider;
+class QTabWidget;
 
 namespace latent {
+
+/// Interactive 0..1 tone curve editor widget (click to add, drag to move, double-click to remove).
+class ToneCurveWidget : public QWidget {
+    Q_OBJECT
+public:
+    explicit ToneCurveWidget(QWidget *parent = nullptr);
+
+    void setPoints(const QVector<QPointF> &pts);
+    QVector<QPointF> points() const { return m_points; }
+    void setCurveColor(const QColor &color);
+
+signals:
+    void curveChanged(bool committed);
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
+
+private:
+    QPointF fromWidget(const QPointF &p) const;
+    QPointF toWidget(const QPointF &pt) const;
+    int hitTest(const QPointF &pos) const;
+
+    QVector<QPointF> m_points;
+    QColor m_color;
+    int m_dragIndex = -1;
+};
 
 class EditPanel : public QWidget {
     Q_OBJECT
@@ -53,11 +88,11 @@ signals:
 private:
     void emitChanged(bool committed);
     void refreshLabels();
+    void loadSelectedHslBand();
+    void loadSelectedCurveChannel();
     int sliderFor(float value) const;
     float valueOf(const QSlider *s) const;
 
-    /// Crop rectangle, owned here so the panel can report a complete state. The window
-    /// writes it when a drag on the image commits a crop.
     struct CropFields {
         float x = 0.0f;
         float y = 0.0f;
@@ -68,16 +103,70 @@ private:
     CropFields m_crop;
     bool m_cropEnabled = false;
 
+    // Working copies of 8-band HSL and 4 curve channels (Luma, R, G, B).
+    std::array<float, 8> m_hslHue{};
+    std::array<float, 8> m_hslSat{};
+    std::array<float, 8> m_hslLum{};
+    std::array<QVector<QPointF>, 4> m_curves;
+
+    QTabWidget *m_tabs = nullptr;
+
+    // Basic tab
+    QComboBox *m_look = nullptr;
     QSlider *m_exposure = nullptr;
     QSlider *m_temperature = nullptr;
     QSlider *m_tint = nullptr;
     QSlider *m_contrast = nullptr;
+    QSlider *m_highlights = nullptr;
+    QSlider *m_shadows = nullptr;
+    QSlider *m_whites = nullptr;
+    QSlider *m_blacks = nullptr;
     QSlider *m_saturation = nullptr;
     QLabel *m_exposureLabel = nullptr;
     QLabel *m_temperatureLabel = nullptr;
     QLabel *m_tintLabel = nullptr;
     QLabel *m_contrastLabel = nullptr;
+    QLabel *m_highlightsLabel = nullptr;
+    QLabel *m_shadowsLabel = nullptr;
+    QLabel *m_whitesLabel = nullptr;
+    QLabel *m_blacksLabel = nullptr;
     QLabel *m_saturationLabel = nullptr;
+
+    // Tone tab (Levels + Curves)
+    QSlider *m_levelsBlack = nullptr;
+    QSlider *m_levelsGamma = nullptr;
+    QSlider *m_levelsWhite = nullptr;
+    QLabel *m_levelsBlackLabel = nullptr;
+    QLabel *m_levelsGammaLabel = nullptr;
+    QLabel *m_levelsWhiteLabel = nullptr;
+    QComboBox *m_curveChannel = nullptr;
+    ToneCurveWidget *m_curveWidget = nullptr;
+
+    // Color tab (8-band HSL)
+    QComboBox *m_hslBand = nullptr;
+    QSlider *m_hslHueSlider = nullptr;
+    QSlider *m_hslSatSlider = nullptr;
+    QSlider *m_hslLumSlider = nullptr;
+    QLabel *m_hslHueLabel = nullptr;
+    QLabel *m_hslSatLabel = nullptr;
+    QLabel *m_hslLumLabel = nullptr;
+    QPushButton *m_hslResetBand = nullptr;
+
+    // Detail tab (Clarity, Sharpening, NR)
+    QSlider *m_clarity = nullptr;
+    QSlider *m_sharpenAmount = nullptr;
+    QSlider *m_sharpenRadius = nullptr;
+    QSlider *m_sharpenThreshold = nullptr;
+    QSlider *m_lumaNr = nullptr;
+    QSlider *m_chromaNr = nullptr;
+    QLabel *m_clarityLabel = nullptr;
+    QLabel *m_sharpenAmountLabel = nullptr;
+    QLabel *m_sharpenRadiusLabel = nullptr;
+    QLabel *m_sharpenThresholdLabel = nullptr;
+    QLabel *m_lumaNrLabel = nullptr;
+    QLabel *m_chromaNrLabel = nullptr;
+
+    // Footer
     QLabel *m_cropLabel = nullptr;
     QLabel *m_wbNote = nullptr;
     QLabel *m_syncLabel = nullptr;

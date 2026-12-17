@@ -6,7 +6,13 @@ struct EditorView: View {
     let core: Core
 
     enum Tool: String, CaseIterable, Identifiable {
-        case light = "Light", color = "Color", crop = "Crop", cull = "Cull"
+        case light = "Light", color = "Color", detail = "Detail", crop = "Crop", cull = "Cull"
+        var id: String { rawValue }
+    }
+
+    enum HslBandPicker: String, CaseIterable, Identifiable {
+        case red = "Red", orange = "Orange", yellow = "Yellow", green = "Green"
+        case aqua = "Aqua", blue = "Blue", purple = "Purple", magenta = "Magenta"
         var id: String { rawValue }
     }
 
@@ -15,6 +21,7 @@ struct EditorView: View {
     @State private var committed: EditParams
     @State private var history: HistoryState = .empty
     @State private var tool: Tool = .light
+    @State private var hslBand: HslBandPicker = .red
     @State private var showBefore = false
     @State private var splitView = false
     @State private var splitRatio: CGFloat = 0.5
@@ -290,24 +297,92 @@ struct EditorView: View {
 
             switch tool {
             case .light:
-                ParamSlider(label: "Exposure", value: $params.exposure, range: -5...5, valueText: String(format: "%+.2f EV", params.exposure), step: 0.01,
-                            onChange: requestRender, onCommit: commit)
-                ParamSlider(label: "Contrast", value: $params.contrast, range: -100...100, valueText: String(format: "%+.0f", params.contrast), step: 1,
-                            onChange: requestRender, onCommit: commit)
-            case .color:
-                ParamSlider(label: "Temperature", value: $params.temperature, range: -100...100, valueText: temperatureFormattedValue, step: 1,
-                            onChange: requestRender, onCommit: commit)
-                if let asShot = meta?.as_shot_kelvin, asShot > 0 {
-                    HStack {
-                        Text("As shot ≈ \(Int((asShot / 10.0).rounded()) * 10) K · stored as relative mireds")
-                            .font(.caption2).foregroundStyle(.secondary)
-                        Spacer()
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ParamSlider(label: "Exposure", value: $params.exposure, range: -5...5, valueText: String(format: "%+.2f EV", params.exposure), step: 0.01,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Contrast", value: $params.contrast, range: -100...100, valueText: String(format: "%+.0f", params.contrast), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Highlights", value: $params.highlights, range: -100...100, valueText: String(format: "%+.0f", params.highlights), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Shadows", value: $params.shadows, range: -100...100, valueText: String(format: "%+.0f", params.shadows), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Whites", value: $params.whites, range: -100...100, valueText: String(format: "%+.0f", params.whites), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Blacks", value: $params.blacks, range: -100...100, valueText: String(format: "%+.0f", params.blacks), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        Divider()
+                        ParamSlider(label: "Levels Black", value: $params.levels.black, range: 0...0.95, valueText: String(format: "%.0f%%", params.levels.black * 100), step: 0.01,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Levels Gamma", value: $params.levels.gamma, range: 0.2...3.0, valueText: String(format: "%.2f", params.levels.gamma), step: 0.01,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Levels White", value: $params.levels.white, range: 0.05...1.0, valueText: String(format: "%.0f%%", params.levels.white * 100), step: 0.01,
+                                    onChange: requestRender, onCommit: commit)
                     }
                 }
-                ParamSlider(label: "Tint", value: $params.tint, range: -100...100, valueText: String(format: "%+.0f", params.tint), step: 1,
-                            onChange: requestRender, onCommit: commit)
-                ParamSlider(label: "Saturation", value: $params.saturation, range: -100...100, valueText: String(format: "%+.0f", params.saturation), step: 1,
-                            onChange: requestRender, onCommit: commit)
+                .frame(maxHeight: 210)
+            case .color:
+                ScrollView {
+                    VStack(spacing: 8) {
+                        HStack {
+                            Text("Look").font(.subheadline)
+                            Spacer()
+                            Picker("Look", selection: $params.look) {
+                                ForEach(EditLook.allCases) { Text($0.label).tag($0) }
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: 260)
+                            .onChange(of: params.look) { _, _ in commit() }
+                        }
+                        ParamSlider(label: "Temperature", value: $params.temperature, range: -100...100, valueText: temperatureFormattedValue, step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        if let asShot = meta?.as_shot_kelvin, asShot > 0 {
+                            HStack {
+                                Text("As shot ≈ \(Int((asShot / 10.0).rounded()) * 10) K · stored as relative mireds")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                        }
+                        ParamSlider(label: "Tint", value: $params.tint, range: -100...100, valueText: String(format: "%+.0f", params.tint), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Saturation", value: $params.saturation, range: -100...100, valueText: String(format: "%+.0f", params.saturation), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        Divider()
+                        HStack {
+                            Text("HSL Band").font(.subheadline)
+                            Spacer()
+                            Picker("HSL Band", selection: $hslBand) {
+                                ForEach(HslBandPicker.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                        ParamSlider(label: "Hue", value: hslBinding(\.hue), range: -100...100, valueText: String(format: "%+.0f", currentHslBand.hue), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Band Sat", value: hslBinding(\.saturation), range: -100...100, valueText: String(format: "%+.0f", currentHslBand.saturation), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Band Lum", value: hslBinding(\.luminance), range: -100...100, valueText: String(format: "%+.0f", currentHslBand.luminance), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                    }
+                }
+                .frame(maxHeight: 210)
+            case .detail:
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ParamSlider(label: "Clarity", value: $params.clarity, range: -100...100, valueText: String(format: "%+.0f", params.clarity), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Sharpen", value: $params.sharpen_amount, range: 0...150, valueText: String(format: "%.0f", params.sharpen_amount), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Radius", value: $params.sharpen_radius, range: 0.5...3.0, valueText: String(format: "%.1f px", params.sharpen_radius), step: 0.1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Threshold", value: $params.sharpen_threshold, range: 0...50, valueText: String(format: "%.0f", params.sharpen_threshold), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Luma NR", value: $params.luma_nr, range: 0...100, valueText: String(format: "%.0f", params.luma_nr), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Chroma NR", value: $params.chroma_nr, range: 0...100, valueText: String(format: "%.0f", params.chroma_nr), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                    }
+                }
+                .frame(maxHeight: 210)
             case .crop:
                 CropControls(crop: $params.crop, sourceAspect: Double(liveAsset.source_width) / Double(max(liveAsset.source_height, 1)),
                              onCommit: commit)
@@ -324,6 +399,37 @@ struct EditorView: View {
         .padding(.horizontal, 16).padding(.bottom, 12).padding(.top, 4)
         .background(Color(white: 0.08))
         .environment(\.colorScheme, .dark)
+    }
+
+    private var currentHslBand: EditParams.HslBand {
+        switch hslBand {
+        case .red: return params.hsl.red
+        case .orange: return params.hsl.orange
+        case .yellow: return params.hsl.yellow
+        case .green: return params.hsl.green
+        case .aqua: return params.hsl.aqua
+        case .blue: return params.hsl.blue
+        case .purple: return params.hsl.purple
+        case .magenta: return params.hsl.magenta
+        }
+    }
+
+    private func hslBinding(_ kp: WritableKeyPath<EditParams.HslBand, Double>) -> Binding<Double> {
+        Binding(
+            get: { currentHslBand[keyPath: kp] },
+            set: { newValue in
+                switch hslBand {
+                case .red: params.hsl.red[keyPath: kp] = newValue
+                case .orange: params.hsl.orange[keyPath: kp] = newValue
+                case .yellow: params.hsl.yellow[keyPath: kp] = newValue
+                case .green: params.hsl.green[keyPath: kp] = newValue
+                case .aqua: params.hsl.aqua[keyPath: kp] = newValue
+                case .blue: params.hsl.blue[keyPath: kp] = newValue
+                case .purple: params.hsl.purple[keyPath: kp] = newValue
+                case .magenta: params.hsl.magenta[keyPath: kp] = newValue
+                }
+            }
+        )
     }
 
     private func refreshHistory() {

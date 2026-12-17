@@ -227,6 +227,18 @@ priority cameras against real files: Panasonic Lumix S9 and S1R II (RW2), Canon 
 Spec §5. Neutral/Standard/Portrait/Vivid looks, highlight/shadow controls, curves, HSL, levels,
 clarity, sharpening, noise reduction.
 
+- **Done:** `latent-edit/v2` (backward-compatible `v1` reader) implements the full P4-2 toolset
+  across CPU `EditKernel`, fused Metal/wgpu WGSL compute shader (parity ≤1 8-bit level),
+  Little CMS desktop export (`latent-render`, consistency ≤1 8-bit level), `latent-sync`
+  capabilities, `latent-cli`, `latent-syncd`, desktop C ABI v8 + tabbed Qt `EditPanel` (Basic,
+  Tone with interactive curve canvas + Levels, 8-band HSL, Detail), and iOS SwiftUI `EditorView`:
+  - Built-in `Look` (`Neutral`, `Standard`, `Portrait`, `Vivid`, neutral-preserving AP1 grade matrices)
+  - Scene-linear `Highlights`, `Shadows`, `Whites`, `Blacks` (guaranteed strictly monotonic, hue-preserving)
+  - `Levels` (`black`, `gamma`, `white`) in perceptual log-tone space
+  - `ToneCurve` (Luma + R/G/B Fritsch-Carlson monotone cubic splines baked to 256-entry LUTs)
+  - 8-band `HSL` (`Red..Magenta`, raised-cosine partition of unity, Rodrigues chroma rotation, chroma-gated neutral protection)
+  - Spatial filters (`crates/latent-edit/src/spatial.rs`): opponent-chroma NR, edge-preserving bilateral luma NR, midtone log-luma `Clarity`, and display-linear thresholded luminance `Sharpening`.
+
 ### P4-3 Optics
 Spec §8. Lens profiles, distortion, vignetting, chromatic aberration.
 

@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* ABI version. Must match LATENT_ABI_VERSION checked by the shell at startup. */
-#define LATENT_ABI_VERSION 7
+#define LATENT_ABI_VERSION 8
 
 /* Status codes. */
 #define LATENT_OK 0
@@ -235,16 +235,47 @@ typedef struct LatentPhotoFilter {
     const char *search_text;
 } LatentPhotoFilter;
 
-/* latent-edit/v1 units (ABI 2 and later): exposure in stops -5..+5; temperature, tint,
- * contrast and saturation -100..+100 (temperature = mireds relative to the as-shot balance,
- * + warmer; tint + more magenta; saturation -100 = monochrome). Crop in fractions of the
- * oriented frame; crop_enabled = 0 means the full frame. */
+/* latent-edit/v2 units (ABI 8): look index (0=neutral, 1=standard, 2=portrait, 3=vivid);
+ * exposure in stops -5..+5; temperature, tint, contrast, highlights, shadows, whites,
+ * blacks, saturation and clarity -100..+100; levels (black 0..0.98, gamma 0.1..5.0,
+ * white 0.02..1.0); sharpening (amount 0..150, radius 0.5..3.0, threshold 0..50);
+ * noise reduction (luma/chroma 0..100); 8-band HSL (R,O,Y,G,A,B,P,M); luma/RGB curves
+ * (up to 16 [x,y] knots in 0..1). Zero-initialised structs represent exact identity. */
 typedef struct LatentEditState {
+    int32_t look;
     float exposure_stops;
     float temperature;
     float tint;
     float contrast;
+    float highlights;
+    float shadows;
+    float whites;
+    float blacks;
     float saturation;
+    float levels_black;
+    float levels_gamma;
+    float levels_white;
+    float clarity;
+    float sharpen_amount;
+    float sharpen_radius;
+    float sharpen_threshold;
+    float luma_nr;
+    float chroma_nr;
+    float hsl_hue[8];
+    float hsl_sat[8];
+    float hsl_lum[8];
+    int32_t curve_luma_len;
+    float curve_luma_x[16];
+    float curve_luma_y[16];
+    int32_t curve_red_len;
+    float curve_red_x[16];
+    float curve_red_y[16];
+    int32_t curve_green_len;
+    float curve_green_x[16];
+    float curve_green_y[16];
+    int32_t curve_blue_len;
+    float curve_blue_x[16];
+    float curve_blue_y[16];
     float crop_x;
     float crop_y;
     float crop_width;

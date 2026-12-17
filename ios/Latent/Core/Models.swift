@@ -93,34 +93,108 @@ enum PickFlag: Int, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// `latent-edit/v1`. Field meanings, ranges and units are defined once, in
+/// Built-in photographic look (`latent-edit/v2`, matches `latent_edit::Look`).
+enum EditLook: String, Codable, CaseIterable, Identifiable, Sendable {
+    case neutral
+    case standard
+    case portrait
+    case vivid
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .neutral: return "Neutral"
+        case .standard: return "Standard"
+        case .portrait: return "Portrait"
+        case .vivid: return "Vivid"
+        }
+    }
+}
+
+/// `latent-edit/v2`. Field meanings, ranges and units are defined once, in
 /// crates/latent-edit/src/params.rs; the core clamps and quantises whatever we send.
 struct EditParams: Codable, Equatable, Sendable {
     struct Crop: Codable, Equatable, Sendable {
         var x: Double = 0, y: Double = 0, w: Double = 1, h: Double = 1
         var isFull: Bool { x == 0 && y == 0 && w == 1 && h == 1 }
     }
-    var schema = "latent-edit/v1"
+    struct Levels: Codable, Equatable, Sendable {
+        var black: Double = 0
+        var gamma: Double = 1
+        var white: Double = 1
+    }
+    struct ToneCurve: Codable, Equatable, Sendable {
+        static let linear: [[Double]] = [[0, 0], [1, 1]]
+        var luma: [[Double]] = linear
+        var red: [[Double]] = linear
+        var green: [[Double]] = linear
+        var blue: [[Double]] = linear
+    }
+    struct HslBand: Codable, Equatable, Sendable {
+        var hue: Double = 0
+        var saturation: Double = 0
+        var luminance: Double = 0
+    }
+    struct HslAdjustments: Codable, Equatable, Sendable {
+        var red = HslBand()
+        var orange = HslBand()
+        var yellow = HslBand()
+        var green = HslBand()
+        var aqua = HslBand()
+        var blue = HslBand()
+        var purple = HslBand()
+        var magenta = HslBand()
+    }
+    var schema = "latent-edit/v2"
+    var look: EditLook = .neutral
     var exposure: Double = 0
     var temperature: Double = 0
     var tint: Double = 0
     var contrast: Double = 0
+    var highlights: Double = 0
+    var shadows: Double = 0
+    var whites: Double = 0
+    var blacks: Double = 0
+    var levels = Levels()
+    var curves = ToneCurve()
+    var hsl = HslAdjustments()
     var saturation: Double = 0
+    var clarity: Double = 0
+    var sharpen_amount: Double = 0
+    var sharpen_radius: Double = 1
+    var sharpen_threshold: Double = 0
+    var luma_nr: Double = 0
+    var chroma_nr: Double = 0
     var crop = Crop()
 
     static let neutral = EditParams()
 
     init() {}
 
-    /// Missing keys take their neutral defaults (the core does the same in Rust).
+    /// Missing keys take their neutral defaults (v1 and early v2 documents decode cleanly).
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        schema = try c.decodeIfPresent(String.self, forKey: .schema) ?? "latent-edit/v1"
+        schema = try c.decodeIfPresent(String.self, forKey: .schema) ?? "latent-edit/v2"
+        look = try c.decodeIfPresent(EditLook.self, forKey: .look) ?? .neutral
         exposure = try c.decodeIfPresent(Double.self, forKey: .exposure) ?? 0
         temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? 0
         tint = try c.decodeIfPresent(Double.self, forKey: .tint) ?? 0
         contrast = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? 0
+        highlights = try c.decodeIfPresent(Double.self, forKey: .highlights) ?? 0
+        shadows = try c.decodeIfPresent(Double.self, forKey: .shadows) ?? 0
+        whites = try c.decodeIfPresent(Double.self, forKey: .whites) ?? 0
+        blacks = try c.decodeIfPresent(Double.self, forKey: .blacks) ?? 0
+        levels = try c.decodeIfPresent(Levels.self, forKey: .levels) ?? Levels()
+        curves = try c.decodeIfPresent(ToneCurve.self, forKey: .curves) ?? ToneCurve()
+        hsl = try c.decodeIfPresent(HslAdjustments.self, forKey: .hsl) ?? HslAdjustments()
         saturation = try c.decodeIfPresent(Double.self, forKey: .saturation) ?? 0
+        clarity = try c.decodeIfPresent(Double.self, forKey: .clarity) ?? 0
+        sharpen_amount = try c.decodeIfPresent(Double.self, forKey: .sharpen_amount) ?? 0
+        sharpen_radius = try c.decodeIfPresent(Double.self, forKey: .sharpen_radius) ?? 1
+        sharpen_threshold = try c.decodeIfPresent(Double.self, forKey: .sharpen_threshold) ?? 0
+        luma_nr = try c.decodeIfPresent(Double.self, forKey: .luma_nr) ?? 0
+        chroma_nr = try c.decodeIfPresent(Double.self, forKey: .chroma_nr) ?? 0
         crop = try c.decodeIfPresent(Crop.self, forKey: .crop) ?? Crop()
     }
 

@@ -43,7 +43,7 @@ use latent_core::PhotoId;
 
 /// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
 /// against a core whose version does not match.
-pub const ABI_VERSION: i32 = 7;
+pub const ABI_VERSION: i32 = 8;
 
 /// Success.
 pub const LATENT_OK: i32 = 0;
@@ -2909,13 +2909,14 @@ pub unsafe extern "C" fn latent_library_refresh_availability(
 // Edits
 // ---------------------------------------------------------------------------
 
-/// An edit state in `latent-edit/v1` units, mirroring `latent_edit::EditParams` for the
-/// shell. ABI version 2 changed the units of `temperature`..`saturation` from the phase-2
-/// normalised ±1 range to v1's ±100 slider range (temperature is now mireds relative to the
-/// as-shot balance), which is exactly the kind of change the ABI version exists for.
+/// An edit state in `latent-edit/v2` units, mirroring `latent_edit::EditParams` for the
+/// shell. ABI version 8 adds looks, tonal zones, levels, curves, 8-band HSL, clarity,
+/// sharpening, and noise reduction. Zero-initialised structs represent exact identity.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LatentEditState {
+    /// Built-in look index: 0 = neutral, 1 = standard, 2 = portrait, 3 = vivid.
+    pub look: i32,
     /// Exposure offset in stops, -5..+5.
     pub exposure_stops: f32,
     /// -100..+100; +1 moves the assumed illuminant one mired bluer (renders warmer).
@@ -2924,8 +2925,64 @@ pub struct LatentEditState {
     pub tint: f32,
     /// -100..+100 pivot contrast.
     pub contrast: f32,
+    /// -100..+100 highlights recovery/boost.
+    pub highlights: f32,
+    /// -100..+100 shadows lift/deepen.
+    pub shadows: f32,
+    /// -100..+100 whites shoulder adjustment.
+    pub whites: f32,
+    /// -100..+100 blacks toe adjustment.
+    pub blacks: f32,
     /// -100..+100 saturation; -100 is monochrome.
     pub saturation: f32,
+    /// Levels black point (0..0.98).
+    pub levels_black: f32,
+    /// Levels midtone gamma (0.1..5.0; 0 means default 1.0).
+    pub levels_gamma: f32,
+    /// Levels white point (0.02..1.0; 0 means default 1.0).
+    pub levels_white: f32,
+    /// Midtone local contrast (-100..+100).
+    pub clarity: f32,
+    /// Sharpening amount (0..150).
+    pub sharpen_amount: f32,
+    /// Sharpening radius in pixels (0.5..3.0; 0 means default 1.0).
+    pub sharpen_radius: f32,
+    /// Sharpening threshold (0..50).
+    pub sharpen_threshold: f32,
+    /// Luminance noise reduction (0..100).
+    pub luma_nr: f32,
+    /// Chroma noise reduction (0..100).
+    pub chroma_nr: f32,
+    /// 8-band HSL hue shifts (-100..+100) for Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta.
+    pub hsl_hue: [f32; 8],
+    /// 8-band HSL saturation shifts (-100..+100).
+    pub hsl_sat: [f32; 8],
+    /// 8-band HSL luminance shifts (-100..+100).
+    pub hsl_lum: [f32; 8],
+    /// Master luma curve knot count (0 or <2 means identity).
+    pub curve_luma_len: i32,
+    /// Master luma curve knot X values (0..1).
+    pub curve_luma_x: [f32; 16],
+    /// Master luma curve knot Y values (0..1).
+    pub curve_luma_y: [f32; 16],
+    /// Red channel curve knot count.
+    pub curve_red_len: i32,
+    /// Red channel curve knot X values.
+    pub curve_red_x: [f32; 16],
+    /// Red channel curve knot Y values.
+    pub curve_red_y: [f32; 16],
+    /// Green channel curve knot count.
+    pub curve_green_len: i32,
+    /// Green channel curve knot X values.
+    pub curve_green_x: [f32; 16],
+    /// Green channel curve knot Y values.
+    pub curve_green_y: [f32; 16],
+    /// Blue channel curve knot count.
+    pub curve_blue_len: i32,
+    /// Blue channel curve knot X values.
+    pub curve_blue_x: [f32; 16],
+    /// Blue channel curve knot Y values.
+    pub curve_blue_y: [f32; 16],
     /// Crop rectangle in oriented-frame fractions.
     pub crop_x: f32,
     /// Crop rectangle in oriented-frame fractions.
@@ -2938,15 +2995,77 @@ pub struct LatentEditState {
     pub crop_enabled: i32,
 }
 
+fn curve_from_c(len: i32, xs: &[f32; 16], ys: &[f32; 16]) -> latent_edit::CurveChannel {
+    if len < 2 {
+        return latent_edit::CurveChannel::identity();
+    }
+    let n = (len as usize).min(16);
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        pts.push([xs[i], ys[i]]);
+    }
+    latent_edit::CurveChannel::from_points(&pts)
+}
+
+fn curve_to_c(ch: &latent_edit::CurveChannel) -> (i32, [f32; 16], [f32; 16]) {
+    let pts = ch.points();
+    let mut xs = [0.0f32; 16];
+    let mut ys = [0.0f32; 16];
+    let n = pts.len().min(16);
+    for i in 0..n {
+        xs[i] = pts[i][0];
+        ys[i] = pts[i][1];
+    }
+    (n as i32, xs, ys)
+}
+
 impl LatentEditState {
     fn to_core(self) -> EditParams {
+        let look = latent_edit::Look::from_index(self.look.clamp(0, 255) as u8);
+        let levels = if self.levels_gamma <= 0.0 && self.levels_white <= 0.0 {
+            latent_edit::Levels::default()
+        } else {
+            latent_edit::Levels {
+                black: self.levels_black,
+                gamma: if self.levels_gamma <= 0.0 { 1.0 } else { self.levels_gamma },
+                white: if self.levels_white <= 0.0 { 1.0 } else { self.levels_white },
+            }
+        };
+        let curves = latent_edit::ToneCurve {
+            luma: curve_from_c(self.curve_luma_len, &self.curve_luma_x, &self.curve_luma_y),
+            red: curve_from_c(self.curve_red_len, &self.curve_red_x, &self.curve_red_y),
+            green: curve_from_c(self.curve_green_len, &self.curve_green_x, &self.curve_green_y),
+            blue: curve_from_c(self.curve_blue_len, &self.curve_blue_x, &self.curve_blue_y),
+        };
+        let mut hsl = latent_edit::HslAdjustments::default();
+        for (i, color) in latent_edit::HslColor::ALL.into_iter().enumerate() {
+            *hsl.band_mut(color) = latent_edit::HslBand {
+                hue: self.hsl_hue[i],
+                saturation: self.hsl_sat[i],
+                luminance: self.hsl_lum[i],
+            };
+        }
         EditParams {
+            look,
             exposure: self.exposure_stops,
             temperature: self.temperature,
             tint: self.tint,
             contrast: self.contrast,
+            highlights: self.highlights,
+            shadows: self.shadows,
+            whites: self.whites,
+            blacks: self.blacks,
+            levels,
+            curves,
+            hsl,
             saturation: self.saturation,
-            // v1's crop is atomic: "no crop" is the full frame. A shell that clears the
+            clarity: self.clarity,
+            sharpen_amount: self.sharpen_amount,
+            sharpen_radius: if self.sharpen_radius <= 0.0 { 1.0 } else { self.sharpen_radius },
+            sharpen_threshold: self.sharpen_threshold,
+            luma_nr: self.luma_nr,
+            chroma_nr: self.chroma_nr,
+            // Crop is atomic: "no crop" is the full frame. A shell that clears the
             // crop says so with crop_enabled = 0, whatever rectangle it still holds.
             crop: if self.crop_enabled != 0 {
                 latent_edit::Crop { x: self.crop_x, y: self.crop_y, w: self.crop_width, h: self.crop_height }
@@ -2959,12 +3078,54 @@ impl LatentEditState {
 
     fn from_core(e: &EditParams) -> Self {
         let e = e.sanitised();
+        let bands = e.hsl.as_array();
+        let mut hsl_hue = [0.0f32; 8];
+        let mut hsl_sat = [0.0f32; 8];
+        let mut hsl_lum = [0.0f32; 8];
+        for i in 0..8 {
+            hsl_hue[i] = bands[i].hue;
+            hsl_sat[i] = bands[i].saturation;
+            hsl_lum[i] = bands[i].luminance;
+        }
+        let (curve_luma_len, curve_luma_x, curve_luma_y) = curve_to_c(&e.curves.luma);
+        let (curve_red_len, curve_red_x, curve_red_y) = curve_to_c(&e.curves.red);
+        let (curve_green_len, curve_green_x, curve_green_y) = curve_to_c(&e.curves.green);
+        let (curve_blue_len, curve_blue_x, curve_blue_y) = curve_to_c(&e.curves.blue);
         LatentEditState {
+            look: i32::from(e.look.to_index()),
             exposure_stops: e.exposure,
             temperature: e.temperature,
             tint: e.tint,
             contrast: e.contrast,
+            highlights: e.highlights,
+            shadows: e.shadows,
+            whites: e.whites,
+            blacks: e.blacks,
             saturation: e.saturation,
+            levels_black: e.levels.black,
+            levels_gamma: e.levels.gamma,
+            levels_white: e.levels.white,
+            clarity: e.clarity,
+            sharpen_amount: e.sharpen_amount,
+            sharpen_radius: e.sharpen_radius,
+            sharpen_threshold: e.sharpen_threshold,
+            luma_nr: e.luma_nr,
+            chroma_nr: e.chroma_nr,
+            hsl_hue,
+            hsl_sat,
+            hsl_lum,
+            curve_luma_len,
+            curve_luma_x,
+            curve_luma_y,
+            curve_red_len,
+            curve_red_x,
+            curve_red_y,
+            curve_green_len,
+            curve_green_x,
+            curve_green_y,
+            curve_blue_len,
+            curve_blue_x,
+            curve_blue_y,
             crop_x: e.crop.x,
             crop_y: e.crop.y,
             crop_width: e.crop.w,
@@ -4524,8 +4685,24 @@ mod tests {
 
     #[test]
     fn qt_state_round_trip_preserves_fractional_wire_values_and_atomic_crop() {
+        let mut hsl = latent_edit::HslAdjustments::default();
+        hsl.red = latent_edit::HslBand { hue: 15.0, saturation: -20.0, luminance: 10.0 };
+        let mut curves = latent_edit::ToneCurve::default();
+        curves.luma = latent_edit::CurveChannel::from_points(&[[0.0, 0.0], [0.25, 0.2], [0.75, 0.82], [1.0, 1.0]]);
         let params = EditParams {
-            exposure: 0.1234, temperature: -53.4321, tint: 7.25, contrast: 22.5, saturation: 79.0,
+            look: latent_edit::Look::Vivid,
+            exposure: 0.1234, temperature: -53.4321, tint: 7.25, contrast: 22.5,
+            highlights: -42.5, shadows: 31.25, whites: 12.0, blacks: -8.5,
+            levels: latent_edit::Levels { black: 0.05, gamma: 1.15, white: 0.95 },
+            curves,
+            hsl,
+            saturation: 79.0,
+            clarity: 25.0,
+            sharpen_amount: 60.0,
+            sharpen_radius: 1.2,
+            sharpen_threshold: 4.0,
+            luma_nr: 15.0,
+            chroma_nr: 20.0,
             crop: latent_edit::Crop { x: 0.12, y: 0.10, w: 0.7, h: 0.8 },
         };
         let mut state = LatentEditState::from_core(&params);

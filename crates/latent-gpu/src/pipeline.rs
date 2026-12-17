@@ -22,51 +22,99 @@ pub struct EditUniforms {
     pub wb1: [f32; 4],
     /// WB matrix row 2 (xyz) + pad.
     pub wb2: [f32; 4],
+    /// Look grade matrix row 0 (xyz) + pad.
+    pub look0: [f32; 4],
+    /// Look grade matrix row 1 (xyz) + pad.
+    pub look1: [f32; 4],
+    /// Look grade matrix row 2 (xyz) + pad.
+    pub look2: [f32; 4],
     /// ACEScg luma coefficients (xyz) + pad.
     pub luma: [f32; 4],
     /// Exposure gain (`2^ev / reference_white`).
     pub gain: f32,
     /// Contrast power curve exponent.
     pub contrast_power: f32,
-    /// Saturation factor (`1 + sat/100`).
+    /// Saturation factor (`(1 + sat/100) * look.saturation_scale`).
     pub saturation: f32,
     /// Alignment padding to 16 bytes.
     pub _pad: f32,
+    /// Effective tonal adjustments `[highlights, shadows, whites, blacks]` (`-1.05..1.05`).
+    pub tonal: [f32; 4],
+    /// Levels `[black, gamma, white, active_flag]`.
+    pub levels: [f32; 4],
+    /// Feature flags `[has_luma_curve, has_rgb_curves, has_hsl, 0.0]`.
+    pub flags: [f32; 4],
+    /// 8-band HSL `[hue_rad, sat_delta, lum_stops, 0.0]`.
+    pub hsl: [[f32; 4]; 8],
+    /// Baked 256-entry `[luma, r, g, b]` tone-curve LUT.
+    pub curve_lut: [[f32; 4]; 256],
+}
+
+fn identity_curve_lut() -> [[f32; 4]; 256] {
+    let mut lut = [[0.0f32; 4]; 256];
+    for (i, row) in lut.iter_mut().enumerate() {
+        let v = i as f32 / 255.0;
+        *row = [v, v, v, v];
+    }
+    lut
 }
 
 impl EditUniforms {
-    /// Identity edits (gain/contrast/sat = 1, WB = I).
+    /// Identity edits (gain/contrast/sat = 1, WB = I, look = I, tonal = 0, curves = identity).
     pub fn identity() -> Self {
         let luma = latent_color::acescg_luma();
         EditUniforms {
             wb0: [1.0, 0.0, 0.0, 0.0],
             wb1: [0.0, 1.0, 0.0, 0.0],
             wb2: [0.0, 0.0, 1.0, 0.0],
+            look0: [1.0, 0.0, 0.0, 0.0],
+            look1: [0.0, 1.0, 0.0, 0.0],
+            look2: [0.0, 0.0, 1.0, 0.0],
             luma: [luma[0], luma[1], luma[2], 0.0],
             gain: 1.0,
             contrast_power: 1.0,
             saturation: 1.0,
             _pad: 0.0,
+            tonal: [0.0; 4],
+            levels: [0.0, 1.0, 1.0, 0.0],
+            flags: [0.0; 4],
+            hsl: [[0.0; 4]; 8],
+            curve_lut: identity_curve_lut(),
         }
     }
 
-    /// Build from CPU [`latent_edit::EditKernel`] parts.
+    /// Build from CPU [`latent_edit::EditKernel`] parts (`tonal = [highlights, shadows, whites, blacks]`).
+    #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         wb_rows: [[f32; 3]; 3],
+        look_rows: [[f32; 3]; 3],
         luma: [f32; 3],
         gain: f32,
         contrast_power: f32,
         saturation: f32,
+        tonal: [f32; 4],
+        levels: [f32; 4],
+        flags: [f32; 4],
+        hsl: [[f32; 4]; 8],
+        curve_lut: [[f32; 4]; 256],
     ) -> Self {
         EditUniforms {
             wb0: [wb_rows[0][0], wb_rows[0][1], wb_rows[0][2], 0.0],
             wb1: [wb_rows[1][0], wb_rows[1][1], wb_rows[1][2], 0.0],
             wb2: [wb_rows[2][0], wb_rows[2][1], wb_rows[2][2], 0.0],
+            look0: [look_rows[0][0], look_rows[0][1], look_rows[0][2], 0.0],
+            look1: [look_rows[1][0], look_rows[1][1], look_rows[1][2], 0.0],
+            look2: [look_rows[2][0], look_rows[2][1], look_rows[2][2], 0.0],
             luma: [luma[0], luma[1], luma[2], 0.0],
             gain,
             contrast_power,
             saturation,
             _pad: 0.0,
+            tonal,
+            levels,
+            flags,
+            hsl,
+            curve_lut,
         }
     }
 }
