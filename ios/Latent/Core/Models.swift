@@ -146,6 +146,17 @@ struct EditParams: Codable, Equatable, Sendable {
         var purple = HslBand()
         var magenta = HslBand()
     }
+    struct Optics: Codable, Equatable, Sendable {
+        var distortion: Double = 0
+        var distortion_k2: Double = 0
+        var vignette: Double = 0
+        var vignette_midpoint: Double = 50
+        var ca_red: Double = 0
+        var ca_blue: Double = 0
+        var defringe_purple: Double = 0
+        var defringe_green: Double = 0
+        var auto_scale: Bool = true
+    }
     var schema = "latent-edit/v2"
     var look: EditLook = .neutral
     var exposure: Double = 0
@@ -166,6 +177,7 @@ struct EditParams: Codable, Equatable, Sendable {
     var sharpen_threshold: Double = 0
     var luma_nr: Double = 0
     var chroma_nr: Double = 0
+    var optics = Optics()
     var crop = Crop()
 
     static let neutral = EditParams()
@@ -195,6 +207,7 @@ struct EditParams: Codable, Equatable, Sendable {
         sharpen_threshold = try c.decodeIfPresent(Double.self, forKey: .sharpen_threshold) ?? 0
         luma_nr = try c.decodeIfPresent(Double.self, forKey: .luma_nr) ?? 0
         chroma_nr = try c.decodeIfPresent(Double.self, forKey: .chroma_nr) ?? 0
+        optics = try c.decodeIfPresent(Optics.self, forKey: .optics) ?? Optics()
         crop = try c.decodeIfPresent(Crop.self, forKey: .crop) ?? Crop()
     }
 

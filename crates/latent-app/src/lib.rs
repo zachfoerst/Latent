@@ -53,8 +53,8 @@ pub use importing::{
 };
 pub use latent_color::display::DisplayPrecision;
 pub use latent_edit::{
-    Crop, CurveChannel, EditParams, Field, HslAdjustments, HslBand, HslColor, Levels, Look,
-    ToneCurve, EDIT_SCHEMA,
+    Crop, CurveChannel, EditParams, Field, HslAdjustments, HslBand, HslColor, LensFocalStop,
+    LensProfile, LensProfileRegistry, Levels, Look, OpticsParams, ToneCurve, EDIT_SCHEMA,
 };
 pub use sessions::{
     create_session, default_sessions_root, folder_of, list_sessions, open_session_paths,

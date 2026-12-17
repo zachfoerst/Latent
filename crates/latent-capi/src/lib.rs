@@ -43,7 +43,7 @@ use latent_core::PhotoId;
 
 /// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
 /// against a core whose version does not match.
-pub const ABI_VERSION: i32 = 8;
+pub const ABI_VERSION: i32 = 9;
 
 /// Success.
 pub const LATENT_OK: i32 = 0;
@@ -2983,6 +2983,24 @@ pub struct LatentEditState {
     pub curve_blue_x: [f32; 16],
     /// Blue channel curve knot Y values.
     pub curve_blue_y: [f32; 16],
+    /// Lens radial distortion correction (-100..+100).
+    pub optics_distortion: f32,
+    /// Secondary higher-order distortion correction (-100..+100).
+    pub optics_distortion_k2: f32,
+    /// Scene-linear radial vignetting correction (-100..+100).
+    pub optics_vignette: f32,
+    /// Radial vignetting transition midpoint (0..100; 0 means default 50).
+    pub optics_vignette_midpoint: f32,
+    /// Transverse CA Red/Cyan scale (-100..+100).
+    pub optics_ca_red: f32,
+    /// Transverse CA Blue/Yellow scale (-100..+100).
+    pub optics_ca_blue: f32,
+    /// Axial purple/magenta edge defringe (0..100).
+    pub optics_defringe_purple: f32,
+    /// Axial green edge defringe (0..100).
+    pub optics_defringe_green: f32,
+    /// Non-zero disables distortion auto-scale (0 = auto-scale enabled by default).
+    pub optics_disable_auto_scale: i32,
     /// Crop rectangle in oriented-frame fractions.
     pub crop_x: f32,
     /// Crop rectangle in oriented-frame fractions.
@@ -3065,6 +3083,21 @@ impl LatentEditState {
             sharpen_threshold: self.sharpen_threshold,
             luma_nr: self.luma_nr,
             chroma_nr: self.chroma_nr,
+            optics: latent_edit::OpticsParams {
+                distortion: self.optics_distortion,
+                distortion_k2: self.optics_distortion_k2,
+                vignette: self.optics_vignette,
+                vignette_midpoint: if self.optics_vignette_midpoint <= 0.0 && self.optics_vignette == 0.0 {
+                    50.0
+                } else {
+                    self.optics_vignette_midpoint
+                },
+                ca_red: self.optics_ca_red,
+                ca_blue: self.optics_ca_blue,
+                defringe_purple: self.optics_defringe_purple,
+                defringe_green: self.optics_defringe_green,
+                auto_scale: self.optics_disable_auto_scale == 0,
+            },
             // Crop is atomic: "no crop" is the full frame. A shell that clears the
             // crop says so with crop_enabled = 0, whatever rectangle it still holds.
             crop: if self.crop_enabled != 0 {
@@ -3126,6 +3159,15 @@ impl LatentEditState {
             curve_blue_len,
             curve_blue_x,
             curve_blue_y,
+            optics_distortion: e.optics.distortion,
+            optics_distortion_k2: e.optics.distortion_k2,
+            optics_vignette: e.optics.vignette,
+            optics_vignette_midpoint: e.optics.vignette_midpoint,
+            optics_ca_red: e.optics.ca_red,
+            optics_ca_blue: e.optics.ca_blue,
+            optics_defringe_purple: e.optics.defringe_purple,
+            optics_defringe_green: e.optics.defringe_green,
+            optics_disable_auto_scale: i32::from(!e.optics.auto_scale),
             crop_x: e.crop.x,
             crop_y: e.crop.y,
             crop_width: e.crop.w,
@@ -4703,6 +4745,17 @@ mod tests {
             sharpen_threshold: 4.0,
             luma_nr: 15.0,
             chroma_nr: 20.0,
+            optics: latent_edit::OpticsParams {
+                distortion: 18.0,
+                distortion_k2: -3.5,
+                vignette: 32.0,
+                vignette_midpoint: 44.0,
+                ca_red: -6.0,
+                ca_blue: 5.0,
+                defringe_purple: 35.0,
+                defringe_green: 15.0,
+                auto_scale: true,
+            },
             crop: latent_edit::Crop { x: 0.12, y: 0.10, w: 0.7, h: 0.8 },
         };
         let mut state = LatentEditState::from_core(&params);

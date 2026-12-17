@@ -113,3 +113,35 @@ pub fn save_camera_profile_json(profile: &CameraProfile, path: &Path) -> Result<
     })?;
     fs::write(path, json).map_err(|e| Error::io(path, e))
 }
+
+/// Load a custom lens profile (`latent-lens-profile/v1` JSON) from disk.
+pub fn load_lens_profile(path: &Path) -> Result<latent_edit::LensProfile> {
+    let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+    let mut profile: latent_edit::LensProfile = serde_json::from_str(&text).map_err(|e| {
+        Error::engine(
+            format!("lens profile {}", path.display()),
+            format!("invalid JSON lens profile: {e}"),
+        )
+    })?;
+    if profile.stops.is_empty() {
+        return Err(Error::engine(
+            format!("lens profile {}", path.display()),
+            "lens profile must contain at least one focal stop",
+        ));
+    }
+    for s in &mut profile.stops {
+        s.optics = s.optics.sanitised();
+    }
+    Ok(profile)
+}
+
+/// Save a [`latent_edit::LensProfile`] to disk as pretty-printed JSON.
+pub fn save_lens_profile(profile: &latent_edit::LensProfile, path: &Path) -> Result<()> {
+    let json = serde_json::to_string_pretty(profile).map_err(|e| {
+        Error::engine(
+            format!("save lens profile {}", path.display()),
+            format!("JSON serialization failed: {e}"),
+        )
+    })?;
+    fs::write(path, json).map_err(|e| Error::io(path, e))
+}

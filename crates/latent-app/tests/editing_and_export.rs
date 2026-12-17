@@ -774,3 +774,64 @@ fn phone_changes_reach_an_open_library_and_both_exporters() {
     assert!(t.library.export_photo(&id, &original, ExportFormat::Jpeg { quality: 90 }).is_err());
     assert_eq!(fs::read(original).unwrap(), bytes);
 }
+
+#[test]
+fn optics_corrections_render_persist_and_lens_profiles_round_trip() {
+    let mut t = TestLibrary::new("p43-optics");
+    let photos = t.photos();
+    write_fixture(&photos, "grey.dng", mid_grey_spec());
+    let report = t.import();
+    let id = report.imported[0].photo_id;
+
+    // 1. Custom lens profile JSON round-trip and focal interpolation.
+    let reg = latent_app::LensProfileRegistry::with_builtins();
+    let prof = reg.by_id("panasonic-s-20-60mm").unwrap().clone();
+    let prof_path = t.dir.join("lumix_20_60.json");
+    latent_render::save_lens_profile(&prof, &prof_path).unwrap();
+    let loaded = latent_render::load_lens_profile(&prof_path).unwrap();
+    assert_eq!(loaded, prof);
+    let optics = loaded.evaluate(20.0);
+    assert!(optics.distortion > 0.0 && optics.vignette > 0.0);
+
+    // 2. Committing optics edits persists, brightens corners via scene-linear vignette,
+    // and keeps neutral centre neutral.
+    let params = EditParams {
+        optics,
+        ..EditParams::default()
+    };
+    t.library.set_edit(&id, &params).unwrap();
+    assert_eq!(t.library.edit(&id).unwrap(), params.sanitised());
+
+    let req = RenderRequest {
+        exposure_mode: ExposureMode::Fixed(1.0),
+        ..Default::default()
+    };
+    let baseline = t
+        .library
+        .render(
+            &id,
+            &RenderRequest {
+                edits_override: Some(EditParams::default()),
+                ..req
+            },
+        )
+        .unwrap();
+    let corrected = t.library.render(&id, &req).unwrap();
+
+    // Positive vignette correction (+42) must brighten the corner pixel noticeably relative
+    // to baseline while keeping R == G == B on a neutral frame.
+    let base_corner = baseline.image.data()[0];
+    let corr_corner = &corrected.image.data()[0..3];
+    assert!(
+        corr_corner[0] > base_corner + 8,
+        "corner should brighten with vignette correction: {base_corner} -> {}",
+        corr_corner[0]
+    );
+    assert!(
+        corr_corner[0].abs_diff(corr_corner[1]) <= 1 && corr_corner[1].abs_diff(corr_corner[2]) <= 1,
+        "neutral corner tinted by optics: {corr_corner:?}"
+    );
+
+    // 3. Undo returns to neutral optics cleanly.
+    assert_eq!(t.library.undo(&id).unwrap(), Some(EditParams::default()));
+}

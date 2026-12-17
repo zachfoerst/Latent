@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -400,6 +401,33 @@ EditPanel::EditPanel(QWidget *parent) : QWidget(parent) {
         m_tabs->addTab(tab, tr("Detail"));
     }
 
+    // ---- Tab 5: Optics (Distortion, Vignetting, Lateral CA, Defringe) ----
+    {
+        auto *tab = new QWidget(this);
+        auto *grid = new QGridLayout(tab);
+        int row = 0;
+
+        makeSliderRow(grid, row, tr("Distortion"), m_opticsDistortion, m_opticsDistortionLabel, -kParamMax, kParamMax, 0);
+        makeSliderRow(grid, row, tr("Moustache K2"), m_opticsDistortionK2, m_opticsDistortionK2Label, -kParamMax, kParamMax, 0);
+        makeSliderRow(grid, row, tr("Vignette"), m_opticsVignette, m_opticsVignetteLabel, -kParamMax, kParamMax, 0);
+        makeSliderRow(grid, row, tr("Midpoint"), m_opticsVignetteMid, m_opticsVignetteMidLabel, 0, kParamMax, 50);
+        makeSliderRow(grid, row, tr("Red/Cyan CA"), m_opticsCaRed, m_opticsCaRedLabel, -kParamMax, kParamMax, 0);
+        makeSliderRow(grid, row, tr("Blue/Yel CA"), m_opticsCaBlue, m_opticsCaBlueLabel, -kParamMax, kParamMax, 0);
+        makeSliderRow(grid, row, tr("Defringe Prp"), m_opticsDefringePurple, m_opticsDefringePurpleLabel, 0, kParamMax, 0);
+        makeSliderRow(grid, row, tr("Defringe Grn"), m_opticsDefringeGreen, m_opticsDefringeGreenLabel, 0, kParamMax, 0);
+
+        m_opticsAutoScale = new QCheckBox(tr("Auto-crop distortion corners"), tab);
+        m_opticsAutoScale->setChecked(true);
+        grid->addWidget(m_opticsAutoScale, row++, 0, 1, 3);
+        connect(m_opticsAutoScale, &QCheckBox::toggled, this, [this](bool) {
+            if (!m_loading) {
+                emitChanged(/*committed=*/true);
+            }
+        });
+        grid->setRowStretch(row, 1);
+        m_tabs->addTab(tab, tr("Optics"));
+    }
+
     // ---- Shared footer ----
     m_wbNote = new QLabel(this);
     m_wbNote->setWordWrap(true);
@@ -458,6 +486,7 @@ EditPanel::EditPanel(QWidget *parent) : QWidget(parent) {
     initial.levels_gamma = 1.0f;
     initial.levels_white = 1.0f;
     initial.sharpen_radius = 1.0f;
+    initial.optics_vignette_midpoint = 50.0f;
     initial.crop_width = 1.0f;
     initial.crop_height = 1.0f;
     setState(initial);
@@ -548,6 +577,18 @@ void EditPanel::setState(const LatentEditState &state) {
     m_lumaNr->setValue(qBound(0, static_cast<int>(std::lround(state.luma_nr)), kParamMax));
     m_chromaNr->setValue(qBound(0, static_cast<int>(std::lround(state.chroma_nr)), kParamMax));
 
+    m_opticsDistortion->setValue(sliderFor(state.optics_distortion));
+    m_opticsDistortionK2->setValue(sliderFor(state.optics_distortion_k2));
+    m_opticsVignette->setValue(sliderFor(state.optics_vignette));
+    const float vMid = (state.optics_vignette_midpoint <= 0.0f && state.optics_vignette == 0.0f)
+        ? 50.0f : state.optics_vignette_midpoint;
+    m_opticsVignetteMid->setValue(qBound(0, static_cast<int>(std::lround(vMid)), kParamMax));
+    m_opticsCaRed->setValue(sliderFor(state.optics_ca_red));
+    m_opticsCaBlue->setValue(sliderFor(state.optics_ca_blue));
+    m_opticsDefringePurple->setValue(qBound(0, static_cast<int>(std::lround(state.optics_defringe_purple)), kParamMax));
+    m_opticsDefringeGreen->setValue(qBound(0, static_cast<int>(std::lround(state.optics_defringe_green)), kParamMax));
+    m_opticsAutoScale->setChecked(state.optics_disable_auto_scale == 0);
+
     m_cropEnabled = state.crop_enabled != 0;
     m_crop.x = state.crop_x;
     m_crop.y = state.crop_y;
@@ -610,6 +651,16 @@ LatentEditState EditPanel::state() const {
     s.luma_nr = valueOf(m_lumaNr);
     s.chroma_nr = valueOf(m_chromaNr);
 
+    s.optics_distortion = valueOf(m_opticsDistortion);
+    s.optics_distortion_k2 = valueOf(m_opticsDistortionK2);
+    s.optics_vignette = valueOf(m_opticsVignette);
+    s.optics_vignette_midpoint = valueOf(m_opticsVignetteMid);
+    s.optics_ca_red = valueOf(m_opticsCaRed);
+    s.optics_ca_blue = valueOf(m_opticsCaBlue);
+    s.optics_defringe_purple = valueOf(m_opticsDefringePurple);
+    s.optics_defringe_green = valueOf(m_opticsDefringeGreen);
+    s.optics_disable_auto_scale = m_opticsAutoScale->isChecked() ? 0 : 1;
+
     s.crop_enabled = m_cropEnabled ? 1 : 0;
     s.crop_x = m_crop.x;
     s.crop_y = m_crop.y;
@@ -650,6 +701,15 @@ void EditPanel::refreshLabels() {
     m_sharpenThresholdLabel->setText(QString::number(m_sharpenThreshold->value()));
     m_lumaNrLabel->setText(QString::number(m_lumaNr->value()));
     m_chromaNrLabel->setText(QString::number(m_chromaNr->value()));
+
+    m_opticsDistortionLabel->setText(signedInt(m_opticsDistortion->value()));
+    m_opticsDistortionK2Label->setText(signedInt(m_opticsDistortionK2->value()));
+    m_opticsVignetteLabel->setText(signedInt(m_opticsVignette->value()));
+    m_opticsVignetteMidLabel->setText(QString::number(m_opticsVignetteMid->value()));
+    m_opticsCaRedLabel->setText(signedInt(m_opticsCaRed->value()));
+    m_opticsCaBlueLabel->setText(signedInt(m_opticsCaBlue->value()));
+    m_opticsDefringePurpleLabel->setText(QString::number(m_opticsDefringePurple->value()));
+    m_opticsDefringeGreenLabel->setText(QString::number(m_opticsDefringeGreen->value()));
 }
 
 void EditPanel::emitChanged(bool committed) { emit stateChanged(state(), committed); }

@@ -15,6 +15,7 @@
 
 use crate::curves::{Levels, ToneCurve};
 use crate::hsl::HslAdjustments;
+use crate::optics::OpticsParams;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -261,13 +262,15 @@ pub enum Field {
     LumaNr,
     /// Chroma noise reduction, 0..100.
     ChromaNr,
+    /// Lens optical corrections (distortion, vignetting, lateral CA, axial defringe).
+    Optics,
     /// Crop rectangle (one atomic field: x/y/w/h never merge independently).
     Crop,
 }
 
 impl Field {
     /// Every field, in wire order.
-    pub const ALL: [Field; 20] = [
+    pub const ALL: [Field; 21] = [
         Field::Look,
         Field::Exposure,
         Field::Temperature,
@@ -287,6 +290,7 @@ impl Field {
         Field::SharpenThreshold,
         Field::LumaNr,
         Field::ChromaNr,
+        Field::Optics,
         Field::Crop,
     ];
 
@@ -312,6 +316,7 @@ impl Field {
             Field::SharpenThreshold => "sharpen_threshold",
             Field::LumaNr => "luma_nr",
             Field::ChromaNr => "chroma_nr",
+            Field::Optics => "optics",
             Field::Crop => "crop",
         }
     }
@@ -364,6 +369,8 @@ pub struct EditParams {
     pub luma_nr: f32,
     /// See [`Field::ChromaNr`].
     pub chroma_nr: f32,
+    /// See [`OpticsParams`].
+    pub optics: OpticsParams,
     /// See [`Crop`].
     pub crop: Crop,
 }
@@ -390,6 +397,7 @@ impl Default for EditParams {
             sharpen_threshold: 0.0,
             luma_nr: 0.0,
             chroma_nr: 0.0,
+            optics: OpticsParams::default(),
             crop: Crop::default(),
         }
     }
@@ -461,6 +469,7 @@ impl EditParams {
             sharpen_threshold: s(self.sharpen_threshold, SHARPEN_THRESHOLD_RANGE, 0.0),
             luma_nr: s(self.luma_nr, NR_RANGE, 0.0),
             chroma_nr: s(self.chroma_nr, NR_RANGE, 0.0),
+            optics: self.optics.sanitised(),
             crop: self.crop.sanitised(),
         }
     }
@@ -487,6 +496,7 @@ impl EditParams {
             Field::SharpenThreshold => num(self.sharpen_threshold),
             Field::LumaNr => num(self.luma_nr),
             Field::ChromaNr => num(self.chroma_nr),
+            Field::Optics => serde_json::to_value(self.optics).expect("optics serialises"),
             Field::Crop => serde_json::to_value(self.crop).expect("crop serialises"),
         }
     }
@@ -513,6 +523,10 @@ impl EditParams {
                 let h: HslAdjustments = serde_json::from_value(value.clone()).map_err(|e| bad(&e.to_string()))?;
                 self.hsl = h.sanitised();
             }
+            Field::Optics => {
+                let o: OpticsParams = serde_json::from_value(value.clone()).map_err(|e| bad(&e.to_string()))?;
+                self.optics = o.sanitised();
+            }
             Field::Crop => {
                 let c: Crop = serde_json::from_value(value.clone()).map_err(|e| bad(&e.to_string()))?;
                 self.crop = c.sanitised();
@@ -538,7 +552,7 @@ impl EditParams {
                     Field::SharpenThreshold => self.sharpen_threshold = v,
                     Field::LumaNr => self.luma_nr = v,
                     Field::ChromaNr => self.chroma_nr = v,
-                    Field::Look | Field::Levels | Field::Curves | Field::Hsl | Field::Crop => unreachable!(),
+                    Field::Look | Field::Levels | Field::Curves | Field::Hsl | Field::Optics | Field::Crop => unreachable!(),
                 }
             }
         }

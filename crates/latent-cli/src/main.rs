@@ -102,6 +102,7 @@ SETTINGS COMMANDS
     bench  <file>                Measure decode and render time and memory
     demosaic-bench <file>        Benchmark all 7 Bayer demosaic algorithms & highlight modes
     camera-audit                 Audit LibRaw support for the 6 priority camera models
+    lens-profiles [file]         List built-in lens profiles (or match EXIF of <file>)
 
 SESSION COMMANDS
     session new <name>    Create a Capture One–style Session under the Sessions root
@@ -224,6 +225,7 @@ fn main() {
         "bench" => cmd_bench(&args),
         "demosaic-bench" => cmd_demosaic_bench(&args),
         "camera-audit" => cmd_camera_audit(),
+        "lens-profiles" => cmd_lens_profiles(&args),
         "edit" => cmd_edit(&args),
         "meta" => cmd_meta(&args),
         "export" => cmd_export(&args),
@@ -1106,6 +1108,49 @@ fn apply_edit_flags(args: &Args, state: &mut latent_app::EditParams) -> Result<(
     }
     if let Some(v) = args.flag(&["chroma-nr"]) {
         state.chroma_nr = v.parse().map_err(|_| "--chroma-nr expects 0..100")?;
+    }
+    if let Some(v) = args.flag(&["lens-profile"]) {
+        let focal_mm: f32 = match args.flag(&["focal-mm"]) {
+            Some(f) => f.parse().map_err(|_| "--focal-mm expects a focal length in mm")?,
+            None => 0.0,
+        };
+        let p = Path::new(&v);
+        let profile = if p.exists() && p.extension().and_then(|e| e.to_str()) == Some("json") {
+            latent_render::load_lens_profile(p).map_err(|e| e.to_string())?
+        } else {
+            let reg = latent_app::LensProfileRegistry::with_builtins();
+            reg.by_id(&v)
+                .cloned()
+                .ok_or_else(|| format!("unknown lens profile {v:?} (run `latent lens-profiles`)"))?
+        };
+        state.optics = profile.evaluate(focal_mm);
+    }
+    if let Some(v) = args.flag(&["distortion"]) {
+        state.optics.distortion = v.parse().map_err(|_| "--distortion expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["distortion-k2"]) {
+        state.optics.distortion_k2 = v.parse().map_err(|_| "--distortion-k2 expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["vignette"]) {
+        state.optics.vignette = v.parse().map_err(|_| "--vignette expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["vignette-midpoint"]) {
+        state.optics.vignette_midpoint = v.parse().map_err(|_| "--vignette-midpoint expects 0..100")?;
+    }
+    if let Some(v) = args.flag(&["ca-red"]) {
+        state.optics.ca_red = v.parse().map_err(|_| "--ca-red expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["ca-blue"]) {
+        state.optics.ca_blue = v.parse().map_err(|_| "--ca-blue expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["defringe-purple"]) {
+        state.optics.defringe_purple = v.parse().map_err(|_| "--defringe-purple expects 0..100")?;
+    }
+    if let Some(v) = args.flag(&["defringe-green"]) {
+        state.optics.defringe_green = v.parse().map_err(|_| "--defringe-green expects 0..100")?;
+    }
+    if args.boolean(&["no-auto-scale"]) {
+        state.optics.auto_scale = false;
     }
     if let Some(v) = args.flag(&["levels"]) {
         let n: Vec<f32> = v
@@ -2050,6 +2095,43 @@ fn cmd_camera_audit() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_lens_profiles(args: &Args) -> Result<(), String> {
+    let reg = latent_app::LensProfileRegistry::with_builtins();
+    if let Some(file) = args.positional.get(1) {
+        let (meta, _) = latent_render::identify(Path::new(file)).map_err(|e| e.to_string())?;
+        println!(
+            "File: {} | camera: {} | focal: {:.1}mm",
+            file,
+            meta.camera(),
+            meta.focal_length_mm
+        );
+        match reg.match_exif(&meta.make, &meta.model, meta.focal_length_mm) {
+            Some((prof, optics)) => {
+                println!("Matched profile: {} ({})", prof.id, prof.name);
+                println!(
+                    "  distortion={:+.1} k2={:+.1} vignette={:+.1} (mid {:.0}) ca_red={:+.1} ca_blue={:+.1}",
+                    optics.distortion,
+                    optics.distortion_k2,
+                    optics.vignette,
+                    optics.vignette_midpoint,
+                    optics.ca_red,
+                    optics.ca_blue
+                );
+            }
+            None => println!("No built-in lens profile matched (use manual sliders or a custom .json profile)."),
+        }
+        return Ok(());
+    }
+    println!("Built-in Lens Profiles ({}):", reg.all().len());
+    println!("{:<22}  {:<38}  {}", "ID", "Name", "Focal Stops");
+    println!("{}", "-".repeat(78));
+    for p in reg.all() {
+        let stops: Vec<String> = p.stops.iter().map(|s| format!("{:.1}mm", s.focal_mm)).collect();
+        println!("{:<22}  {:<38}  {}", p.id, p.name, stops.join(", "));
+    }
+    Ok(())
+}
+
 fn render_request(args: &Args) -> Result<RenderRequest, String> {
     let default_demosaic = if args.boolean(&["half"]) { "fast" } else { "ahd" };
     let demosaic_str = args.flag(&["demosaic"]).unwrap_or(default_demosaic);
@@ -2137,6 +2219,15 @@ fn edit_overrides(args: &Args) -> Result<Option<latent_app::EditParams>, String>
         "sharpen-threshold",
         "luma-nr",
         "chroma-nr",
+        "lens-profile",
+        "distortion",
+        "distortion-k2",
+        "vignette",
+        "vignette-midpoint",
+        "ca-red",
+        "ca-blue",
+        "defringe-purple",
+        "defringe-green",
         "crop",
     ];
     if !names.iter().any(|n| args.flag(&[n]).is_some()) {

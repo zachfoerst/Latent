@@ -452,14 +452,7 @@ where
 /// Render `params` applied to `src`, fitted inside `max_w x max_h` (CPU reference).
 pub fn render(src: &SceneImage<'_>, params: &EditParams, max_w: u32, max_h: u32, space: OutputSpace) -> Rendered {
     let p = params.sanitised();
-    let (out_w, out_h) = output_size(src.width, src.height, &p, max_w, max_h);
-    let region = (
-        p.crop.x * src.width as f32,
-        p.crop.y * src.height as f32,
-        p.crop.w * src.width as f32,
-        p.crop.h * src.height as f32,
-    );
-    let mut scene = resample_region(src.data, src.width, src.height, region, out_w, out_h);
+    let (mut scene, out_w, out_h) = resample_for_edit(src, &p, max_w, max_h);
     if spatial::has_scene_spatial(&p) {
         spatial::apply_scene_spatial(&mut scene, out_w, out_h, src.reference_white, &p);
     }
@@ -501,8 +494,9 @@ pub fn encode_display_ap1(ap1_rgb: &[f32], width: u32, height: u32, space: Outpu
     }
 }
 
-/// Crop/resample `src` for `params` into a scene-linear ACEScg buffer ready for EditKernel
-/// or the GPU fused pass. Returns `(rgb, out_w, out_h)`.
+/// Apply full-frame lens optical corrections (when non-neutral), then crop/resample `src`
+/// for `params` into a scene-linear ACEScg buffer ready for EditKernel or the GPU fused
+/// pass. Returns `(rgb, out_w, out_h)`.
 pub fn resample_for_edit(
     src: &SceneImage<'_>,
     params: &EditParams,
@@ -517,7 +511,18 @@ pub fn resample_for_edit(
         p.crop.w * src.width as f32,
         p.crop.h * src.height as f32,
     );
-    let scene = resample_region(src.data, src.width, src.height, region, out_w, out_h);
+    let optics_buf: Option<Vec<f32>> = if !p.optics.is_identity() {
+        Some(crate::optics::apply_optics_scene(
+            src.data,
+            src.width,
+            src.height,
+            &p.optics,
+        ))
+    } else {
+        None
+    };
+    let source = optics_buf.as_deref().unwrap_or(src.data);
+    let scene = resample_region(source, src.width, src.height, region, out_w, out_h);
     (scene, out_w, out_h)
 }
 

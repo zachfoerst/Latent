@@ -12,6 +12,7 @@
 
 pub mod curves;
 pub mod hsl;
+pub mod optics;
 pub mod params;
 pub mod render;
 pub mod spatial;
@@ -19,6 +20,9 @@ pub mod wb;
 
 pub use curves::{CurveChannel, Levels, ToneCurve, CURVE_LUT_SIZE, MAX_CURVE_POINTS};
 pub use hsl::{HslAdjustments, HslBand, HslColor, HSL_BAND_COUNT};
+pub use optics::{
+    apply_optics_scene, LensFocalStop, LensProfile, LensProfileRegistry, OpticsParams,
+};
 pub use params::{
     Crop, EditParams, Field, Look, LookProfile, ParamError, EDIT_SCHEMA, EDIT_SCHEMA_V1,
 };

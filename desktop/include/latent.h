@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* ABI version. Must match LATENT_ABI_VERSION checked by the shell at startup. */
-#define LATENT_ABI_VERSION 8
+#define LATENT_ABI_VERSION 9
 
 /* Status codes. */
 #define LATENT_OK 0
@@ -276,6 +276,15 @@ typedef struct LatentEditState {
     int32_t curve_blue_len;
     float curve_blue_x[16];
     float curve_blue_y[16];
+    float optics_distortion;
+    float optics_distortion_k2;
+    float optics_vignette;
+    float optics_vignette_midpoint;
+    float optics_ca_red;
+    float optics_ca_blue;
+    float optics_defringe_purple;
+    float optics_defringe_green;
+    int32_t optics_disable_auto_scale;
     float crop_x;
     float crop_y;
     float crop_width;

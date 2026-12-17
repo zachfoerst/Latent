@@ -59,6 +59,15 @@ fn ios_output_encoding_matches_little_cms_srgb() {
             sharpen_threshold: 2.0,
             luma_nr: 10.0,
             chroma_nr: 15.0,
+            optics: latent_edit::OpticsParams {
+                distortion: 12.0,
+                vignette: 25.0,
+                vignette_midpoint: 48.0,
+                ca_red: -4.0,
+                ca_blue: 3.0,
+                defringe_purple: 20.0,
+                ..Default::default()
+            },
             crop: Crop { x: 0.25, y: 0.25, w: 0.5, h: 0.5 },
         };
         let desktop = latent_render::render_scene_with_edits(

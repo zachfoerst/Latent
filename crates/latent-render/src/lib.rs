@@ -72,7 +72,10 @@ pub use latent_raw::{
     CameraMatrixMode, DecodeOptions, Demosaic, HighlightMode, OutputSpace, PriorityCameraStatus,
     RawFileInfo, KNOWN_RAW_EXTENSIONS,
 };
-pub use profile_io::{load_camera_profile, save_camera_profile_json, CameraProfileFile};
+pub use profile_io::{
+    load_camera_profile, load_lens_profile, save_camera_profile_json, save_lens_profile,
+    CameraProfileFile,
+};
 
 /// Samples per pixel the phase-1 pipeline expects from the decoder.
 const EXPECTED_CHANNELS: u32 = 3;
@@ -340,6 +343,17 @@ pub fn describe_params(p: &EditParams) -> String {
     }
     if p.luma_nr > 0.0 || p.chroma_nr > 0.0 {
         parts.push(format!("nr (luma {:.0}, chroma {:.0})", p.luma_nr, p.chroma_nr));
+    }
+    if !p.optics.is_identity() {
+        parts.push(format!(
+            "optics (dist {:+.1}, vig {:+.1}, ca {:+.1}/{:+.1}, defringe {:.0}/{:.0})",
+            p.optics.distortion,
+            p.optics.vignette,
+            p.optics.ca_red,
+            p.optics.ca_blue,
+            p.optics.defringe_purple,
+            p.optics.defringe_green,
+        ));
     }
     if !p.crop.is_full() {
         parts.push(format!(
@@ -712,25 +726,42 @@ fn render_scene_on(
     let (exposure_stats, reference_white) =
         latent_color::display::resolve_reference_white(image, exposure_mode);
     let (src_w, src_h) = (image.width(), image.height());
+    // Lens optics (distortion, lateral CA, vignetting, axial defringe) run on the full
+    // uncropped scene-linear frame so radial distance r is always referenced to the lens
+    // optical axis.
+    let optics_buf: Option<Vec<f32>> = if !params.optics.is_identity() && src_w > 0 && src_h > 0 {
+        Some(latent_edit::apply_optics_scene(
+            image.data(),
+            src_w,
+            src_h,
+            &params.optics,
+        ))
+    } else {
+        None
+    };
     let (out_w, out_h) = latent_edit::render::output_size(src_w, src_h, &params, src_w, src_h);
     // Crop at full resolution is an exact pixel copy of the crop rectangle (rounded to whole
     // pixels the same way `output_size` rounds it), never a resample: a 1:1 box filter over
     // a fractional origin would average neighbouring pixels and soften every export.
     let cropped: Option<Vec<f32>> = if params.crop.is_full() || src_w == 0 || src_h == 0 {
-        None
+        optics_buf
     } else {
+        let full_scene: &[f32] = optics_buf.as_deref().unwrap_or(image.data());
         let c = params.crop;
         let x0 = ((c.x * src_w as f32).round() as u32).min(src_w - out_w);
         let y0 = ((c.y * src_h as f32).round() as u32).min(src_h - out_h);
         let mut buf = Vec::with_capacity(out_w as usize * out_h as usize * 3);
-        let data = image.data();
         for y in y0..y0 + out_h {
             let start = (y as usize * src_w as usize + x0 as usize) * 3;
-            buf.extend_from_slice(&data[start..start + out_w as usize * 3]);
+            buf.extend_from_slice(&full_scene[start..start + out_w as usize * 3]);
         }
         Some(buf)
     };
-    let (out_w, out_h) = if cropped.is_some() { (out_w, out_h) } else { (src_w, src_h) };
+    let (out_w, out_h) = if params.crop.is_full() || src_w == 0 || src_h == 0 {
+        (src_w, src_h)
+    } else {
+        (out_w, out_h)
+    };
     let spatial_buf: Option<Vec<f32>> = if latent_edit::spatial::has_scene_spatial(&params) && out_w > 0 && out_h > 0 {
         let mut buf = match cropped {
             Some(c) => c,

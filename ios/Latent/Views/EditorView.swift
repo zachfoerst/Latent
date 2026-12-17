@@ -6,7 +6,7 @@ struct EditorView: View {
     let core: Core
 
     enum Tool: String, CaseIterable, Identifiable {
-        case light = "Light", color = "Color", detail = "Detail", crop = "Crop", cull = "Cull"
+        case light = "Light", color = "Color", detail = "Detail", optics = "Optics", crop = "Crop", cull = "Cull"
         var id: String { rawValue }
     }
 
@@ -380,6 +380,29 @@ struct EditorView: View {
                                     onChange: requestRender, onCommit: commit)
                         ParamSlider(label: "Chroma NR", value: $params.chroma_nr, range: 0...100, valueText: String(format: "%.0f", params.chroma_nr), step: 1,
                                     onChange: requestRender, onCommit: commit)
+                    }
+                }
+                .frame(maxHeight: 210)
+            case .optics:
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ParamSlider(label: "Distortion", value: $params.optics.distortion, range: -100...100, valueText: String(format: "%+.0f", params.optics.distortion), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Vignette", value: $params.optics.vignette, range: -100...100, valueText: String(format: "%+.0f", params.optics.vignette), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Midpoint", value: $params.optics.vignette_midpoint, range: 0...100, valueText: String(format: "%.0f", params.optics.vignette_midpoint), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Red/Cyan CA", value: $params.optics.ca_red, range: -100...100, valueText: String(format: "%+.0f", params.optics.ca_red), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Blue/Yel CA", value: $params.optics.ca_blue, range: -100...100, valueText: String(format: "%+.0f", params.optics.ca_blue), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Defringe Prp", value: $params.optics.defringe_purple, range: 0...100, valueText: String(format: "%.0f", params.optics.defringe_purple), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        ParamSlider(label: "Defringe Grn", value: $params.optics.defringe_green, range: 0...100, valueText: String(format: "%.0f", params.optics.defringe_green), step: 1,
+                                    onChange: requestRender, onCommit: commit)
+                        Toggle("Auto-crop distortion corners", isOn: $params.optics.auto_scale)
+                            .font(.subheadline)
+                            .onChange(of: params.optics.auto_scale) { _, _ in commit() }
                     }
                 }
                 .frame(maxHeight: 210)

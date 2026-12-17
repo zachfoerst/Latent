@@ -16,6 +16,7 @@
 #include <array>
 #include <cmath>
 
+class QCheckBox;
 class QComboBox;
 class QLabel;
 class QPushButton;
@@ -165,6 +166,25 @@ private:
     QLabel *m_sharpenThresholdLabel = nullptr;
     QLabel *m_lumaNrLabel = nullptr;
     QLabel *m_chromaNrLabel = nullptr;
+
+    // Optics tab (Distortion, Vignetting, Lateral CA, Defringe)
+    QSlider *m_opticsDistortion = nullptr;
+    QSlider *m_opticsDistortionK2 = nullptr;
+    QSlider *m_opticsVignette = nullptr;
+    QSlider *m_opticsVignetteMid = nullptr;
+    QSlider *m_opticsCaRed = nullptr;
+    QSlider *m_opticsCaBlue = nullptr;
+    QSlider *m_opticsDefringePurple = nullptr;
+    QSlider *m_opticsDefringeGreen = nullptr;
+    QLabel *m_opticsDistortionLabel = nullptr;
+    QLabel *m_opticsDistortionK2Label = nullptr;
+    QLabel *m_opticsVignetteLabel = nullptr;
+    QLabel *m_opticsVignetteMidLabel = nullptr;
+    QLabel *m_opticsCaRedLabel = nullptr;
+    QLabel *m_opticsCaBlueLabel = nullptr;
+    QLabel *m_opticsDefringePurpleLabel = nullptr;
+    QLabel *m_opticsDefringeGreenLabel = nullptr;
+    QCheckBox *m_opticsAutoScale = nullptr;
 
     // Footer
     QLabel *m_cropLabel = nullptr;

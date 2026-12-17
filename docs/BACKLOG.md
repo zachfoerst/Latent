@@ -249,6 +249,11 @@ clarity, sharpening, noise reduction.
 ### P4-3 Optics
 Spec §8. Lens profiles, distortion, vignetting, chromatic aberration.
 
+- **Done:** Full-frame scene-linear optical correction stage (`crates/latent-edit/src/optics.rs`) running before crop across CPU, Metal/wgpu GPU, full-resolution export, smart previews, desktop Qt, and iOS:
+  - `OpticsParams` inside `latent-edit/v2` (`Field::Optics`, backward-compatible default identity): Brown-Conrady radial distortion (`distortion`, `distortion_k2`) with automatic corner-fill zoom (`auto_scale`), single-pass Catmull-Rom bicubic fused radial distortion + Red/Cyan & Blue/Yellow transverse chromatic aberration (`ca_red`, `ca_blue`), multiplicative scene-linear radial vignetting (`vignette`, `vignette_midpoint`), and luminance-edge-gated axial purple/green defringe (`defringe_purple`, `defringe_green`).
+  - `LensProfile` & `LensProfileRegistry` with focal-length zoom interpolation, EXIF auto-matching, built-in profiles (`ricoh-gr-18mm`, `panasonic-s-20-60mm`, `canon-powershot-v1`, `om-tg7-lens`), and JSON profile I/O (`load_lens_profile` / `save_lens_profile`).
+  - CLI (`--lens-profile`, `--focal-mm`, `--distortion`, `--distortion-k2`, `--vignette`, `--vignette-midpoint`, `--ca-red`, `--ca-blue`, `--defringe-purple`, `--defringe-green`, `--no-auto-scale`, and `latent lens-profiles [file]`), Desktop C ABI v9 + 5th **Optics** tab in Qt `EditPanel`, and iOS `Models.swift` + **Optics** tool tab in `EditorView.swift`.
+
 ### P4-4 Presets and LUTs
 Spec §8. Create/save/import/export presets; `.cube` and `.3dl` LUT import with domain and
 colour-space validation, correct interpolation, intensity, and clear rejection of malformed
