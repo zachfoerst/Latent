@@ -1001,6 +1001,8 @@ dependencies = [
  "latent-gpu",
  "latent-meta",
  "latent-raw",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

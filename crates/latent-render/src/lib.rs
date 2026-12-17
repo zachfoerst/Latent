@@ -31,8 +31,10 @@
 #![deny(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod benchmark;
 pub mod export;
 pub mod gpu;
+pub mod profile_io;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -60,11 +62,17 @@ pub enum RenderMode {
 
 // Re-exported so callers can configure a decode and query the decoder without depending on
 // latent-raw directly. `pub use` also brings the names into this module's scope.
-pub use latent_raw::{
-    camera_count, camera_in_libraw_table, decoder_summary, dng_version_text, libraw_version,
-    looks_like_raw, supported_cameras as camera_list, DecodeOptions, Demosaic, HighlightMode,
-    OutputSpace, RawFileInfo, KNOWN_RAW_EXTENSIONS,
+pub use benchmark::{
+    benchmark_demosaic_and_highlights, measure_demosaic_metrics, measure_highlight_metrics,
+    DemosaicBenchRow, DemosaicBenchmarkReport, HighlightBenchRow,
 };
+pub use latent_raw::{
+    audit_priority_cameras, camera_count, camera_in_libraw_table, decoder_summary,
+    dng_version_text, libraw_version, looks_like_raw, supported_cameras as camera_list,
+    CameraMatrixMode, DecodeOptions, Demosaic, HighlightMode, OutputSpace, PriorityCameraStatus,
+    RawFileInfo, KNOWN_RAW_EXTENSIONS,
+};
+pub use profile_io::{load_camera_profile, save_camera_profile_json, CameraProfileFile};
 
 /// Samples per pixel the phase-1 pipeline expects from the decoder.
 const EXPECTED_CHANNELS: u32 = 3;
@@ -396,6 +404,22 @@ pub fn identify(path: &Path) -> Result<(SourceMetadata, RawFileInfo)> {
 /// decoder hands back something other than the linear 16-bit ProPhoto data this pipeline
 /// is built on — silently continuing would produce wrong colours.
 pub fn decode_to_working_space(path: &Path, options: &DecodeOptions) -> Result<WorkingImage> {
+    decode_to_working_space_with_profile(path, options, None)
+}
+
+/// Decode a file into the scene-linear ACEScg working space with an optional camera profile.
+///
+/// - When `camera_profile` is `Some(CameraProfileFile::Icc(path))`, the ICC/ICM camera
+///   input profile is handed directly to LibRaw (`-p`) so the sensor-to-PCS transform uses
+///   the calibrated camera profile instead of the generic built-in matrix.
+/// - When `camera_profile` is `Some(CameraProfileFile::CalibratedJson(profile))`, the
+///   validated 3×3 AP1 calibration matrix (and optional exposure offset) is applied in
+///   scene-linear ACEScg immediately after the working-space conversion.
+pub fn decode_to_working_space_with_profile(
+    path: &Path,
+    options: &DecodeOptions,
+    camera_profile: Option<&CameraProfileFile>,
+) -> Result<WorkingImage> {
     let mut timings = Timings::default();
 
     let t = Instant::now();
@@ -420,14 +444,22 @@ pub fn decode_to_working_space(path: &Path, options: &DecodeOptions) -> Result<W
         });
     }
 
+    let icc_path = match camera_profile {
+        Some(CameraProfileFile::Icc(p)) => Some(p.as_path()),
+        _ => None,
+    };
+
     let t = Instant::now();
-    let decoded = file.decode(options)?;
+    let decoded = file.decode_with_icc_profile(options, icc_path)?;
     timings.decode = t.elapsed();
 
     validate_decode(&decoded, path)?;
 
     let t = Instant::now();
-    let image = to_working_space(&decoded);
+    let mut image = to_working_space(&decoded);
+    if let Some(CameraProfileFile::CalibratedJson(cal)) = camera_profile {
+        cal.apply_in_place(&mut image);
+    }
     timings.to_working_space = t.elapsed();
     timings.total = timings.sum();
 
@@ -494,11 +526,11 @@ fn validate_decode(decoded: &DecodedRaw, path: &Path) -> Result<()> {
             })
         }
     }
-    if !decoded.report.used_camera_matrix {
+    if !decoded.report.used_camera_matrix && !decoded.report.used_camera_profile {
         return Err(Error::Engine {
             context: ctx,
-            detail: "decoder did not apply a camera matrix, so its output is camera-native rather \
-                     than a calibrated colour space; refusing to guess a conversion"
+            detail: "decoder did not apply a camera matrix or input ICC profile, so its output is \
+                     camera-native rather than a calibrated colour space; refusing to guess"
                 .to_string(),
         });
     }
@@ -558,6 +590,18 @@ pub fn render(
     options: &RenderOptions,
 ) -> Result<RenderResult> {
     let working = decode_to_working_space(path, &options.decode)?;
+    render_working(working, display, options, path)
+}
+
+/// Decode a file with an explicit camera profile (`.icc`/`.icm` or calibrated `.json`)
+/// and render it to display-referred 8-bit RGB.
+pub fn render_with_camera_profile(
+    path: &Path,
+    display: &DisplayProfile,
+    options: &RenderOptions,
+    camera_profile: Option<&CameraProfileFile>,
+) -> Result<RenderResult> {
+    let working = decode_to_working_space_with_profile(path, &options.decode, camera_profile)?;
     render_working(working, display, options, path)
 }
 
@@ -872,10 +916,12 @@ mod tests {
             report: DecodeReport {
                 output_space: 4, // linear ProPhoto
                 demosaic_quality: 3,
+                highlight_mode: 0,
                 half_size: false,
                 bits: 16,
                 colors: EXPECTED_CHANNELS,
                 used_camera_matrix: true,
+                used_camera_profile: false,
                 used_camera_wb: true,
                 auto_bright_disabled: true,
                 gamma_exponent: 1.0,

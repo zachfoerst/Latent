@@ -223,6 +223,13 @@ others), highlight reconstruction, and calibrated per-camera input profiles. Ver
 priority cameras against real files: Panasonic Lumix S9 and S1R II (RW2), Canon PowerShot V1
 (CR3), OM System TG-7 (ORF), Ricoh GR IV and GR Digital IV (DNG).
 
+- **Shipped (tooling & pipeline):**
+  - Expanded `latent-raw` C++ shim and `DecodeOptions` to expose all 7 verified LibRaw 0.22.3 Bayer demosaic algorithms (`Fast`, `Vng`, `Ppg`, `Ahd`, `Dcb`, `Dht`, `Aahd`), full highlight modes (`Clip`, `Unclip`, `Blend`, `Reconstruct(3..=9)`), `green_matching`, `dcb_iterations`/`dcb_enhance`, `CameraMatrixMode`, and ICC input camera-profile pass-through (`camera_profile` / `-p`).
+  - Added `latent_color::CameraProfile` & `CameraProfileRegistry` (validated neutral-preserving scene-linear AP1 3×3 calibration matrices + optional EV offset) and `.json`/`.icc`/`.icm` profile I/O (`load_camera_profile`, `decode_to_working_space_with_profile`, `render_with_camera_profile`) in `latent-render`.
+  - Added `latent_render::benchmark_demosaic_and_highlights` and CLI commands `latent demosaic-bench <file>`, `latent camera-audit`, plus `--demosaic`, `--highlight`, `--camera-profile`, and `--green-matching` flags on `latent render`.
+  - Live LibRaw 0.22.3 audit (`latent camera-audit`): Panasonic Lumix S9 (`Panasonic DC-S9`), OM System TG-7 (`Olympus TG-7`), and Ricoh GR Digital IV are listed; Ricoh GR IV decodes via standard native DNG tags; Panasonic Lumix S1R II (`DC-S1RM2`) and Canon PowerShot V1 (`CR3`) are not yet in LibRaw 0.22.3's camera table (pending newer LibRaw or DNG conversion).
+- **Remaining (owner hardware verification):** Run `latent demosaic-bench` and visual/ColourChecker verification against real RAW samples from the 6 priority bodies once available (kept out of the repo per spec §12).
+
 ### P4-2 Looks and tone
 Spec §5. Neutral/Standard/Portrait/Vivid looks, highlight/shadow controls, curves, HSL, levels,
 clarity, sharpening, noise reduction.

@@ -20,6 +20,7 @@
 #![warn(clippy::all)]
 
 pub mod aces;
+pub mod camera_profile;
 #[cfg(feature = "lcms")]
 pub mod cms;
 #[cfg(feature = "lcms")]
@@ -30,6 +31,7 @@ pub mod spaces;
 pub mod tone;
 
 pub use aces::{segmented_spline_c5_fwd, segmented_spline_c9_fwd, AcesRrtOdt};
+pub use camera_profile::{CameraProfile, CameraProfileRegistry, CameraProfileSource};
 #[cfg(feature = "lcms")]
 pub use cms::{
     adobe_rgb_profile_bytes, display_p3_profile_bytes, lcms_version, prophoto_rgb_profile_bytes,

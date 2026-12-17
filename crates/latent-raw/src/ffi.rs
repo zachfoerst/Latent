@@ -80,6 +80,12 @@ pub struct RawOptionsC {
     pub four_color_rgb: i32,
     pub user_flip: i32,
     pub bright: f32,
+    pub dcb_iterations: i32,
+    pub dcb_enhance: i32,
+    pub green_matching: i32,
+    pub use_camera_matrix: i32,
+    pub _pad: i32,
+    pub camera_profile_path: *const c_char,
 }
 
 #[repr(C)]
@@ -106,9 +112,12 @@ pub struct DecodeReportC {
     pub used_camera_matrix: i32,
     pub used_camera_wb: i32,
     pub auto_bright_disabled: i32,
+    pub highlight_mode: i32,
+    pub used_camera_profile: i32,
     pub gamma_exponent: f32,
     pub gamma_slope: f32,
     pub bright: f32,
+    pub _pad: i32,
     pub pixels: u64,
     pub bytes: u64,
 }
@@ -175,9 +184,9 @@ mod layout_sanity {
         // 520 bytes of fixed strings + 4 floats + i64 + i32 + 14 u32 + cam_xyz(48)
         // + cam_mul(16) + i32 + 4 u32, rounded up to the struct's 8-byte alignment.
         assert_eq!(size_of::<RawInfoC>(), 688);
-        assert_eq!(size_of::<RawOptionsC>(), 36);
+        assert_eq!(size_of::<RawOptionsC>(), 64);
         assert_eq!(size_of::<RawImageC>(), 40);
-        assert_eq!(size_of::<DecodeReportC>(), 64);
+        assert_eq!(size_of::<DecodeReportC>(), 72);
     }
 
     #[test]
@@ -194,5 +203,7 @@ mod layout_sanity {
         assert_eq!(offset_of!(RawImageC, data_size), 24);
         assert_eq!(offset_of!(RawImageC, data), 32);
         assert_eq!(offset_of!(RawOptionsC, bright), 32);
+        assert_eq!(offset_of!(RawOptionsC, camera_profile_path), 56);
+        assert_eq!(offset_of!(DecodeReportC, pixels), 56);
     }
 }

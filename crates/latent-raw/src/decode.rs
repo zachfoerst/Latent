@@ -57,30 +57,81 @@ impl OutputSpace {
 
 /// Demosaicing method, mapped onto LibRaw's `user_qual`.
 ///
-/// LibRaw's own decoder selects the algorithm from this number: 0 is bilinear, 3 is AHD,
-/// and higher values reach its more expensive methods. Latent names the three settings it
-/// has actually exercised rather than exposing a raw 0-10 dial whose upper half is
-/// unverified.
+/// Covers all built-in LibRaw Bayer demosaic algorithms (0..4, 11, 12). `Ahd` is the
+/// fast general-purpose default; `Dht` and `Dcb` reduce zippering and colour moiré on
+/// high-frequency detail; `Aahd` offers a sharper AHD variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Demosaic {
-    /// Fast bilinear interpolation. Visible zippering on fine detail; useful for
-    /// interactive low-quality passes.
+    /// Fast bilinear interpolation (`user_qual = 0`). Useful for interactive low-quality passes.
     Fast,
-    /// Adaptive Homogeneity-Directed. The phase-1 default: good quality at a cost that
-    /// keeps a full-size decode interactive.
+    /// Variable Number of Gradients (`user_qual = 1`).
+    Vng,
+    /// Patterned Pixel Grouping (`user_qual = 2`). Fast, sharp on edges.
+    Ppg,
+    /// Adaptive Homogeneity-Directed (`user_qual = 3`). Balanced default.
     #[default]
     Ahd,
-    /// LibRaw's most expensive method. Slower; not the default.
+    /// Directional Color Balance (`user_qual = 4`, with refinement iterations + enhance).
+    Dcb,
+    /// Directional Homogeneity-Directed (`user_qual = 11`). Flagship low-artifact Bayer demosaic.
+    Dht,
+    /// Modified AHD (`user_qual = 12`). High detail with controlled chroma artifacts.
+    Aahd,
+    /// Alias for the highest-quality built-in Bayer demosaic (`Dht`, `user_qual = 11`).
     Best,
 }
 
 impl Demosaic {
+    /// Every distinct built-in Bayer demosaic algorithm, in benchmark order.
+    pub const ALL_ALGORITHMS: [Demosaic; 7] = [
+        Demosaic::Fast,
+        Demosaic::Vng,
+        Demosaic::Ppg,
+        Demosaic::Ahd,
+        Demosaic::Dcb,
+        Demosaic::Dht,
+        Demosaic::Aahd,
+    ];
+
     /// LibRaw `user_qual` value.
     pub fn quality(self) -> i32 {
         match self {
             Demosaic::Fast => 0,
+            Demosaic::Vng => 1,
+            Demosaic::Ppg => 2,
             Demosaic::Ahd => 3,
-            Demosaic::Best => 10,
+            Demosaic::Dcb => 4,
+            Demosaic::Dht | Demosaic::Best => 11,
+            Demosaic::Aahd => 12,
+        }
+    }
+
+    /// Short CLI/wire name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Demosaic::Fast => "fast",
+            Demosaic::Vng => "vng",
+            Demosaic::Ppg => "ppg",
+            Demosaic::Ahd => "ahd",
+            Demosaic::Dcb => "dcb",
+            Demosaic::Dht => "dht",
+            Demosaic::Aahd => "aahd",
+            Demosaic::Best => "best",
+        }
+    }
+
+    /// Parse a demosaic name (case-insensitive).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fast" | "bilinear" | "linear" => Some(Demosaic::Fast),
+            "vng" => Some(Demosaic::Vng),
+            "ppg" => Some(Demosaic::Ppg),
+            "ahd" => Some(Demosaic::Ahd),
+            "dcb" => Some(Demosaic::Dcb),
+            "dht" => Some(Demosaic::Dht),
+            "aahd" => Some(Demosaic::Aahd),
+            "best" => Some(Demosaic::Best),
+            _ => None,
         }
     }
 
@@ -88,32 +139,61 @@ impl Demosaic {
     pub fn label(self) -> &'static str {
         match self {
             Demosaic::Fast => "bilinear (fast)",
+            Demosaic::Vng => "VNG",
+            Demosaic::Ppg => "PPG",
             Demosaic::Ahd => "AHD",
-            Demosaic::Best => "LibRaw best",
+            Demosaic::Dcb => "DCB",
+            Demosaic::Dht => "DHT",
+            Demosaic::Aahd => "AAHD",
+            Demosaic::Best => "DHT (best)",
         }
     }
 }
 
-/// How the decoder should treat pixels at or above sensor saturation.
+/// How the decoder should treat pixels at or above sensor saturation (LibRaw `-H`).
 ///
-/// Phase 1 only offers "clip" and "blend". LibRaw's reconstruct modes (-H 3..9) invent
-/// highlight colour by interpolation, and doing that silently would be exactly the kind
-/// of fabricated data the specification rules out; if it is ever enabled it has to be a
-/// visible user choice.
+/// `Clip` is the conservative default (zero invented data). `Unclip`, `Blend`, and
+/// `Reconstruct(3..=9)` are explicit opt-ins for recovering highlight detail when one or
+/// two channels clip before the third.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum HighlightMode {
-    /// Clip at the white level. No invented data.
+    /// Clip at the white level (`-H 0`). No invented data.
     #[default]
     Clip,
-    /// Blend clipped channels towards the unclipped ones. LibRaw `-H 1`.
+    /// Leave highlights unclipped without scaling (`-H 1`).
+    Unclip,
+    /// Blend clipped channels towards the unclipped ones (`-H 2`). Smooth roll-off.
     Blend,
+    /// Reconstruct clipped highlights (`-H 3..=9`, clamped; `5` is balanced rebuild).
+    Reconstruct(u8),
 }
 
 impl HighlightMode {
-    fn shim_code(self) -> i32 {
+    /// LibRaw `-H` integer code.
+    pub fn shim_code(self) -> i32 {
         match self {
             HighlightMode::Clip => 0,
-            HighlightMode::Blend => 1,
+            HighlightMode::Unclip => 1,
+            HighlightMode::Blend => 2,
+            HighlightMode::Reconstruct(level) => i32::from(level.clamp(3, 9)),
+        }
+    }
+
+    /// Parse a highlight mode name (`clip`, `unclip`, `blend`, `reconstruct`, `reconstruct:5`).
+    pub fn parse(s: &str) -> Option<Self> {
+        let lower = s.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "clip" => Some(HighlightMode::Clip),
+            "unclip" => Some(HighlightMode::Unclip),
+            "blend" => Some(HighlightMode::Blend),
+            "reconstruct" | "rebuild" => Some(HighlightMode::Reconstruct(5)),
+            _ => {
+                let rest = lower
+                    .strip_prefix("reconstruct:")
+                    .or_else(|| lower.strip_prefix("rebuild:"))?;
+                let level: u8 = rest.parse().ok()?;
+                Some(HighlightMode::Reconstruct(level.clamp(3, 9)))
+            }
         }
     }
 
@@ -121,7 +201,31 @@ impl HighlightMode {
     pub fn label(self) -> &'static str {
         match self {
             HighlightMode::Clip => "clip",
+            HighlightMode::Unclip => "unclip",
             HighlightMode::Blend => "blend",
+            HighlightMode::Reconstruct(_) => "reconstruct",
+        }
+    }
+}
+
+/// How LibRaw applies the camera's colour matrix (`use_camera_matrix`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CameraMatrixMode {
+    /// Disable camera matrix (`0`).
+    Off,
+    /// Use embedded/DNG camera matrix when present (`1`, default).
+    #[default]
+    Embedded,
+    /// Always use the camera matrix, even when an embedded profile exists (`3`).
+    Force,
+}
+
+impl CameraMatrixMode {
+    fn shim_code(self) -> i32 {
+        match self {
+            CameraMatrixMode::Off => 0,
+            CameraMatrixMode::Embedded => 1,
+            CameraMatrixMode::Force => 3,
         }
     }
 }
@@ -153,6 +257,14 @@ pub struct DecodeOptions {
     pub flip: Option<u32>,
     /// Brightness multiplier passed to the decoder. 1.0 leaves the data untouched.
     pub bright: f32,
+    /// DCB refinement passes (0..=10, used when `demosaic == Demosaic::Dcb`).
+    pub dcb_iterations: u8,
+    /// Enable DCB colour-enhancement pass (used when `demosaic == Demosaic::Dcb`).
+    pub dcb_enhance: bool,
+    /// Equalise Bayer G1/G2 channels to suppress maze artifacts on mismatched green channels.
+    pub green_matching: bool,
+    /// Camera colour-matrix handling.
+    pub camera_matrix: CameraMatrixMode,
 }
 
 impl Default for DecodeOptions {
@@ -167,6 +279,10 @@ impl Default for DecodeOptions {
             four_color_rgb: false,
             flip: None,
             bright: 1.0,
+            dcb_iterations: 2,
+            dcb_enhance: true,
+            green_matching: false,
+            camera_matrix: CameraMatrixMode::default(),
         }
     }
 }
@@ -200,6 +316,11 @@ impl DecodeOptions {
         out.four_color_rgb = i32::from(self.four_color_rgb);
         out.user_flip = self.flip.map_or(-1, |f| f as i32);
         out.bright = self.bright;
+        out.dcb_iterations = i32::from(self.dcb_iterations.min(10));
+        out.dcb_enhance = i32::from(self.dcb_enhance);
+        out.green_matching = i32::from(self.green_matching);
+        out.use_camera_matrix = self.camera_matrix.shim_code();
+        out.camera_profile_path = std::ptr::null();
     }
 }
 
@@ -223,6 +344,10 @@ pub struct DecodeReport {
     pub used_camera_wb: bool,
     /// Whether automatic brightening was disabled.
     pub auto_bright_disabled: bool,
+    /// Highlight mode (`-H`) actually applied by the decoder.
+    pub highlight_mode: i32,
+    /// Whether an external/embedded ICC camera profile was passed to LibRaw.
+    pub used_camera_profile: bool,
     /// Gamma exponent applied by the decoder. 1.0 means linear.
     pub gamma_exponent: f32,
     /// Gamma slope applied by the decoder. 1.0 means linear.
@@ -246,6 +371,8 @@ impl DecodeReport {
             used_camera_matrix: c.used_camera_matrix != 0,
             used_camera_wb: c.used_camera_wb != 0,
             auto_bright_disabled: c.auto_bright_disabled != 0,
+            highlight_mode: c.highlight_mode,
+            used_camera_profile: c.used_camera_profile != 0,
             gamma_exponent: c.gamma_exponent,
             gamma_slope: c.gamma_slope,
             bright: c.bright,
@@ -266,14 +393,16 @@ impl DecodeReport {
     /// One-line description for logs, the UI status bar and test failures.
     pub fn summary(&self) -> String {
         format!(
-            "LibRaw decode: {space} {bits}-bit x{colors}, demosaic=user_qual {q}, camera matrix={cm}, camera WB={wb}, auto-bright disabled={ab}, gamma={g}/{gs}, bright={b}, {px} pixels / {by} bytes",
+            "LibRaw decode: {space} {bits}-bit x{colors}, demosaic=user_qual {q}, highlight=-H {hm}, camera matrix={cm}, camera profile={cp}, camera WB={wb}, auto-bright disabled={ab}, gamma={g}/{gs}, bright={b}, {px} pixels / {by} bytes",
             space = OutputSpace::from_shim_code(self.output_space)
                 .map(|s| s.label())
                 .unwrap_or("unknown colour space"),
             bits = self.bits,
             colors = self.colors,
             q = self.demosaic_quality,
+            hm = self.highlight_mode,
             cm = self.used_camera_matrix,
+            cp = self.used_camera_profile,
             wb = self.used_camera_wb,
             ab = self.auto_bright_disabled,
             g = self.gamma_exponent,

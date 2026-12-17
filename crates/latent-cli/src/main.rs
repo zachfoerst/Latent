@@ -100,6 +100,8 @@ SETTINGS COMMANDS
 
     thumb  <file> -o <out.jpg>   Extract the embedded camera preview (labelled as such)
     bench  <file>                Measure decode and render time and memory
+    demosaic-bench <file>        Benchmark all 7 Bayer demosaic algorithms & highlight modes
+    camera-audit                 Audit LibRaw support for the 6 priority camera models
 
 SESSION COMMANDS
     session new <name>    Create a Capture One–style Session under the Sessions root
@@ -125,11 +127,13 @@ RENDER OPTIONS
     -o, --out <path>      Output file (required by render and thumb)
     --gpu                 Run ACES on the GPU (requires a working adapter)
     --half                Half-resolution decode with the fast demosaic
-    --demosaic <name>     fast | ahd | best        (default: ahd)
+    --demosaic <name>     fast | vng | ppg | ahd | dcb | dht | aahd | best (default: ahd)
     --exposure <stops>    Exposure offset in stops (default: 0)
     --ref-white <value>   Fixed reference white; omit to derive one from the image
     --intent <name>       relative | perceptual | absolute (default: relative)
-    --highlight <mode>    clip | blend             (default: clip)
+    --highlight <mode>    clip | unclip | blend | reconstruct[:3..9] (default: clip)
+    --camera-profile <p>  Calibrated camera profile (.json AP1 matrix or .icc/.icm input)
+    --green-matching      Enable LibRaw green-channel equilibration
     --16bit               Write a 16-bit PNG instead of 8-bit
     --high-precision      Evaluate the display transform at 16-bit linear instead of the
                           default fast 8-bit encoded path (~17x slower per pixel)
@@ -218,6 +222,8 @@ fn main() {
         "render" => cmd_render(&args),
         "thumb" => cmd_thumb(&args),
         "bench" => cmd_bench(&args),
+        "demosaic-bench" => cmd_demosaic_bench(&args),
+        "camera-audit" => cmd_camera_audit(),
         "edit" => cmd_edit(&args),
         "meta" => cmd_meta(&args),
         "export" => cmd_export(&args),
@@ -1853,30 +1859,60 @@ fn cmd_render(args: &Args) -> Result<(), String> {
         args.flag(&["o", "out", "output"])
             .ok_or("render requires -o <output.png>")?,
     );
-    let library = args.open_library()?;
     let request = render_request(args)?;
+    let camera_profile = match args.flag(&["camera-profile"]) {
+        Some(p) => Some(
+            latent_render::load_camera_profile(Path::new(p)).map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
 
     let started = Instant::now();
-    let rendered = library
-        .render_path(&path, &request)
-        .map_err(|e| e.to_string())?;
+    let (image, report, provenance) = if let Some(ref cam_prof) = camera_profile {
+        let display = match args.display_icc()? {
+            Some(bytes) => latent_color::DisplayProfile::from_display_icc(bytes)
+                .map_err(|e| e.to_string())?,
+            None => latent_color::DisplayProfile::srgb_fallback(),
+        };
+        let opts = latent_render::RenderOptions {
+            decode: request.decode,
+            exposure_mode: request.exposure_mode,
+            exposure_stops: request.exposure_stops,
+            intent: request.intent,
+            precision: request.precision,
+            edits: request.edits_override.unwrap_or_default(),
+            mode: request.mode,
+        };
+        let res = latent_render::render_with_camera_profile(&path, &display, &opts, Some(cam_prof))
+            .map_err(|e| e.to_string())?;
+        (res.image, res.report, latent_core::meta::PreviewKind::LatentRender)
+    } else {
+        let library = args.open_library()?;
+        let rendered = library
+            .render_path(&path, &request)
+            .map_err(|e| e.to_string())?;
+        (rendered.image, rendered.report, rendered.provenance)
+    };
     let wall = started.elapsed();
 
     let sixteen = args.boolean(&["16bit", "16"]);
-    write_png(&out, &rendered.image, sixteen)?;
+    write_png(&out, &image, sixteen)?;
 
     if !args.boolean(&["quiet", "q"]) {
-        print!("{}", rendered.report.describe());
+        if let Some(ref cam_prof) = camera_profile {
+            println!("camera profile: {}", cam_prof.label());
+        }
+        print!("{}", report.describe());
         println!("wrote {} ({}x{}, {}) in {:?}",
             out.display(),
-            rendered.image.width(),
-            rendered.image.height(),
+            image.width(),
+            image.height(),
             if sixteen { "16-bit PNG" } else { "8-bit PNG" },
             wall,
         );
         println!("resident set after render: {}", sample_rss());
         println!();
-        println!("Provenance: {}", rendered.provenance.label());
+        println!("Provenance: {}", provenance.label());
     }
     Ok(())
 }
@@ -1970,19 +2006,65 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_demosaic_bench(args: &Args) -> Result<(), String> {
+    let path = PathBuf::from(args.positional(1)?);
+    let mut base = DecodeOptions::full_quality();
+    if args.boolean(&["green-matching"]) {
+        base.green_matching = true;
+    }
+    let report = latent_render::benchmark_demosaic_and_highlights(&path, &base)
+        .map_err(|e| e.to_string())?;
+    print!("{}", report.format_table());
+    Ok(())
+}
+
+fn cmd_camera_audit() -> Result<(), String> {
+    println!("Priority Camera Support Audit");
+    println!("decoder: {}", latent_render::decoder_summary());
+    println!();
+    println!(
+        "{:<26}  {:<6}  {:<14}  {}",
+        "Camera", "Format", "Status", "LibRaw Table Match / Notes"
+    );
+    println!("{}", "-".repeat(86));
+    for status in latent_render::audit_priority_cameras() {
+        let state = if !status.matched_entries.is_empty() {
+            "SUPPORTED"
+        } else if status.is_native_dng {
+            "NATIVE DNG"
+        } else {
+            "NOT LISTED"
+        };
+        let detail = if !status.matched_entries.is_empty() {
+            status.matched_entries.join(", ")
+        } else if status.is_native_dng {
+            "Decodes via standard DNG tags (ColorMatrix1/2, AsShotNeutral)".to_string()
+        } else {
+            "Not in linked LibRaw table; verify with a real RAW or DNG-converted sample".to_string()
+        };
+        println!(
+            "{:<26}  {:<6}  {:<14}  {}",
+            status.name, status.format, state, detail
+        );
+    }
+    Ok(())
+}
+
 fn render_request(args: &Args) -> Result<RenderRequest, String> {
     let default_demosaic = if args.boolean(&["half"]) { "fast" } else { "ahd" };
-    let demosaic = match args.flag(&["demosaic"]).unwrap_or(default_demosaic) {
-        "fast" | "bilinear" => Demosaic::Fast,
-        "ahd" => Demosaic::Ahd,
-        "best" => Demosaic::Best,
-        other => return Err(format!("unknown demosaic {other:?} (try fast, ahd, best)")),
-    };
-    let highlight = match args.flag(&["highlight"]).unwrap_or("clip") {
-        "clip" => HighlightMode::Clip,
-        "blend" => HighlightMode::Blend,
-        other => return Err(format!("unknown highlight mode {other:?} (try clip, blend)")),
-    };
+    let demosaic_str = args.flag(&["demosaic"]).unwrap_or(default_demosaic);
+    let demosaic = Demosaic::parse(demosaic_str).ok_or_else(|| {
+        format!(
+            "unknown demosaic {demosaic_str:?} (try fast, vng, ppg, ahd, dcb, dht, aahd, best)"
+        )
+    })?;
+    let highlight_str = args.flag(&["highlight"]).unwrap_or("clip");
+    let highlight = HighlightMode::parse(highlight_str).ok_or_else(|| {
+        format!(
+            "unknown highlight mode {highlight_str:?} (try clip, unclip, blend, reconstruct, reconstruct:3..9)"
+        )
+    })?;
+    let green_matching = args.boolean(&["green-matching"]);
     let intent = match args.flag(&["intent"]).unwrap_or("relative") {
         "relative" => RenderIntent::RelativeColorimetric,
         "perceptual" => RenderIntent::Perceptual,
@@ -2018,6 +2100,7 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
             demosaic,
             half_size: half,
             highlight,
+            green_matching,
             ..DecodeOptions::default()
         },
         exposure_stops: 0.0,

@@ -107,6 +107,59 @@ pub fn decoder_summary() -> String {
     )
 }
 
+/// Readiness of one priority camera against the linked LibRaw build (spec §4 / P4-1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriorityCameraStatus {
+    /// Human-readable camera name.
+    pub name: &'static str,
+    /// Native RAW format extension.
+    pub format: &'static str,
+    /// Whether the camera shoots native DNG (decoded via LibRaw's generic DNG pipeline even
+    /// without a camera-specific row).
+    pub is_native_dng: bool,
+    /// Matching rows found in the linked LibRaw camera table.
+    pub matched_entries: Vec<String>,
+}
+
+impl PriorityCameraStatus {
+    /// True when the linked LibRaw build has either an explicit camera-table row or native DNG support.
+    pub fn decoder_ready(&self) -> bool {
+        !self.matched_entries.is_empty() || self.is_native_dng
+    }
+}
+
+/// Audit the owner's six P4-1 priority cameras against the linked LibRaw camera table.
+pub fn audit_priority_cameras() -> Vec<PriorityCameraStatus> {
+    let table = supported_cameras();
+    let specs: &[(&str, &str, bool, &[&str])] = &[
+        ("Panasonic Lumix S9", "RW2", false, &["dc-s9", "lumix s9"]),
+        ("Panasonic Lumix S1R II", "RW2", false, &["dc-s1rm2", "s1r ii", "s1rii", "s1rm2"]),
+        ("Canon PowerShot V1", "CR3", false, &["powershot v1"]),
+        ("OM System TG-7", "ORF", false, &["tg-7"]),
+        ("Ricoh GR IV", "DNG", true, &["gr iv"]),
+        ("Ricoh GR Digital IV", "DNG", true, &["gr digital iv", "gr digital 4"]),
+    ];
+    specs
+        .iter()
+        .map(|&(name, format, is_native_dng, needles)| {
+            let matched_entries = table
+                .iter()
+                .filter(|entry| {
+                    let lower = entry.to_ascii_lowercase();
+                    needles.iter().any(|n| lower.contains(n))
+                })
+                .cloned()
+                .collect();
+            PriorityCameraStatus {
+                name,
+                format,
+                is_native_dng,
+                matched_entries,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
