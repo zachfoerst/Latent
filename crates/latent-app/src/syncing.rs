@@ -99,6 +99,10 @@ fn build_smart_preview(path: &Path, asset_id: &str, long_edge: u32) -> Result<(V
         working_space_version: latent_color::WORKING_SPACE_VERSION.into(),
         mantissa_bits: 0,
         as_shot_kelvin: working.as_shot_kelvin(),
+        force_v1: std::env::var_os("LATENT_SMARTPREVIEW_FORCE_V1").is_some(),
+        log_steps_per_stop: 0,
+        detail_qstep: 0,
+        dwt_levels: 0,
     };
     let t = Instant::now();
     let (w, h) = (working.image.width(), working.image.height());
