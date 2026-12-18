@@ -105,6 +105,9 @@ SETTINGS COMMANDS
     lens-profiles [file]         List built-in lens profiles (or match EXIF of <file>)
     preset <subcommand>          Manage reusable presets: list | create | apply | export | import | delete
     lut inspect <file>           Validate & inspect a .cube (1D/3D) or .3dl LUT file
+    recipe <subcommand>          Manage export recipes: list | show | export | import | delete
+    batch-export <recipe> --dest <dir> [--all | <id|file> ...]
+                                 Batch-export catalog photos using an export recipe
 
 SESSION COMMANDS
     session new <name>    Create a Capture One–style Session under the Sessions root
@@ -234,6 +237,8 @@ fn main() {
         "lens-profiles" => cmd_lens_profiles(&args),
         "preset" => cmd_preset(&args),
         "lut" => cmd_lut(&args),
+        "recipe" => cmd_recipe(&args),
+        "batch-export" => cmd_batch_export(&args),
         "edit" => cmd_edit(&args),
         "meta" => cmd_meta(&args),
         "export" => cmd_export(&args),
@@ -2316,6 +2321,173 @@ fn cmd_lut(args: &Args) -> Result<(), String> {
         "  probe(0.5):  [{:.4}, {:.4}, {:.4}]",
         mid[0], mid[1], mid[2]
     );
+    Ok(())
+}
+
+fn recipe_library(args: &Args) -> latent_render::RecipeLibrary {
+    let dir = args
+        .flag(&["recipes-dir"])
+        .map(PathBuf::from)
+        .unwrap_or_else(latent_render::default_recipes_dir);
+    latent_render::RecipeLibrary::new(dir)
+}
+
+fn cmd_recipe(args: &Args) -> Result<(), String> {
+    let sub = args.positional.get(1).map(|s| s.as_str()).unwrap_or("list");
+    let lib = recipe_library(args);
+    match sub {
+        "list" => {
+            let list = lib.list().map_err(|e| e.to_string())?;
+            println!("Export recipes ({}, user dir: {}):", list.len(), lib.dir().display());
+            println!("{:<26}  {:<12}  {:<14}  {}", "ID", "Format", "Profile", "Name");
+            println!("{}", "-".repeat(86));
+            for r in list {
+                let fmt = match r.container {
+                    latent_render::RecipeContainer::Jpeg { quality } => format!("JPEG q{quality}"),
+                    latent_render::RecipeContainer::Tiff8 => "TIFF 8-bit".to_string(),
+                    latent_render::RecipeContainer::Tiff16 => "TIFF 16-bit".to_string(),
+                };
+                println!(
+                    "{:<26}  {:<12}  {:<14}  {}",
+                    r.id,
+                    fmt,
+                    r.profile.to_export_profile().label(),
+                    r.name
+                );
+            }
+            Ok(())
+        }
+        "show" => {
+            let id_or_path = args.positional(2)?;
+            let r = lib.resolve(&id_or_path).map_err(|e| e.to_string())?;
+            let json = r.to_json_pretty().map_err(|e| e.to_string())?;
+            println!("{json}");
+            Ok(())
+        }
+        "export" => {
+            let id = args.positional(2)?;
+            let out = PathBuf::from(
+                args.flag(&["o", "out", "output"])
+                    .ok_or("recipe export requires -o <out.json>")?,
+            );
+            let r = lib.export(&id, &out).map_err(|e| e.to_string())?;
+            println!("exported recipe `{}` ({}) to {}", r.id, r.name, out.display());
+            Ok(())
+        }
+        "import" => {
+            let src = PathBuf::from(args.positional(2)?);
+            let (r, dest) = lib.import(&src).map_err(|e| e.to_string())?;
+            println!("imported recipe `{}` ({}) -> {}", r.id, r.name, dest.display());
+            Ok(())
+        }
+        "delete" => {
+            let id = args.positional(2)?;
+            lib.delete(&id).map_err(|e| e.to_string())?;
+            println!("deleted user recipe `{id}`");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown recipe subcommand {other:?} (try list, show, export, import, delete)"
+        )),
+    }
+}
+
+fn cmd_batch_export(args: &Args) -> Result<(), String> {
+    let recipe_ref = args.positional(1)?;
+    let dest_dir = PathBuf::from(
+        args.flag(&["dest", "o", "out"])
+            .ok_or("batch-export requires --dest <dir>")?,
+    );
+    let rlib = recipe_library(args);
+    let mut recipe = rlib.resolve(&recipe_ref).map_err(|e| e.to_string())?;
+
+    if let Some(conflict) = args.flag(&["conflict"]) {
+        recipe.conflict_policy = latent_render::ExportConflictPolicy::parse(conflict)
+            .ok_or_else(|| {
+                format!(
+                    "unknown --conflict {conflict:?} (try fail, skip, auto-suffix, overwrite)"
+                )
+            })?;
+    }
+    if let Some(edge_str) = args.flag(&["max-edge"]) {
+        let px: u32 = edge_str
+            .parse()
+            .map_err(|_| format!("invalid --max-edge {edge_str:?}"))?;
+        recipe.resize = latent_render::ResizeSpec::LongEdge {
+            px,
+            allow_upscale: false,
+        };
+    }
+    if let Some(wm_text) = args.flag(&["watermark"]) {
+        recipe.watermark = Some(latent_render::WatermarkSpec {
+            text: wm_text.to_string(),
+            ..Default::default()
+        });
+    }
+    let seq_start: u32 = match args.flag(&["seq-start"]) {
+        Some(s) => s
+            .parse()
+            .map_err(|_| format!("invalid --seq-start {s:?}"))?,
+        None => 1,
+    };
+
+    let library = args.open_library()?;
+    let photo_ids: Vec<latent_core::PhotoId> = if args.boolean(&["all"]) {
+        library
+            .photos(latent_app::SortOrder::FileNameAsc)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|p| p.photo_id)
+            .collect()
+    } else {
+        let targets = &args.positional[2..];
+        if targets.is_empty() {
+            return Err("batch-export requires --all or one or more <id|file> targets".to_string());
+        }
+        let mut ids = Vec::with_capacity(targets.len());
+        for t in targets {
+            let p = resolve_photo(&library, t)?;
+            ids.push(p.photo_id);
+        }
+        ids
+    };
+
+    let report = library
+        .batch_export(&photo_ids, &dest_dir, &recipe, seq_start)
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "batch export `{}` -> {}: {} exported, {} skipped, {} failed (of {})",
+        report.recipe_id,
+        dest_dir.display(),
+        report.exported,
+        report.skipped,
+        report.failed,
+        report.total
+    );
+    for item in &report.items {
+        match &item.outcome {
+            latent_app::BatchExportOutcome::Exported(r) => {
+                println!(
+                    "  [ok]   {} -> {} ({}x{}, {} bytes)",
+                    item.file_name,
+                    r.path.display(),
+                    r.width,
+                    r.height,
+                    r.bytes
+                );
+            }
+            latent_app::BatchExportOutcome::SkippedConflict(p) => {
+                println!("  [skip] {} (exists: {})", item.file_name, p.display());
+            }
+            latent_app::BatchExportOutcome::Failed(msg) => {
+                println!("  [fail] {}: {msg}", item.file_name);
+            }
+        }
+    }
+    if report.failed > 0 {
+        return Err(format!("{} batch export item(s) failed", report.failed));
+    }
     Ok(())
 }
 

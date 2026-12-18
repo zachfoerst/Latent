@@ -36,6 +36,7 @@ pub mod export;
 pub mod gpu;
 pub mod preset_io;
 pub mod profile_io;
+pub mod recipe;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -79,6 +80,11 @@ pub use preset_io::{
 pub use profile_io::{
     load_camera_profile, load_lens_profile, save_camera_profile_json, save_lens_profile,
     CameraProfileFile,
+};
+pub use recipe::{
+    apply_recipe_postprocess, builtin_recipes, default_recipes_dir, ExportConflictPolicy,
+    ExportRecipe, OutputSharpening, RecipeColorProfile, RecipeContainer, RecipeLibrary,
+    RecipeMetadataPolicy, ResizeSpec, WatermarkPosition, WatermarkSpec, RECIPE_SCHEMA,
 };
 
 /// Samples per pixel the phase-1 pipeline expects from the decoder.
