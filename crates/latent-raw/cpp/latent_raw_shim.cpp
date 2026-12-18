@@ -137,14 +137,20 @@ typedef struct LatentRawInfo {
 
 typedef struct LatentRawOptions {
     int32_t output_space;      /* LATENT_RAW_OUTPUT_* */
-    int32_t demosaic_quality;  /* LibRaw user_qual: 0 = bilinear, 3 = AHD, 10 = best */
+    int32_t demosaic_quality;  /* LibRaw user_qual: 0=linear, 1=VNG, 2=PPG, 3=AHD, 4=DCB, 11=DHT, 12=AAHD */
     int32_t half_size;         /* 1 = decode at half resolution */
-    int32_t highlight_mode;    /* LibRaw -H: 0 clip, 1 blend, 2+ reconstruct */
+    int32_t highlight_mode;    /* LibRaw -H: 0 clip, 1 unclip, 2 blend, 3..9 reconstruct */
     int32_t use_camera_wb;     /* 1 = apply the recorded white balance */
     int32_t no_auto_bright;    /* 1 = deterministic: sensor saturation maps to 1.0 */
     int32_t four_color_rgb;    /* 1 = do not interpolate the two greens together */
     int32_t user_flip;         /* -1 = honour the file, else 0..7 */
     float bright;              /* brightness multiplier, 1.0 = unchanged */
+    int32_t dcb_iterations;    /* DCB refinement passes (0..10) */
+    int32_t dcb_enhance;       /* 1 = DCB colour-enhancement pass */
+    int32_t green_matching;    /* 1 = green-channel equilibration */
+    int32_t use_camera_matrix; /* 0 = off, 1 = embed/camera matrix (default), 3 = force */
+    int32_t _pad;              /* align pointer to 8 bytes */
+    const char *camera_profile_path; /* optional ICC camera profile path or "embed", NULL = none */
 } LatentRawOptions;
 
 typedef struct LatentRawImage {
@@ -169,9 +175,12 @@ typedef struct LatentRawDecodeReport {
     int32_t used_camera_matrix;
     int32_t used_camera_wb;
     int32_t auto_bright_disabled;
+    int32_t highlight_mode;
+    int32_t used_camera_profile;
     float gamma_exponent;
     float gamma_slope;
     float bright;
+    int32_t _pad;
     uint64_t pixels;
     uint64_t bytes;
 } LatentRawDecodeReport;
@@ -378,6 +387,11 @@ void latent_raw_options_default(LatentRawOptions *out) {
     out->four_color_rgb = 0;
     out->user_flip = -1; /* honour the file's own orientation */
     out->bright = 1.0f;
+    out->dcb_iterations = 2;
+    out->dcb_enhance = 1;
+    out->green_matching = 0;
+    out->use_camera_matrix = 1;
+    out->camera_profile_path = NULL;
 }
 
 /* Create a decoder session. Returns NULL with a message in `err` on failure. */
@@ -528,23 +542,33 @@ int32_t latent_raw_session_decode(void *session, const LatentRawOptions *opts,
         p.no_auto_bright = o.no_auto_bright ? 1 : 0;
         p.use_camera_wb = o.use_camera_wb ? 1 : 0;
         p.use_auto_wb = 0;
-        p.use_camera_matrix = 1; /* honour an embedded/camera matrix when present */
+        p.use_camera_matrix = o.use_camera_matrix;
         p.user_qual = o.demosaic_quality;
         p.highlight = o.highlight_mode;
         p.half_size = o.half_size ? 1 : 0;
         p.four_color_rgb = o.four_color_rgb ? 1 : 0;
         p.user_flip = o.user_flip;
         p.bright = o.bright;
+        p.dcb_iterations = o.dcb_iterations;
+        p.dcb_enhance_fl = o.dcb_enhance ? 1 : 0;
+        p.green_matching = o.green_matching ? 1 : 0;
         p.med_passes = 0;
         p.threshold = 0.0;
         p.auto_bright_thr = 0.0;
         p.output_tiff = 0;
         p.output_profile = NULL;
-        p.camera_profile = NULL;
+        int used_cam_profile = 0;
+        if (o.camera_profile_path != NULL && o.camera_profile_path[0] != '\0') {
+            p.camera_profile = const_cast<char *>(o.camera_profile_path);
+            used_cam_profile = 1;
+        } else {
+            p.camera_profile = NULL;
+        }
         p.bad_pixels = NULL;
         p.dark_frame = NULL;
 
         int rc = lr->dcraw_process();
+        p.camera_profile = NULL; /* never retain caller-owned pointer */
         if (rc != LIBRAW_SUCCESS) return report_libraw(err, err_len, "dcraw_process", rc);
 
         int mem_rc = LIBRAW_SUCCESS;
@@ -566,6 +590,8 @@ int32_t latent_raw_session_decode(void *session, const LatentRawOptions *opts,
             report->used_camera_matrix = p.use_camera_matrix;
             report->used_camera_wb = p.use_camera_wb;
             report->auto_bright_disabled = p.no_auto_bright;
+            report->highlight_mode = p.highlight;
+            report->used_camera_profile = used_cam_profile;
             report->gamma_exponent = (float)p.gamm[0];
             report->gamma_slope = (float)p.gamm[1];
             report->bright = p.bright;

@@ -888,3 +888,168 @@ fn the_working_space_matrix_matches_the_published_acescg_matrix() {
     );
     assert!(!Path::new(&working.image.data().len().to_string()).exists());
 }
+
+// ===========================================================================
+// P4-1: Demosaic algorithms, highlight recovery, camera profiles, and audit
+// ===========================================================================
+
+/// Every verified LibRaw 0.22.3 Bayer demosaic algorithm (`Fast`, `Vng`, `Ppg`,
+/// `Ahd`, `Dcb`, `Dht`, `Aahd`) must decode a neutral DNG into neutral scene-linear
+/// ACEScg around 0.18 and report the exact algorithm code in `DecodeReport`.
+#[test]
+fn all_seven_bayer_demosaic_algorithms_decode_cleanly_and_stay_neutral() {
+    let dir = TempDir::new("p41-all-demosaic");
+    let file = write_fixture(&dir.photos(), "grey.dng", mid_grey_spec());
+
+    for &algo in &latent_raw::Demosaic::ALL_ALGORITHMS {
+        let opts = DecodeOptions {
+            demosaic: algo,
+            ..DecodeOptions::full_quality()
+        };
+        let working = decode_to_working_space(&file, &opts)
+            .unwrap_or_else(|e| panic!("demosaic {} failed: {e}", algo.name()));
+        assert_eq!(
+            working.decode_report.demosaic_quality,
+            algo.quality(),
+            "DecodeReport must record requested demosaic {}",
+            algo.name()
+        );
+        let (lo, hi) = working.image.sample_range();
+        assert!(
+            (f64::from(lo) - 0.18).abs() < 0.002 && (f64::from(hi) - 0.18).abs() < 0.002,
+            "demosaic {} drifted neutral 0.18 to [{lo}, {hi}]",
+            algo.name()
+        );
+    }
+}
+
+/// Every highlight recovery mode (`Clip`, `Unclip`, `Blend`, `Reconstruct(3/5/9)`)
+/// must round-trip through the C++ shim, record `highlight_mode` in `DecodeReport`,
+/// and produce finite scene-linear pixels.
+#[test]
+fn all_highlight_recovery_modes_decode_and_report_accurately() {
+    let dir = TempDir::new("p41-highlights");
+    let file = write_fixture(&dir.photos(), "ramp.dng", neutral_ramp_spec());
+
+    let modes = [
+        latent_raw::HighlightMode::Clip,
+        latent_raw::HighlightMode::Unclip,
+        latent_raw::HighlightMode::Blend,
+        latent_raw::HighlightMode::Reconstruct(3),
+        latent_raw::HighlightMode::Reconstruct(5),
+        latent_raw::HighlightMode::Reconstruct(9),
+    ];
+    for mode in modes {
+        let opts = DecodeOptions {
+            highlight: mode,
+            ..DecodeOptions::full_quality()
+        };
+        let working = decode_to_working_space(&file, &opts)
+            .unwrap_or_else(|e| panic!("highlight mode {} failed: {e}", mode.label()));
+        assert_eq!(
+            working.decode_report.highlight_mode,
+            mode.shim_code(),
+            "DecodeReport must record highlight mode {}",
+            mode.label()
+        );
+        assert!(
+            working.image.data().iter().all(|v| v.is_finite()),
+            "highlight mode {} emitted non-finite values",
+            mode.label()
+        );
+    }
+}
+
+/// The P4-1 demosaic & highlight benchmark runs all 7 demosaic algorithms and 6 highlight
+/// modes and produces a formatted report table with finite metrics.
+#[test]
+fn demosaic_and_highlight_benchmark_runs_all_modes_on_synthetic_dng() {
+    let dir = TempDir::new("p41-bench");
+    let file = write_fixture(&dir.photos(), "patches.dng", primary_patches_spec());
+    let report = latent_render::benchmark_demosaic_and_highlights(
+        &file,
+        &DecodeOptions::full_quality(),
+    )
+    .expect("benchmark succeeds");
+
+    assert_eq!(report.demosaic_rows.len(), 7);
+    assert_eq!(report.highlight_rows.len(), 6);
+    for row in &report.demosaic_rows {
+        assert!(row.decode_ms >= 0.0 && row.chroma_rms.is_finite() && row.edge_energy.is_finite());
+    }
+    let table = report.format_table();
+    assert!(table.contains("DEMOSAIC ALGORITHMS"));
+    assert!(table.contains("HIGHLIGHT RECOVERY MODES"));
+    assert!(table.contains("aahd"));
+    assert!(table.contains("reconstruct:9"));
+}
+
+/// Calibrated AP1 JSON camera profiles round-trip on disk, preserve neutral greys,
+/// shift chromatic primaries cleanly, and corrupt ICC/JSON profiles are rejected.
+#[test]
+fn camera_profile_json_round_trip_and_application() {
+    let dir = TempDir::new("p41-cam-profile");
+    let grey_file = write_fixture(&dir.photos(), "grey.dng", mid_grey_spec());
+    let patch_file = write_fixture(&dir.photos(), "patches.dng", primary_patches_spec());
+
+    let profile = latent_color::CameraProfile::validated(
+        "Test Calibrated AP1",
+        "Latent",
+        "Fixture",
+        [
+            [1.06, -0.03, -0.03],
+            [-0.02, 1.04, -0.02],
+            [-0.01, -0.02, 1.03],
+        ],
+        0.5, // +0.5 EV baseline offset
+        latent_color::CameraProfileSource::BuiltInBaseline,
+    )
+    .unwrap();
+
+    let json_path = dir.join("test_cal.json");
+    latent_render::save_camera_profile_json(&profile, &json_path).unwrap();
+    let loaded = latent_render::load_camera_profile(&json_path).unwrap();
+
+    // Neutral grey must stay neutral, shifted by exactly +0.5 EV (sqrt(2)).
+    let baseline_grey = decode_to_working_space(&grey_file, &DecodeOptions::full_quality()).unwrap();
+    let profiled_grey = latent_render::decode_to_working_space_with_profile(
+        &grey_file,
+        &DecodeOptions::full_quality(),
+        Some(&loaded),
+    )
+    .unwrap();
+    let expected = baseline_grey.image.data()[0] * 0.5f32.exp2();
+    let px = &profiled_grey.image.data()[0..3];
+    for &c in px {
+        assert!((c - expected).abs() < 1e-4, "neutral shifted to {c}, expected {expected}");
+    }
+
+    // Chromatic patches must visibly change relative to baseline.
+    let baseline_patch =
+        decode_to_working_space(&patch_file, &DecodeOptions::full_quality()).unwrap();
+    let profiled_patch = latent_render::decode_to_working_space_with_profile(
+        &patch_file,
+        &DecodeOptions::full_quality(),
+        Some(&loaded),
+    )
+    .unwrap();
+    assert_ne!(baseline_patch.image.data(), profiled_patch.image.data());
+
+    // Corrupt ICC profile must be rejected before handing to LibRaw.
+    let bad_icc = dir.join("corrupt.icc");
+    fs::write(&bad_icc, b"not an icc profile").unwrap();
+    assert!(latent_render::load_camera_profile(&bad_icc).is_err());
+}
+
+/// Priority camera audit must inspect all 6 owner camera models against LibRaw's live table.
+#[test]
+fn priority_camera_audit_covers_all_six_owner_cameras() {
+    let statuses = latent_render::audit_priority_cameras();
+    assert_eq!(statuses.len(), 6);
+    assert!(statuses.iter().any(|s| s.name.contains("S9") && !s.matched_entries.is_empty()));
+    assert!(statuses.iter().any(|s| s.name.contains("TG-7") && !s.matched_entries.is_empty()));
+    assert!(statuses.iter().any(|s| s.name.contains("GR IV") && s.is_native_dng));
+    assert!(statuses
+        .iter()
+        .any(|s| s.name.contains("GR Digital IV") && !s.matched_entries.is_empty()));
+}

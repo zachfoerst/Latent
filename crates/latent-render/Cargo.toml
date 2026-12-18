@@ -15,4 +15,6 @@ latent-raw.workspace = true
 latent-gpu.workspace = true
 latent-meta.workspace = true
 jpeg-encoder.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio = { version = "1", features = ["rt"] }

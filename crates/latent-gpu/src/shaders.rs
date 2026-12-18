@@ -15,11 +15,19 @@ struct EditUniforms {
     wb0: vec4<f32>,
     wb1: vec4<f32>,
     wb2: vec4<f32>,
+    look0: vec4<f32>,
+    look1: vec4<f32>,
+    look2: vec4<f32>,
     luma: vec4<f32>,
     gain: f32,
     contrast_power: f32,
     saturation: f32,
     _pad: f32,
+    tonal: vec4<f32>,
+    levels: vec4<f32>,
+    flags: vec4<f32>,
+    hsl: array<vec4<f32>, 8>,
+    curve_lut: array<vec4<f32>, 256>,
 }
 
 @group(0) @binding(0) var<uniform> edits: EditUniforms;
@@ -206,12 +214,137 @@ fn sanitize(x: f32) -> f32 {
     return x;
 }
 
+fn smoothstep_clamped(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn log_encode_tone(v: f32) -> f32 {
+    let ev = log2(max(v, 1e-6) / CONTRAST_PIVOT);
+    return clamp((ev + 8.0) / 12.0, 0.0, 1.0);
+}
+
+fn log_decode_tone(t: f32) -> f32 {
+    let ev = clamp(t, 0.0, 1.0) * 12.0 - 8.0;
+    return CONTRAST_PIVOT * exp2(ev);
+}
+
+fn sample_curve_ch(ch: u32, x: f32) -> f32 {
+    let f = clamp(x, 0.0, 1.0) * 255.0;
+    let i = min(u32(f), 254u);
+    let frac = f - f32(i);
+    let a = edits.curve_lut[i][ch];
+    let b = edits.curve_lut[i + 1u][ch];
+    return a + (b - a) * frac;
+}
+
+fn apply_hsl(p: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
+    let y = dot(l, p);
+    if (y <= 1e-6) {
+        return p;
+    }
+    let mx = max(max(p.r, p.g), p.b);
+    let mn = min(min(p.r, p.g), p.b);
+    let rel_sat = (mx - mn) / max(mx, 1e-6);
+    let gate = smoothstep_clamped(0.02, 0.12, rel_sat);
+    if (gate <= 0.0) {
+        return p;
+    }
+    var hue = (180.0 / 3.14159265) * atan2(sqrt(3.0) * (p.g - p.b), 2.0 * p.r - p.g - p.b);
+    if (hue < 0.0) {
+        hue += 360.0;
+    }
+    var idx_a: u32 = 7u;
+    var idx_b: u32 = 0u;
+    var span: f32 = 40.0;
+    var local: f32 = hue - 320.0;
+    if (hue < 30.0) {
+        idx_a = 0u; idx_b = 1u; span = 30.0; local = hue;
+    } else if (hue < 60.0) {
+        idx_a = 1u; idx_b = 2u; span = 30.0; local = hue - 30.0;
+    } else if (hue < 120.0) {
+        idx_a = 2u; idx_b = 3u; span = 60.0; local = hue - 60.0;
+    } else if (hue < 180.0) {
+        idx_a = 3u; idx_b = 4u; span = 60.0; local = hue - 120.0;
+    } else if (hue < 240.0) {
+        idx_a = 4u; idx_b = 5u; span = 60.0; local = hue - 180.0;
+    } else if (hue < 280.0) {
+        idx_a = 5u; idx_b = 6u; span = 40.0; local = hue - 240.0;
+    } else if (hue < 320.0) {
+        idx_a = 6u; idx_b = 7u; span = 40.0; local = hue - 280.0;
+    }
+    let wb = 0.5 - 0.5 * cos(3.14159265 * (local / span));
+    let wa = 1.0 - wb;
+    let ra = edits.hsl[idx_a];
+    let rb = edits.hsl[idx_b];
+    let d_hue = (wa * ra.x + wb * rb.x) * gate;
+    let d_sat = (wa * ra.y + wb * rb.y) * gate;
+    let d_lum = (wa * ra.z + wb * rb.z) * gate;
+
+    var c = p - vec3<f32>(y);
+    if (abs(d_hue) > 1e-6) {
+        let cos_a = cos(d_hue);
+        let sin_a = sin(d_hue);
+        let kx = 0.57735026;
+        let k_dot_c = kx * (c.r + c.g + c.b);
+        let cross_c = vec3<f32>(kx * (c.b - c.g), kx * (c.r - c.b), kx * (c.g - c.r));
+        c = c * cos_a + cross_c * sin_a + vec3<f32>(kx * k_dot_c * (1.0 - cos_a));
+        let dc_y = dot(l, c);
+        c = c - vec3<f32>(dc_y);
+    }
+    let sat_scale = max(1.0 + d_sat, 0.0);
+    let lum_scale = exp2(d_lum);
+    return (vec3<f32>(y) + c * sat_scale) * lum_scale;
+}
+
 fn apply_edits(rgb_in: vec3<f32>) -> vec3<f32> {
-    // Columns are CPU matrix rows so `v * wb` matches Mat3f::transform.
+    // Columns are CPU matrix rows so `v * m` matches Mat3f::transform.
     let wb = mat3x3<f32>(edits.wb0.xyz, edits.wb1.xyz, edits.wb2.xyz);
     var p = rgb_in * wb;
     p = p * edits.gain;
     let l = edits.luma.xyz;
+    let highlights = edits.tonal.x;
+    let shadows = edits.tonal.y;
+    let whites = edits.tonal.z;
+    let blacks = edits.tonal.w;
+    if (highlights != 0.0 || shadows != 0.0 || whites != 0.0 || blacks != 0.0) {
+        let y = dot(l, p);
+        if (y > 1e-6) {
+            let ev = log2(y / CONTRAST_PIVOT);
+            let w_shadows = 1.0 - smoothstep_clamped(-3.5, 0.5, ev);
+            let w_highlights = smoothstep_clamped(-0.5, 3.5, ev);
+            let w_blacks = 1.0 - smoothstep_clamped(-5.5, -1.0, ev);
+            let w_whites = smoothstep_clamped(1.0, 5.5, ev);
+            let delta = (shadows * w_shadows + highlights * w_highlights + blacks * w_blacks + whites * w_whites) * 1.25;
+            p = p * exp2(delta);
+        }
+    }
+    if (edits.levels.w > 0.5) {
+        let y = dot(l, p);
+        if (y > 1e-6) {
+            let t = log_encode_tone(y);
+            let span = max(edits.levels.z - edits.levels.x, 0.02);
+            let u = clamp((t - edits.levels.x) / span, 0.0, 1.0);
+            var t2 = u;
+            if (u > 0.0 && u < 1.0) {
+                t2 = pow(u, 1.0 / edits.levels.y);
+            }
+            p = p * (log_decode_tone(t2) / y);
+        }
+    }
+    if (edits.flags.x > 0.5) {
+        let y = dot(l, p);
+        if (y > 1e-6) {
+            let t = log_encode_tone(y);
+            let t2 = sample_curve_ch(0u, t);
+            p = p * (log_decode_tone(t2) / y);
+        }
+    }
+    if (edits.flags.y > 0.5) {
+        if (p.r > 1e-6) { p.r = log_decode_tone(sample_curve_ch(1u, log_encode_tone(p.r))); }
+        if (p.g > 1e-6) { p.g = log_decode_tone(sample_curve_ch(2u, log_encode_tone(p.g))); }
+        if (p.b > 1e-6) { p.b = log_decode_tone(sample_curve_ch(3u, log_encode_tone(p.b))); }
+    }
     if (edits.contrast_power != 1.0) {
         let y = dot(l, p);
         if (y > 1e-6) {
@@ -219,10 +352,15 @@ fn apply_edits(rgb_in: vec3<f32>) -> vec3<f32> {
             p = p * (y2 / y);
         }
     }
+    if (edits.flags.z > 0.5) {
+        p = apply_hsl(p, l);
+    }
     if (edits.saturation != 1.0) {
         let y = dot(l, p);
         p = y + (p - y) * edits.saturation;
     }
+    let look_m = mat3x3<f32>(edits.look0.xyz, edits.look1.xyz, edits.look2.xyz);
+    p = p * look_m;
     return vec3<f32>(sanitize(p.r), sanitize(p.g), sanitize(p.b));
 }
 

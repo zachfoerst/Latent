@@ -52,7 +52,11 @@ pub use importing::{
     SidecarFile, SidecarStyle, TemplateItem, KNOWN_SIDECAR_EXTENSIONS,
 };
 pub use latent_color::display::DisplayPrecision;
-pub use latent_edit::{Crop, EditParams, Field, EDIT_SCHEMA};
+pub use latent_edit::{
+    builtin_presets, slugify_preset_id, Crop, CurveChannel, EditParams, EditPreset, Field,
+    HslAdjustments, HslBand, HslColor, LensFocalStop, LensProfile, LensProfileRegistry, Levels,
+    Look, Lut, LutColorSpace, LutFormat, OpticsParams, ToneCurve, EDIT_SCHEMA, PRESET_SCHEMA,
+};
 pub use sessions::{
     create_session, default_sessions_root, folder_of, list_sessions, open_session_paths,
     session_paths, unique_dest, validate_session_name, SessionFolder, SessionInfo, SessionPaths,

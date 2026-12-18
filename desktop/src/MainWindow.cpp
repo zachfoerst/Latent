@@ -1607,12 +1607,12 @@ void MainWindow::onBeforePressed() {
     m_previewDebounce->stop();
     // "Before" zeroes the adjustments but keeps the crop: comparing a cropped frame
     // against an uncropped one would show the framing change, not the tonal one.
-    LatentEditState before = m_storedEdit;
-    before.exposure_stops = 0.0f;
-    before.temperature = 0.0f;
-    before.tint = 0.0f;
-    before.contrast = 0.0f;
-    before.saturation = 0.0f;
+    LatentEditState before{};
+    before.crop_enabled = m_storedEdit.crop_enabled;
+    before.crop_x = m_storedEdit.crop_x;
+    before.crop_y = m_storedEdit.crop_y;
+    before.crop_width = m_storedEdit.crop_width;
+    before.crop_height = m_storedEdit.crop_height;
     m_overrideEdit = before;
     m_useOverride = true;
     renderSelected(/*previewQuality=*/true, /*useOverride=*/true);

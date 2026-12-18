@@ -136,6 +136,12 @@ impl Mat3 {
 pub struct Mat3f([[f32; 3]; 3]);
 
 impl Mat3f {
+    /// Construct from row-major 3×3 elements.
+    #[inline]
+    pub const fn from_rows(rows: [[f32; 3]; 3]) -> Self {
+        Self(rows)
+    }
+
     /// Row-major 3×3 elements.
     #[inline]
     pub fn rows(&self) -> [[f32; 3]; 3] {

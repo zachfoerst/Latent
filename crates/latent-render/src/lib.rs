@@ -31,8 +31,11 @@
 #![deny(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod benchmark;
 pub mod export;
 pub mod gpu;
+pub mod preset_io;
+pub mod profile_io;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -60,10 +63,22 @@ pub enum RenderMode {
 
 // Re-exported so callers can configure a decode and query the decoder without depending on
 // latent-raw directly. `pub use` also brings the names into this module's scope.
+pub use benchmark::{
+    benchmark_demosaic_and_highlights, measure_demosaic_metrics, measure_highlight_metrics,
+    DemosaicBenchRow, DemosaicBenchmarkReport, HighlightBenchRow,
+};
 pub use latent_raw::{
-    camera_count, camera_in_libraw_table, decoder_summary, dng_version_text, libraw_version,
-    looks_like_raw, supported_cameras as camera_list, DecodeOptions, Demosaic, HighlightMode,
-    OutputSpace, RawFileInfo, KNOWN_RAW_EXTENSIONS,
+    audit_priority_cameras, camera_count, camera_in_libraw_table, decoder_summary,
+    dng_version_text, libraw_version, looks_like_raw, supported_cameras as camera_list,
+    CameraMatrixMode, DecodeOptions, Demosaic, HighlightMode, OutputSpace, PriorityCameraStatus,
+    RawFileInfo, KNOWN_RAW_EXTENSIONS,
+};
+pub use preset_io::{
+    default_presets_dir, load_lut_file, load_preset_file, save_preset_file, PresetLibrary,
+};
+pub use profile_io::{
+    load_camera_profile, load_lens_profile, save_camera_profile_json, save_lens_profile,
+    CameraProfileFile,
 };
 
 /// Samples per pixel the phase-1 pipeline expects from the decoder.
@@ -273,12 +288,15 @@ impl Default for RenderOptions {
     }
 }
 
-/// One-line description of a `latent-edit/v1` parameter set, for reports and the CLI.
+/// One-line description of a `latent-edit/v2` parameter set, for reports and the CLI.
 pub fn describe_params(p: &EditParams) -> String {
     if p.is_neutral() {
-        return "none (latent-edit/v1 identity)".to_string();
+        return "none (latent-edit/v2 identity)".to_string();
     }
     let mut parts: Vec<String> = Vec::new();
+    if p.look != latent_edit::Look::Neutral {
+        parts.push(format!("look {}", p.look.name()));
+    }
     if p.exposure != 0.0 {
         parts.push(format!("exposure {:+.2} stops", p.exposure));
     }
@@ -291,8 +309,55 @@ pub fn describe_params(p: &EditParams) -> String {
     if p.contrast != 0.0 {
         parts.push(format!("contrast {:+.1}", p.contrast));
     }
+    if p.highlights != 0.0 {
+        parts.push(format!("highlights {:+.1}", p.highlights));
+    }
+    if p.shadows != 0.0 {
+        parts.push(format!("shadows {:+.1}", p.shadows));
+    }
+    if p.whites != 0.0 {
+        parts.push(format!("whites {:+.1}", p.whites));
+    }
+    if p.blacks != 0.0 {
+        parts.push(format!("blacks {:+.1}", p.blacks));
+    }
+    if !p.levels.is_identity() {
+        parts.push(format!(
+            "levels ({:.2}/{:.2}/{:.2})",
+            p.levels.black, p.levels.gamma, p.levels.white
+        ));
+    }
+    if !p.curves.is_identity() {
+        parts.push("curves".to_string());
+    }
+    if !p.hsl.is_neutral() {
+        parts.push("hsl".to_string());
+    }
     if p.saturation != 0.0 {
         parts.push(format!("saturation {:+.1}", p.saturation));
+    }
+    if p.clarity != 0.0 {
+        parts.push(format!("clarity {:+.1}", p.clarity));
+    }
+    if p.sharpen_amount > 0.0 {
+        parts.push(format!(
+            "sharpen {:.0} (r={:.2}, t={:.0})",
+            p.sharpen_amount, p.sharpen_radius, p.sharpen_threshold
+        ));
+    }
+    if p.luma_nr > 0.0 || p.chroma_nr > 0.0 {
+        parts.push(format!("nr (luma {:.0}, chroma {:.0})", p.luma_nr, p.chroma_nr));
+    }
+    if !p.optics.is_identity() {
+        parts.push(format!(
+            "optics (dist {:+.1}, vig {:+.1}, ca {:+.1}/{:+.1}, defringe {:.0}/{:.0})",
+            p.optics.distortion,
+            p.optics.vignette,
+            p.optics.ca_red,
+            p.optics.ca_blue,
+            p.optics.defringe_purple,
+            p.optics.defringe_green,
+        ));
     }
     if !p.crop.is_full() {
         parts.push(format!(
@@ -300,7 +365,7 @@ pub fn describe_params(p: &EditParams) -> String {
             p.crop.x, p.crop.y, p.crop.w, p.crop.h
         ));
     }
-    format!("latent-edit/v1: {}", parts.join(", "))
+    format!("latent-edit/v2: {}", parts.join(", "))
 }
 
 /// The scene-linear working-space image plus the decode report, before any display
@@ -357,6 +422,22 @@ pub fn identify(path: &Path) -> Result<(SourceMetadata, RawFileInfo)> {
 /// decoder hands back something other than the linear 16-bit ProPhoto data this pipeline
 /// is built on — silently continuing would produce wrong colours.
 pub fn decode_to_working_space(path: &Path, options: &DecodeOptions) -> Result<WorkingImage> {
+    decode_to_working_space_with_profile(path, options, None)
+}
+
+/// Decode a file into the scene-linear ACEScg working space with an optional camera profile.
+///
+/// - When `camera_profile` is `Some(CameraProfileFile::Icc(path))`, the ICC/ICM camera
+///   input profile is handed directly to LibRaw (`-p`) so the sensor-to-PCS transform uses
+///   the calibrated camera profile instead of the generic built-in matrix.
+/// - When `camera_profile` is `Some(CameraProfileFile::CalibratedJson(profile))`, the
+///   validated 3×3 AP1 calibration matrix (and optional exposure offset) is applied in
+///   scene-linear ACEScg immediately after the working-space conversion.
+pub fn decode_to_working_space_with_profile(
+    path: &Path,
+    options: &DecodeOptions,
+    camera_profile: Option<&CameraProfileFile>,
+) -> Result<WorkingImage> {
     let mut timings = Timings::default();
 
     let t = Instant::now();
@@ -381,14 +462,22 @@ pub fn decode_to_working_space(path: &Path, options: &DecodeOptions) -> Result<W
         });
     }
 
+    let icc_path = match camera_profile {
+        Some(CameraProfileFile::Icc(p)) => Some(p.as_path()),
+        _ => None,
+    };
+
     let t = Instant::now();
-    let decoded = file.decode(options)?;
+    let decoded = file.decode_with_icc_profile(options, icc_path)?;
     timings.decode = t.elapsed();
 
     validate_decode(&decoded, path)?;
 
     let t = Instant::now();
-    let image = to_working_space(&decoded);
+    let mut image = to_working_space(&decoded);
+    if let Some(CameraProfileFile::CalibratedJson(cal)) = camera_profile {
+        cal.apply_in_place(&mut image);
+    }
     timings.to_working_space = t.elapsed();
     timings.total = timings.sum();
 
@@ -455,11 +544,11 @@ fn validate_decode(decoded: &DecodedRaw, path: &Path) -> Result<()> {
             })
         }
     }
-    if !decoded.report.used_camera_matrix {
+    if !decoded.report.used_camera_matrix && !decoded.report.used_camera_profile {
         return Err(Error::Engine {
             context: ctx,
-            detail: "decoder did not apply a camera matrix, so its output is camera-native rather \
-                     than a calibrated colour space; refusing to guess a conversion"
+            detail: "decoder did not apply a camera matrix or input ICC profile, so its output is \
+                     camera-native rather than a calibrated colour space; refusing to guess"
                 .to_string(),
         });
     }
@@ -522,6 +611,31 @@ pub fn render(
     render_working(working, display, options, path)
 }
 
+/// Decode a file with an explicit camera profile (`.icc`/`.icm` or calibrated `.json`)
+/// and render it to display-referred 8-bit RGB.
+pub fn render_with_camera_profile(
+    path: &Path,
+    display: &DisplayProfile,
+    options: &RenderOptions,
+    camera_profile: Option<&CameraProfileFile>,
+) -> Result<RenderResult> {
+    let working = decode_to_working_space_with_profile(path, &options.decode, camera_profile)?;
+    render_working(working, display, options, path)
+}
+
+/// Decode a file with an optional camera profile and/or creative LUT (`.cube` or `.3dl`)
+/// and render it to display-referred 8-bit RGB.
+pub fn render_with_camera_profile_and_lut(
+    path: &Path,
+    display: &DisplayProfile,
+    options: &RenderOptions,
+    camera_profile: Option<&CameraProfileFile>,
+    lut: Option<(&latent_edit::Lut, f32)>,
+) -> Result<RenderResult> {
+    let working = decode_to_working_space_with_profile(path, &options.decode, camera_profile)?;
+    render_working_with_lut(working, display, options, path, lut)
+}
+
 /// Render an already-decoded working-space image. Use this to re-render without decoding
 /// again.
 pub fn render_working(
@@ -529,6 +643,18 @@ pub fn render_working(
     display: &DisplayProfile,
     options: &RenderOptions,
     path: &Path,
+) -> Result<RenderResult> {
+    render_working_with_lut(working, display, options, path, None)
+}
+
+/// Render an already-decoded working-space image with an optional `.cube`/`.3dl` LUT and
+/// intensity (`0.0..=1.0`).
+pub fn render_working_with_lut(
+    working: WorkingImage,
+    display: &DisplayProfile,
+    options: &RenderOptions,
+    path: &Path,
+    lut: Option<(&latent_edit::Lut, f32)>,
 ) -> Result<RenderResult> {
     // Captured before tone mapping mutates the buffer, so the report can prove the working
     // space still held out-of-range values.
@@ -546,19 +672,25 @@ pub fn render_working(
     let t = Instant::now();
     
     let output = match options.mode {
-        RenderMode::Gpu => try_gpu_render(
-            &working.image, display, &params, options.exposure_mode, options.intent, options.precision,
+        RenderMode::Gpu => try_gpu_render_with_lut(
+            &working.image,
+            display,
+            &params,
+            options.exposure_mode,
+            options.intent,
+            options.precision,
+            lut,
         )?,
-        RenderMode::Cpu => {
-            render_scene_with_edits(
-                &working.image,
-                display,
-                &params,
-                options.exposure_mode,
-                options.intent,
-                options.precision,
-            )?
-        }
+        RenderMode::Cpu => render_scene_on_with_lut(
+            &working.image,
+            display,
+            &params,
+            options.exposure_mode,
+            options.intent,
+            options.precision,
+            None,
+            lut,
+        )?,
     };
     
     // The edit kernel, the ACES display transform and the Little CMS transform are fused
@@ -625,37 +757,152 @@ fn render_scene_on(
     precision: DisplayPrecision,
     gpu: Option<&latent_gpu::GpuRenderer>,
 ) -> Result<DisplayOutput> {
+    render_scene_on_with_lut(image, display, params, exposure_mode, intent, precision, gpu, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scene_on_with_lut(
+    image: &ImageRgbF32,
+    display: &DisplayProfile,
+    params: &EditParams,
+    exposure_mode: ExposureMode,
+    intent: RenderIntent,
+    precision: DisplayPrecision,
+    gpu: Option<&latent_gpu::GpuRenderer>,
+    lut: Option<(&latent_edit::Lut, f32)>,
+) -> Result<DisplayOutput> {
     let params = params.sanitised();
     let (exposure_stats, reference_white) =
         latent_color::display::resolve_reference_white(image, exposure_mode);
     let (src_w, src_h) = (image.width(), image.height());
+    // Lens optics (distortion, lateral CA, vignetting, axial defringe) run on the full
+    // uncropped scene-linear frame so radial distance r is always referenced to the lens
+    // optical axis.
+    let optics_buf: Option<Vec<f32>> = if !params.optics.is_identity() && src_w > 0 && src_h > 0 {
+        Some(latent_edit::apply_optics_scene(
+            image.data(),
+            src_w,
+            src_h,
+            &params.optics,
+        ))
+    } else {
+        None
+    };
     let (out_w, out_h) = latent_edit::render::output_size(src_w, src_h, &params, src_w, src_h);
     // Crop at full resolution is an exact pixel copy of the crop rectangle (rounded to whole
     // pixels the same way `output_size` rounds it), never a resample: a 1:1 box filter over
     // a fractional origin would average neighbouring pixels and soften every export.
     let cropped: Option<Vec<f32>> = if params.crop.is_full() || src_w == 0 || src_h == 0 {
-        None
+        optics_buf
     } else {
+        let full_scene: &[f32] = optics_buf.as_deref().unwrap_or(image.data());
         let c = params.crop;
         let x0 = ((c.x * src_w as f32).round() as u32).min(src_w - out_w);
         let y0 = ((c.y * src_h as f32).round() as u32).min(src_h - out_h);
         let mut buf = Vec::with_capacity(out_w as usize * out_h as usize * 3);
-        let data = image.data();
         for y in y0..y0 + out_h {
             let start = (y as usize * src_w as usize + x0 as usize) * 3;
-            buf.extend_from_slice(&data[start..start + out_w as usize * 3]);
+            buf.extend_from_slice(&full_scene[start..start + out_w as usize * 3]);
         }
         Some(buf)
     };
-    let scene: &[f32] = cropped.as_deref().unwrap_or(image.data());
-    let (out_w, out_h) = if cropped.is_some() { (out_w, out_h) } else { (src_w, src_h) };
+    let (out_w, out_h) = if params.crop.is_full() || src_w == 0 || src_h == 0 {
+        (src_w, src_h)
+    } else {
+        (out_w, out_h)
+    };
+    let has_scene_lut = matches!(
+        lut,
+        Some((l, k)) if k > 0.0 && l.color_space == latent_edit::LutColorSpace::SceneLinearAp1
+    );
+    let has_display_lut = matches!(
+        lut,
+        Some((l, k)) if k > 0.0 && l.color_space != latent_edit::LutColorSpace::SceneLinearAp1
+    );
+    let spatial_buf: Option<Vec<f32>> =
+        if (latent_edit::spatial::has_scene_spatial(&params) || has_scene_lut) && out_w > 0 && out_h > 0 {
+            let mut buf = match cropped {
+                Some(c) => c,
+                None => image.data().to_vec(),
+            };
+            if latent_edit::spatial::has_scene_spatial(&params) {
+                latent_edit::spatial::apply_scene_spatial(&mut buf, out_w, out_h, reference_white, &params);
+            }
+            if let Some((l, k)) = lut {
+                if l.color_space == latent_edit::LutColorSpace::SceneLinearAp1 && k > 0.0 {
+                    l.apply_scene_ap1_in_place(&mut buf, k);
+                }
+            }
+            Some(buf)
+        } else {
+            cropped
+        };
+    let scene: &[f32] = spatial_buf.as_deref().unwrap_or(image.data());
     let kernel = EditKernel::new(&params, reference_white);
     let mut out = ImageRgb8::new(out_w, out_h);
     let tone_stats = if out_w == 0 || out_h == 0 {
         ToneStats::default()
+    } else if latent_edit::spatial::has_display_sharpening(&params) || has_display_lut {
+        // Run EditKernel/GPU to display-linear AP1, apply optional display LUT and
+        // sharpening in display space, then ICC-encode.
+        let mut disp = scene.to_vec();
+        let mut stats = ToneStats::default();
+        if let Some(renderer) = gpu {
+            let gp = kernel.gpu_parts();
+            let edits = latent_gpu::EditUniforms::from_parts(
+                gp.wb,
+                gp.look_matrix,
+                gp.luma,
+                gp.gain,
+                gp.contrast_power,
+                gp.saturation,
+                [gp.highlights, gp.shadows, gp.whites, gp.blacks],
+                gp.levels,
+                gp.flags,
+                gp.hsl,
+                gp.curve_lut,
+            );
+            renderer
+                .process_band_edited(&mut disp, &edits)
+                .map_err(Error::gpu)?;
+            DisplayTransform::clamp_display(&mut disp, &mut stats);
+        } else {
+            let mut scratch = Vec::with_capacity(out_w as usize * 3);
+            for row in disp.chunks_exact_mut(out_w as usize * 3) {
+                let s = kernel.process_row(row, &mut scratch);
+                stats.clipped_high += s.clipped_high;
+                stats.clipped_low += s.clipped_low;
+                stats.total_samples += s.total_samples;
+            }
+        }
+        if let Some((l, k)) = lut {
+            if l.color_space != latent_edit::LutColorSpace::SceneLinearAp1 && k > 0.0 {
+                l.apply_display_ap1_in_place(&mut disp, k);
+            }
+        }
+        if latent_edit::spatial::has_display_sharpening(&params) {
+            latent_edit::spatial::apply_display_sharpening(&mut disp, out_w, out_h, &params);
+        }
+        latent_color::display::render_bands_with(
+            &disp, out_w, out_h, display, intent, precision, &mut out,
+            |_row| ToneStats::default(),
+        )?;
+        stats
     } else if let Some(renderer) = gpu {
-        let (wb, luma, gain, contrast_power, saturation) = kernel.gpu_parts();
-        let edits = latent_gpu::EditUniforms::from_parts(wb, luma, gain, contrast_power, saturation);
+        let gp = kernel.gpu_parts();
+        let edits = latent_gpu::EditUniforms::from_parts(
+            gp.wb,
+            gp.look_matrix,
+            gp.luma,
+            gp.gain,
+            gp.contrast_power,
+            gp.saturation,
+            [gp.highlights, gp.shadows, gp.whites, gp.blacks],
+            gp.levels,
+            gp.flags,
+            gp.hsl,
+            gp.curve_lut,
+        );
         latent_color::display::try_render_bands_with(
             scene, out_w, out_h, display, intent, precision, &mut out,
             |band| {
@@ -688,25 +935,29 @@ fn render_scene_on(
 }
 
 /// Try to render using GPU acceleration. Returns an error if GPU is unavailable or fails.
-fn try_gpu_render(
+fn try_gpu_render_with_lut(
     image: &ImageRgbF32,
     display: &DisplayProfile,
     params: &EditParams,
     exposure_mode: ExposureMode,
     intent: RenderIntent,
     precision: DisplayPrecision,
+    lut: Option<(&latent_edit::Lut, f32)>,
 ) -> Result<DisplayOutput> {
     use crate::gpu::GpuRenderContext;
-    
-    // Create a tokio runtime for async GPU initialization
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| Error::Gpu(format!("failed to create tokio runtime: {}", e)))?;
-    
+
     rt.block_on(async {
         let mut gpu_ctx = GpuRenderContext::new();
-        gpu_ctx.render_scene_with_edits(image, display, params, exposure_mode, intent, precision).await
+        gpu_ctx
+            .render_scene_with_edits_and_lut(
+                image, display, params, exposure_mode, intent, precision, lut,
+            )
+            .await
     })
 }
 
@@ -773,10 +1024,12 @@ mod tests {
             report: DecodeReport {
                 output_space: 4, // linear ProPhoto
                 demosaic_quality: 3,
+                highlight_mode: 0,
                 half_size: false,
                 bits: 16,
                 colors: EXPECTED_CHANNELS,
                 used_camera_matrix: true,
+                used_camera_profile: false,
                 used_camera_wb: true,
                 auto_bright_disabled: true,
                 gamma_exponent: 1.0,

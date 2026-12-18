@@ -224,17 +224,46 @@ others), highlight reconstruction, and calibrated per-camera input profiles. Ver
 priority cameras against real files: Panasonic Lumix S9 and S1R II (RW2), Canon PowerShot V1
 (CR3), OM System TG-7 (ORF), Ricoh GR IV and GR Digital IV (DNG).
 
+- **Shipped (tooling & pipeline):**
+  - Expanded `latent-raw` C++ shim and `DecodeOptions` to expose all 7 verified LibRaw 0.22.3 Bayer demosaic algorithms (`Fast`, `Vng`, `Ppg`, `Ahd`, `Dcb`, `Dht`, `Aahd`), full highlight modes (`Clip`, `Unclip`, `Blend`, `Reconstruct(3..=9)`), `green_matching`, `dcb_iterations`/`dcb_enhance`, `CameraMatrixMode`, and ICC input camera-profile pass-through (`camera_profile` / `-p`).
+  - Added `latent_color::CameraProfile` & `CameraProfileRegistry` (validated neutral-preserving scene-linear AP1 3×3 calibration matrices + optional EV offset) and `.json`/`.icc`/`.icm` profile I/O (`load_camera_profile`, `decode_to_working_space_with_profile`, `render_with_camera_profile`) in `latent-render`.
+  - Added `latent_render::benchmark_demosaic_and_highlights` and CLI commands `latent demosaic-bench <file>`, `latent camera-audit`, plus `--demosaic`, `--highlight`, `--camera-profile`, and `--green-matching` flags on `latent render`.
+  - Live LibRaw 0.22.3 audit (`latent camera-audit`): Panasonic Lumix S9 (`Panasonic DC-S9`), OM System TG-7 (`Olympus TG-7`), and Ricoh GR Digital IV are listed; Ricoh GR IV decodes via standard native DNG tags; Panasonic Lumix S1R II (`DC-S1RM2`) and Canon PowerShot V1 (`CR3`) are not yet in LibRaw 0.22.3's camera table (pending newer LibRaw or DNG conversion).
+- **Remaining (owner hardware verification):** Run `latent demosaic-bench` and visual/ColourChecker verification against real RAW samples from the 6 priority bodies once available (kept out of the repo per spec §12).
+
 ### P4-2 Looks and tone
 Spec §5. Neutral/Standard/Portrait/Vivid looks, highlight/shadow controls, curves, HSL, levels,
 clarity, sharpening, noise reduction.
 
+- **Done:** `latent-edit/v2` (backward-compatible `v1` reader) implements the full P4-2 toolset
+  across CPU `EditKernel`, fused Metal/wgpu WGSL compute shader (parity ≤1 8-bit level),
+  Little CMS desktop export (`latent-render`, consistency ≤1 8-bit level), `latent-sync`
+  capabilities, `latent-cli`, `latent-syncd`, desktop C ABI v8 + tabbed Qt `EditPanel` (Basic,
+  Tone with interactive curve canvas + Levels, 8-band HSL, Detail), and iOS SwiftUI `EditorView`:
+  - Built-in `Look` (`Neutral`, `Standard`, `Portrait`, `Vivid`, neutral-preserving AP1 grade matrices)
+  - Scene-linear `Highlights`, `Shadows`, `Whites`, `Blacks` (guaranteed strictly monotonic, hue-preserving)
+  - `Levels` (`black`, `gamma`, `white`) in perceptual log-tone space
+  - `ToneCurve` (Luma + R/G/B Fritsch-Carlson monotone cubic splines baked to 256-entry LUTs)
+  - 8-band `HSL` (`Red..Magenta`, raised-cosine partition of unity, Rodrigues chroma rotation, chroma-gated neutral protection)
+  - Spatial filters (`crates/latent-edit/src/spatial.rs`): opponent-chroma NR, edge-preserving bilateral luma NR, midtone log-luma `Clarity`, and display-linear thresholded luminance `Sharpening`.
+
 ### P4-3 Optics
 Spec §8. Lens profiles, distortion, vignetting, chromatic aberration.
+
+- **Done:** Full-frame scene-linear optical correction stage (`crates/latent-edit/src/optics.rs`) running before crop across CPU, Metal/wgpu GPU, full-resolution export, smart previews, desktop Qt, and iOS:
+  - `OpticsParams` inside `latent-edit/v2` (`Field::Optics`, backward-compatible default identity): Brown-Conrady radial distortion (`distortion`, `distortion_k2`) with automatic corner-fill zoom (`auto_scale`), single-pass Catmull-Rom bicubic fused radial distortion + Red/Cyan & Blue/Yellow transverse chromatic aberration (`ca_red`, `ca_blue`), multiplicative scene-linear radial vignetting (`vignette`, `vignette_midpoint`), and luminance-edge-gated axial purple/green defringe (`defringe_purple`, `defringe_green`).
+  - `LensProfile` & `LensProfileRegistry` with focal-length zoom interpolation, EXIF auto-matching, built-in profiles (`ricoh-gr-18mm`, `panasonic-s-20-60mm`, `canon-powershot-v1`, `om-tg7-lens`), and JSON profile I/O (`load_lens_profile` / `save_lens_profile`).
+  - CLI (`--lens-profile`, `--focal-mm`, `--distortion`, `--distortion-k2`, `--vignette`, `--vignette-midpoint`, `--ca-red`, `--ca-blue`, `--defringe-purple`, `--defringe-green`, `--no-auto-scale`, and `latent lens-profiles [file]`), Desktop C ABI v9 + 5th **Optics** tab in Qt `EditPanel`, and iOS `Models.swift` + **Optics** tool tab in `EditorView.swift`.
 
 ### P4-4 Presets and LUTs
 Spec §8. Create/save/import/export presets; `.cube` and `.3dl` LUT import with domain and
 colour-space validation, correct interpolation, intensity, and clear rejection of malformed
 files.
+
+- **Done:**
+  - `crates/latent-edit/src/lut.rs`: pure-Rust `.cube` (1D & 3D, R-fastest) and Autodesk/Lustre `.3dl` (3D, B-fastest with shaper header & bit-depth normalisation) parser with strict domain, colour-space (`srgb`, `ap1-display`, `ap1-scene`), finiteness, and row-count validation; tetrahedral 3D interpolation + linear 1D interpolation; `0..100%` intensity blending; clear line-numbered rejection of malformed files.
+  - `crates/latent-edit/src/preset.rs` & `crates/latent-render/src/preset_io.rs`: `EditPreset` (`latent-preset/v1`) with selective field-level merging (preserves untouched exposure, WB, optics, and crop), 5 built-in presets (`clean-daylight`, `soft-portrait`, `vivid-landscape`, `monochrome-classic`, `matte-film`), and directory-backed `PresetLibrary` supporting create, save, import, export, and delete.
+  - Wired LUT application into both CPU and Metal/wgpu GPU render paths (`render_with_camera_profile_and_lut`, verified ≤1 8-bit level GPU↔CPU parity) and added CLI commands `latent preset list|create|apply|export|import|delete`, `latent lut inspect <file>`, and `--lut / --lut-intensity / --lut-space / --preset` on `latent render`.
 
 ### P4-5 Export recipes and batch
 Spec §8. Output profile, bit depth, resize, sharpening, watermark, naming, metadata options,

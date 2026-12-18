@@ -67,12 +67,30 @@ fn render_preview_scene(
     if let Some(gpu) = shared_gpu() {
         let p = params.sanitised();
         let (mut rgb, out_w, out_h) = latent_edit::resample_for_edit(scene, &p, max_w, max_h);
+        if latent_edit::spatial::has_scene_spatial(&p) {
+            latent_edit::spatial::apply_scene_spatial(&mut rgb, out_w, out_h, scene.reference_white, &p);
+        }
         let kernel = EditKernel::new(&p, scene.reference_white);
-        let (wb, luma, gain, contrast_power, saturation) = kernel.gpu_parts();
-        let edits = EditUniforms::from_parts(wb, luma, gain, contrast_power, saturation);
+        let gp = kernel.gpu_parts();
+        let edits = EditUniforms::from_parts(
+            gp.wb,
+            gp.look_matrix,
+            gp.luma,
+            gp.gain,
+            gp.contrast_power,
+            gp.saturation,
+            [gp.highlights, gp.shadows, gp.whites, gp.blacks],
+            gp.levels,
+            gp.flags,
+            gp.hsl,
+            gp.curve_lut,
+        );
         if gpu.process_band_edited(&mut rgb, &edits).is_ok() {
             for s in &mut rgb {
                 *s = s.clamp(0.0, 1.0);
+            }
+            if latent_edit::spatial::has_display_sharpening(&p) {
+                latent_edit::spatial::apply_display_sharpening(&mut rgb, out_w, out_h, &p);
             }
             return latent_edit::encode_display_ap1(&rgb, out_w, out_h, space);
         }
@@ -756,9 +774,23 @@ mod tests {
             data: &data,
             reference_white: 1.0,
         };
+        let mut hsl = latent_edit::HslAdjustments::default();
+        hsl.red = latent_edit::HslBand { hue: 25.0, saturation: -20.0, luminance: 15.0 };
+        hsl.blue = latent_edit::HslBand { hue: -15.0, saturation: 30.0, luminance: -10.0 };
+        let mut curves = latent_edit::ToneCurve::default();
+        curves.luma = latent_edit::CurveChannel::from_points(&[[0.0, 0.0], [0.25, 0.18], [0.75, 0.84], [1.0, 1.0]]);
+        curves.red = latent_edit::CurveChannel::from_points(&[[0.0, 0.0], [0.5, 0.56], [1.0, 1.0]]);
         let params = EditParams {
+            look: latent_edit::Look::Vivid,
             exposure: 0.7,
             contrast: 20.0,
+            highlights: -45.0,
+            shadows: 35.0,
+            whites: 20.0,
+            blacks: -15.0,
+            levels: latent_edit::Levels { black: 0.04, gamma: 1.15, white: 0.96 },
+            curves,
+            hsl,
             saturation: -15.0,
             temperature: 12.0,
             tint: -4.0,
@@ -767,8 +799,20 @@ mod tests {
         let cpu = latent_edit::render(&scene, &params, 64, 48, OutputSpace::Srgb);
         let (mut rgb, w, h) = latent_edit::resample_for_edit(&scene, &params, 64, 48);
         let kernel = EditKernel::new(&params, scene.reference_white);
-        let (wb, luma, gain, cp, sat) = kernel.gpu_parts();
-        let edits = EditUniforms::from_parts(wb, luma, gain, cp, sat);
+        let gp = kernel.gpu_parts();
+        let edits = EditUniforms::from_parts(
+            gp.wb,
+            gp.look_matrix,
+            gp.luma,
+            gp.gain,
+            gp.contrast_power,
+            gp.saturation,
+            [gp.highlights, gp.shadows, gp.whites, gp.blacks],
+            gp.levels,
+            gp.flags,
+            gp.hsl,
+            gp.curve_lut,
+        );
         gpu.process_band_edited(&mut rgb, &edits).expect("gpu");
         for s in &mut rgb {
             *s = s.clamp(0.0, 1.0);

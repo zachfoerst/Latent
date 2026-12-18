@@ -49,7 +49,7 @@ struct LatentApp: App {
                 if let a = model.assets.first(where: { asset in asset.isReady && (wanted.map { asset.asset_id.hasPrefix($0) } ?? true) }) {
                     if let json = LatentApp.launchArgument("LatentApplyEdit"),
                        var p = try? JSONDecoder().decode(EditParams.self, from: Data(json.utf8)) {
-                        p.schema = "latent-edit/v1"
+                        p.schema = "latent-edit/v2"
                         model.commit(asset: a.asset_id, params: p)
                     }
                     openAsset = a.asset_id

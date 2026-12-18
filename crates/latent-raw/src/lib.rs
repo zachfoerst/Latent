@@ -32,11 +32,12 @@ pub(crate) mod ffi;
 pub mod session;
 
 pub use capabilities::{
-    camera_count, camera_in_libraw_table, decoder_summary, libraw_version, libraw_version_number,
-    looks_like_raw, supported_cameras, KNOWN_RAW_EXTENSIONS,
+    audit_priority_cameras, camera_count, camera_in_libraw_table, decoder_summary, libraw_version,
+    libraw_version_number, looks_like_raw, supported_cameras, PriorityCameraStatus,
+    KNOWN_RAW_EXTENSIONS,
 };
 pub use decode::{
-    DecodeOptions, DecodeReport, DecodedRaw, Demosaic, EmbeddedPreview, HighlightMode, OutputSpace,
-    ThumbFormat,
+    CameraMatrixMode, DecodeOptions, DecodeReport, DecodedRaw, Demosaic, EmbeddedPreview,
+    HighlightMode, OutputSpace, ThumbFormat,
 };
 pub use session::{dng_version_text, RawFile, RawFileInfo};

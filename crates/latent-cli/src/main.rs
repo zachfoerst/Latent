@@ -80,8 +80,9 @@ METADATA & XMP COMMANDS
 
 EDIT COMMANDS
     edit <id|file> show          Print the stored edit state
-    edit <id|file> set           Apply --exposure/--temperature/--tint/--contrast/
-                                 --saturation/--crop and commit a new revision
+    edit <id|file> set           Apply --look/--exposure/--temperature/--tint/--contrast/
+                                 --highlights/--shadows/--whites/--blacks/--saturation/--crop
+                                 and commit a new revision
     edit <id|file> reset         Commit the identity state
     edit <id|file> undo|redo     Walk the persisted edit history
     edit <id|file> history       List committed revisions
@@ -99,6 +100,11 @@ SETTINGS COMMANDS
 
     thumb  <file> -o <out.jpg>   Extract the embedded camera preview (labelled as such)
     bench  <file>                Measure decode and render time and memory
+    demosaic-bench <file>        Benchmark all 7 Bayer demosaic algorithms & highlight modes
+    camera-audit                 Audit LibRaw support for the 6 priority camera models
+    lens-profiles [file]         List built-in lens profiles (or match EXIF of <file>)
+    preset <subcommand>          Manage reusable presets: list | create | apply | export | import | delete
+    lut inspect <file>           Validate & inspect a .cube (1D/3D) or .3dl LUT file
 
 SESSION COMMANDS
     session new <name>    Create a Capture One–style Session under the Sessions root
@@ -124,11 +130,17 @@ RENDER OPTIONS
     -o, --out <path>      Output file (required by render and thumb)
     --gpu                 Run ACES on the GPU (requires a working adapter)
     --half                Half-resolution decode with the fast demosaic
-    --demosaic <name>     fast | ahd | best        (default: ahd)
+    --demosaic <name>     fast | vng | ppg | ahd | dcb | dht | aahd | best (default: ahd)
     --exposure <stops>    Exposure offset in stops (default: 0)
     --ref-white <value>   Fixed reference white; omit to derive one from the image
     --intent <name>       relative | perceptual | absolute (default: relative)
-    --highlight <mode>    clip | blend             (default: clip)
+    --highlight <mode>    clip | unclip | blend | reconstruct[:3..9] (default: clip)
+    --camera-profile <p>  Calibrated camera profile (.json AP1 matrix or .icc/.icm input)
+    --lut <path>          Apply a .cube (1D/3D) or .3dl LUT during render
+    --lut-intensity <pct> LUT blend intensity 0..100 (default: 100)
+    --lut-space <space>   srgb | ap1-display | ap1-scene (default: srgb)
+    --preset <id|path>    Apply a preset non-destructively to render overrides
+    --green-matching      Enable LibRaw green-channel equilibration
     --16bit               Write a 16-bit PNG instead of 8-bit
     --high-precision      Evaluate the display transform at 16-bit linear instead of the
                           default fast 8-bit encoded path (~17x slower per pixel)
@@ -217,6 +229,11 @@ fn main() {
         "render" => cmd_render(&args),
         "thumb" => cmd_thumb(&args),
         "bench" => cmd_bench(&args),
+        "demosaic-bench" => cmd_demosaic_bench(&args),
+        "camera-audit" => cmd_camera_audit(),
+        "lens-profiles" => cmd_lens_profiles(&args),
+        "preset" => cmd_preset(&args),
+        "lut" => cmd_lut(&args),
         "edit" => cmd_edit(&args),
         "meta" => cmd_meta(&args),
         "export" => cmd_export(&args),
@@ -327,15 +344,6 @@ impl Args {
         self.flag(&["sessions-root"])
             .map(PathBuf::from)
             .unwrap_or_else(default_sessions_root)
-    }
-
-    fn f32_flag(&self, names: &[&str], default: f32) -> Result<f32, String> {
-        match self.flag(names) {
-            Some(v) => v
-                .parse::<f32>()
-                .map_err(|_| format!("{} expects a number, got {v:?}", names[0])),
-            None => Ok(default),
-        }
     }
 
     fn usize_flag(&self, names: &[&str], default: usize) -> Result<usize, String> {
@@ -1017,15 +1025,192 @@ fn resolve_photo(
 fn print_edit_state(id: &str, state: &latent_app::EditParams) {
     println!("photo {id}: {}", state.to_json());
     println!(
-        "  exposure {:+.3} stops | temperature {:+.3} | tint {:+.3} | contrast {:+.3} | saturation {:+.3}",
-        state.exposure, state.temperature, state.tint, state.contrast, state.saturation
+        "  look {} | exposure {:+.3} stops | temperature {:+.3} | tint {:+.3}",
+        state.look.name(), state.exposure, state.temperature, state.tint
     );
+    println!(
+        "  contrast {:+.3} | highlights {:+.3} | shadows {:+.3} | whites {:+.3} | blacks {:+.3} | saturation {:+.3}",
+        state.contrast, state.highlights, state.shadows, state.whites, state.blacks, state.saturation
+    );
+    if !state.levels.is_identity()
+        || !state.curves.is_identity()
+        || !state.hsl.is_neutral()
+        || state.clarity != 0.0
+        || state.sharpen_amount > 0.0
+        || state.luma_nr > 0.0
+        || state.chroma_nr > 0.0
+    {
+        println!(
+            "  clarity {:+.1} | sharpen {:.1} (r={:.2}, t={:.1}) | nr luma {:.1} chroma {:.1} | levels {:.2}/{:.2}/{:.2}",
+            state.clarity, state.sharpen_amount, state.sharpen_radius, state.sharpen_threshold,
+            state.luma_nr, state.chroma_nr, state.levels.black, state.levels.gamma, state.levels.white
+        );
+    }
     if !state.crop.is_full() {
         println!(
             "  crop x={:.4} y={:.4} w={:.4} h={:.4}",
             state.crop.x, state.crop.y, state.crop.w, state.crop.h
         );
     }
+}
+
+fn parse_curve_flag(spec: &str) -> Result<latent_app::CurveChannel, String> {
+    let mut pts = Vec::new();
+    for pair in spec.split(',') {
+        let (xs, ys) = pair
+            .split_once(':')
+            .ok_or("curve expects x:y,x:y,... in 0..1 (e.g. 0:0,0.25:0.18,0.75:0.84,1:1)")?;
+        let x: f32 = xs.trim().parse().map_err(|_| "curve x must be a number in 0..1")?;
+        let y: f32 = ys.trim().parse().map_err(|_| "curve y must be a number in 0..1")?;
+        pts.push([x, y]);
+    }
+    Ok(latent_app::CurveChannel::from_points(&pts))
+}
+
+fn apply_edit_flags(args: &Args, state: &mut latent_app::EditParams) -> Result<(), String> {
+    if let Some(v) = args.flag(&["look"]) {
+        state.look = latent_app::Look::parse(&v)
+            .ok_or("--look expects neutral, standard, portrait, or vivid")?;
+    }
+    if let Some(v) = args.flag(&["exposure"]) {
+        state.exposure = v.parse().map_err(|_| "--exposure expects a number")?;
+    }
+    if let Some(v) = args.flag(&["temperature"]) {
+        state.temperature = v.parse().map_err(|_| "--temperature expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["tint"]) {
+        state.tint = v.parse().map_err(|_| "--tint expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["contrast"]) {
+        state.contrast = v.parse().map_err(|_| "--contrast expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["highlights"]) {
+        state.highlights = v.parse().map_err(|_| "--highlights expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["shadows"]) {
+        state.shadows = v.parse().map_err(|_| "--shadows expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["whites"]) {
+        state.whites = v.parse().map_err(|_| "--whites expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["blacks"]) {
+        state.blacks = v.parse().map_err(|_| "--blacks expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["saturation"]) {
+        state.saturation = v.parse().map_err(|_| "--saturation expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["clarity"]) {
+        state.clarity = v.parse().map_err(|_| "--clarity expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["sharpen"]) {
+        state.sharpen_amount = v.parse().map_err(|_| "--sharpen expects 0..150")?;
+    }
+    if let Some(v) = args.flag(&["sharpen-radius"]) {
+        state.sharpen_radius = v.parse().map_err(|_| "--sharpen-radius expects 0.5..3.0")?;
+    }
+    if let Some(v) = args.flag(&["sharpen-threshold"]) {
+        state.sharpen_threshold = v.parse().map_err(|_| "--sharpen-threshold expects 0..50")?;
+    }
+    if let Some(v) = args.flag(&["luma-nr"]) {
+        state.luma_nr = v.parse().map_err(|_| "--luma-nr expects 0..100")?;
+    }
+    if let Some(v) = args.flag(&["chroma-nr"]) {
+        state.chroma_nr = v.parse().map_err(|_| "--chroma-nr expects 0..100")?;
+    }
+    if let Some(v) = args.flag(&["lens-profile"]) {
+        let focal_mm: f32 = match args.flag(&["focal-mm"]) {
+            Some(f) => f.parse().map_err(|_| "--focal-mm expects a focal length in mm")?,
+            None => 0.0,
+        };
+        let p = Path::new(&v);
+        let profile = if p.exists() && p.extension().and_then(|e| e.to_str()) == Some("json") {
+            latent_render::load_lens_profile(p).map_err(|e| e.to_string())?
+        } else {
+            let reg = latent_app::LensProfileRegistry::with_builtins();
+            reg.by_id(&v)
+                .cloned()
+                .ok_or_else(|| format!("unknown lens profile {v:?} (run `latent lens-profiles`)"))?
+        };
+        state.optics = profile.evaluate(focal_mm);
+    }
+    if let Some(v) = args.flag(&["distortion"]) {
+        state.optics.distortion = v.parse().map_err(|_| "--distortion expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["distortion-k2"]) {
+        state.optics.distortion_k2 = v.parse().map_err(|_| "--distortion-k2 expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["vignette"]) {
+        state.optics.vignette = v.parse().map_err(|_| "--vignette expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["vignette-midpoint"]) {
+        state.optics.vignette_midpoint = v.parse().map_err(|_| "--vignette-midpoint expects 0..100")?;
+    }
+    if let Some(v) = args.flag(&["ca-red"]) {
+        state.optics.ca_red = v.parse().map_err(|_| "--ca-red expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["ca-blue"]) {
+        state.optics.ca_blue = v.parse().map_err(|_| "--ca-blue expects -100..100")?;
+    }
+    if let Some(v) = args.flag(&["defringe-purple"]) {
+        state.optics.defringe_purple = v.parse().map_err(|_| "--defringe-purple expects 0..100")?;
+    }
+    if let Some(v) = args.flag(&["defringe-green"]) {
+        state.optics.defringe_green = v.parse().map_err(|_| "--defringe-green expects 0..100")?;
+    }
+    if args.boolean(&["no-auto-scale"]) {
+        state.optics.auto_scale = false;
+    }
+    if let Some(v) = args.flag(&["levels"]) {
+        let n: Vec<f32> = v
+            .split(',')
+            .map(|p| p.trim().parse::<f32>().map_err(|_| "--levels expects black,gamma,white"))
+            .collect::<Result<_, _>>()?;
+        if n.len() != 3 {
+            return Err("--levels expects black,gamma,white (e.g. 0.04,1.15,0.96)".into());
+        }
+        state.levels = latent_app::Levels { black: n[0], gamma: n[1], white: n[2] };
+    }
+    if let Some(v) = args.flag(&["curve-luma"]) {
+        state.curves.luma = parse_curve_flag(&v)?;
+    }
+    if let Some(v) = args.flag(&["curve-r"]) {
+        state.curves.red = parse_curve_flag(&v)?;
+    }
+    if let Some(v) = args.flag(&["curve-g"]) {
+        state.curves.green = parse_curve_flag(&v)?;
+    }
+    if let Some(v) = args.flag(&["curve-b"]) {
+        state.curves.blue = parse_curve_flag(&v)?;
+    }
+    if let Some(v) = args.flag(&["hsl"]) {
+        let (color_name, vals) = v
+            .split_once(':')
+            .ok_or("--hsl expects <color>:<h>,<s_val>,<l_val> (e.g. red:10,-20,5)")?;
+        let color = latent_app::HslColor::parse(color_name)
+            .ok_or("unknown HSL colour (use red, orange, yellow, green, aqua, blue, purple, magenta)")?;
+        let n: Vec<f32> = vals
+            .split(',')
+            .map(|p| p.trim().parse::<f32>().map_err(|_| "--hsl expects h,s,l numbers in -100..100"))
+            .collect::<Result<_, _>>()?;
+        if n.len() != 3 {
+            return Err("--hsl expects <color>:h,s,l".into());
+        }
+        *state.hsl.band_mut(color) = latent_app::HslBand { hue: n[0], saturation: n[1], luminance: n[2] };
+    }
+    if let Some(c) = args.flag(&["crop"]) {
+        let n: Vec<f32> = c
+            .split(',')
+            .map(|p| p.parse::<f32>().map_err(|_| "--crop expects x,y,w,h"))
+            .collect::<Result<_, _>>()?;
+        if n.len() != 4 {
+            return Err("--crop expects x,y,w,h".into());
+        }
+        state.crop = latent_app::Crop { x: n[0], y: n[1], w: n[2], h: n[3] };
+    }
+    if args.boolean(&["no-crop"]) {
+        state.crop = latent_app::Crop::default();
+    }
+    Ok(())
 }
 
 fn cmd_edit(args: &Args) -> Result<(), String> {
@@ -1051,34 +1236,7 @@ fn cmd_edit(args: &Args) -> Result<(), String> {
         "set" => {
             let base = library.edit(&id).map_err(|e| e.to_string())?;
             let mut state = base;
-            if let Some(v) = args.flag(&["exposure"]) {
-                state.exposure = v.parse().map_err(|_| "--exposure expects a number")?;
-            }
-            if let Some(v) = args.flag(&["temperature"]) {
-                state.temperature = v.parse().map_err(|_| "--temperature expects -100..100")?;
-            }
-            if let Some(v) = args.flag(&["tint"]) {
-                state.tint = v.parse().map_err(|_| "--tint expects -100..100")?;
-            }
-            if let Some(v) = args.flag(&["contrast"]) {
-                state.contrast = v.parse().map_err(|_| "--contrast expects -100..100")?;
-            }
-            if let Some(v) = args.flag(&["saturation"]) {
-                state.saturation = v.parse().map_err(|_| "--saturation expects -100..100")?;
-            }
-            if let Some(c) = args.flag(&["crop"]) {
-                let n: Vec<f32> = c
-                    .split(',')
-                    .map(|p| p.parse::<f32>().map_err(|_| "--crop expects x,y,w,h"))
-                    .collect::<Result<_, _>>()?;
-                if n.len() != 4 {
-                    return Err("--crop expects x,y,w,h".into());
-                }
-                state.crop = latent_app::Crop { x: n[0], y: n[1], w: n[2], h: n[3] };
-            }
-            if args.boolean(&["no-crop"]) {
-                state.crop = latent_app::Crop::default();
-            }
+            apply_edit_flags(args, &mut state)?;
             let revision = library.set_edit_from(&id, Some(&base), &state).map_err(|e| e.to_string())?;
             println!("committed revision {revision}");
             print_edit_state(&id.to_hex(), &library.edit(&id).map_err(|e| e.to_string())?);
@@ -1754,30 +1912,103 @@ fn cmd_render(args: &Args) -> Result<(), String> {
         args.flag(&["o", "out", "output"])
             .ok_or("render requires -o <output.png>")?,
     );
-    let library = args.open_library()?;
-    let request = render_request(args)?;
+    let mut request = render_request(args)?;
+    if let Some(preset_ref) = args.flag(&["preset"]) {
+        let lib = preset_library(args);
+        let preset = lib.resolve(&preset_ref).map_err(|e| e.to_string())?;
+        let base = request.edits_override.unwrap_or_default();
+        request.edits_override = Some(preset.apply_to(&base));
+    }
+    let camera_profile = match args.flag(&["camera-profile"]) {
+        Some(p) => Some(
+            latent_render::load_camera_profile(Path::new(p)).map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
+    let lut_spec: Option<(latent_app::Lut, f32)> = match args.flag(&["lut"]) {
+        Some(p) => {
+            let space_str = args.flag(&["lut-space"]).unwrap_or("srgb");
+            let space = latent_app::LutColorSpace::parse(space_str).ok_or_else(|| {
+                format!("unknown --lut-space {space_str:?} (try srgb, ap1-display, ap1-scene)")
+            })?;
+            let pct: f32 = match args.flag(&["lut-intensity"]) {
+                Some(v) => v
+                    .parse::<f32>()
+                    .map_err(|_| "--lut-intensity expects a number in 0..100")?,
+                None => 100.0,
+            };
+            if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                return Err("--lut-intensity must be between 0 and 100".into());
+            }
+            let lut = latent_render::load_lut_file(Path::new(p), space)
+                .map_err(|e| e.to_string())?;
+            Some((lut, pct / 100.0))
+        }
+        None => None,
+    };
 
     let started = Instant::now();
-    let rendered = library
-        .render_path(&path, &request)
+    let (image, report, provenance) = if camera_profile.is_some() || lut_spec.is_some() {
+        let display = match args.display_icc()? {
+            Some(bytes) => latent_color::DisplayProfile::from_display_icc(bytes)
+                .map_err(|e| e.to_string())?,
+            None => latent_color::DisplayProfile::srgb_fallback(),
+        };
+        let opts = latent_render::RenderOptions {
+            decode: request.decode,
+            exposure_mode: request.exposure_mode,
+            exposure_stops: request.exposure_stops,
+            intent: request.intent,
+            precision: request.precision,
+            edits: request.edits_override.unwrap_or_default(),
+            mode: request.mode,
+        };
+        let lut_ref = lut_spec.as_ref().map(|(l, k)| (l, *k));
+        let res = latent_render::render_with_camera_profile_and_lut(
+            &path,
+            &display,
+            &opts,
+            camera_profile.as_ref(),
+            lut_ref,
+        )
         .map_err(|e| e.to_string())?;
+        (res.image, res.report, latent_core::meta::PreviewKind::LatentRender)
+    } else {
+        let library = args.open_library()?;
+        let rendered = library
+            .render_path(&path, &request)
+            .map_err(|e| e.to_string())?;
+        (rendered.image, rendered.report, rendered.provenance)
+    };
     let wall = started.elapsed();
 
     let sixteen = args.boolean(&["16bit", "16"]);
-    write_png(&out, &rendered.image, sixteen)?;
+    write_png(&out, &image, sixteen)?;
 
     if !args.boolean(&["quiet", "q"]) {
-        print!("{}", rendered.report.describe());
+        if let Some(ref cam_prof) = camera_profile {
+            println!("camera profile: {}", cam_prof.label());
+        }
+        if let Some((ref lut, intensity)) = lut_spec {
+            println!(
+                "LUT applied: {} (size {}, space {}, intensity {:.0}%)",
+                lut.format.label(),
+                lut.size(),
+                lut.color_space.name(),
+                intensity * 100.0,
+            );
+        }
+        print!("{}", report.describe());
         println!("wrote {} ({}x{}, {}) in {:?}",
             out.display(),
-            rendered.image.width(),
-            rendered.image.height(),
+            image.width(),
+            image.height(),
             if sixteen { "16-bit PNG" } else { "8-bit PNG" },
             wall,
         );
         println!("resident set after render: {}", sample_rss());
         println!();
-        println!("Provenance: {}", rendered.provenance.label());
+        println!("Provenance: {}", provenance.label());
     }
     Ok(())
 }
@@ -1871,19 +2102,238 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_demosaic_bench(args: &Args) -> Result<(), String> {
+    let path = PathBuf::from(args.positional(1)?);
+    let mut base = DecodeOptions::full_quality();
+    if args.boolean(&["green-matching"]) {
+        base.green_matching = true;
+    }
+    let report = latent_render::benchmark_demosaic_and_highlights(&path, &base)
+        .map_err(|e| e.to_string())?;
+    print!("{}", report.format_table());
+    Ok(())
+}
+
+fn cmd_camera_audit() -> Result<(), String> {
+    println!("Priority Camera Support Audit");
+    println!("decoder: {}", latent_render::decoder_summary());
+    println!();
+    println!(
+        "{:<26}  {:<6}  {:<14}  {}",
+        "Camera", "Format", "Status", "LibRaw Table Match / Notes"
+    );
+    println!("{}", "-".repeat(86));
+    for status in latent_render::audit_priority_cameras() {
+        let state = if !status.matched_entries.is_empty() {
+            "SUPPORTED"
+        } else if status.is_native_dng {
+            "NATIVE DNG"
+        } else {
+            "NOT LISTED"
+        };
+        let detail = if !status.matched_entries.is_empty() {
+            status.matched_entries.join(", ")
+        } else if status.is_native_dng {
+            "Decodes via standard DNG tags (ColorMatrix1/2, AsShotNeutral)".to_string()
+        } else {
+            "Not in linked LibRaw table; verify with a real RAW or DNG-converted sample".to_string()
+        };
+        println!(
+            "{:<26}  {:<6}  {:<14}  {}",
+            status.name, status.format, state, detail
+        );
+    }
+    Ok(())
+}
+
+fn cmd_lens_profiles(args: &Args) -> Result<(), String> {
+    let reg = latent_app::LensProfileRegistry::with_builtins();
+    if let Some(file) = args.positional.get(1) {
+        let (meta, _) = latent_render::identify(Path::new(file)).map_err(|e| e.to_string())?;
+        println!(
+            "File: {} | camera: {} | focal: {:.1}mm",
+            file,
+            meta.camera(),
+            meta.focal_length_mm
+        );
+        match reg.match_exif(&meta.make, &meta.model, meta.focal_length_mm) {
+            Some((prof, optics)) => {
+                println!("Matched profile: {} ({})", prof.id, prof.name);
+                println!(
+                    "  distortion={:+.1} k2={:+.1} vignette={:+.1} (mid {:.0}) ca_red={:+.1} ca_blue={:+.1}",
+                    optics.distortion,
+                    optics.distortion_k2,
+                    optics.vignette,
+                    optics.vignette_midpoint,
+                    optics.ca_red,
+                    optics.ca_blue
+                );
+            }
+            None => println!("No built-in lens profile matched (use manual sliders or a custom .json profile)."),
+        }
+        return Ok(());
+    }
+    println!("Built-in Lens Profiles ({}):", reg.all().len());
+    println!("{:<22}  {:<38}  {}", "ID", "Name", "Focal Stops");
+    println!("{}", "-".repeat(78));
+    for p in reg.all() {
+        let stops: Vec<String> = p.stops.iter().map(|s| format!("{:.1}mm", s.focal_mm)).collect();
+        println!("{:<22}  {:<38}  {}", p.id, p.name, stops.join(", "));
+    }
+    Ok(())
+}
+
+fn preset_library(args: &Args) -> latent_render::PresetLibrary {
+    let dir = args
+        .flag(&["presets-dir"])
+        .map(PathBuf::from)
+        .unwrap_or_else(latent_render::default_presets_dir);
+    latent_render::PresetLibrary::new(dir)
+}
+
+fn cmd_preset(args: &Args) -> Result<(), String> {
+    let sub = args.positional.get(1).map(|s| s.as_str()).unwrap_or("list");
+    let lib = preset_library(args);
+    match sub {
+        "list" => {
+            let list = lib.list().map_err(|e| e.to_string())?;
+            println!("Presets ({}, user dir: {}):", list.len(), lib.dir().display());
+            println!("{:<22}  {:<12}  {:<22}  {}", "ID", "Category", "Name", "Fields");
+            println!("{}", "-".repeat(82));
+            for p in list {
+                let fields = if p.fields.is_empty() {
+                    "(all non-crop)".to_string()
+                } else {
+                    p.fields.join(", ")
+                };
+                println!("{:<22}  {:<12}  {:<22}  {}", p.id, p.category, p.name, fields);
+            }
+            Ok(())
+        }
+        "create" => {
+            let name = args.positional(2)?;
+            let target = args.positional(3)?;
+            let library = args.open_library()?;
+            let photo = resolve_photo(&library, &target)?;
+            let params = library.edit(&photo.photo_id).map_err(|e| e.to_string())?;
+            let id = latent_app::slugify_preset_id(&name);
+            let category = args.flag(&["category"]).unwrap_or("User").to_string();
+            let description = args.flag(&["description"]).unwrap_or("").to_string();
+            let include_crop = args.boolean(&["include-crop"]);
+            let include_optics = args.boolean(&["include-optics"]);
+            let preset = latent_app::EditPreset::from_params(
+                id,
+                name,
+                category,
+                description,
+                &params,
+                include_crop,
+                include_optics,
+            );
+            let saved = lib.save(&preset).map_err(|e| e.to_string())?;
+            println!(
+                "saved preset `{}` ({} field(s)) to {}",
+                preset.id,
+                preset.fields.len(),
+                saved.display()
+            );
+            Ok(())
+        }
+        "apply" => {
+            let preset_ref = args.positional(2)?;
+            let target = args.positional(3)?;
+            let preset = lib.resolve(&preset_ref).map_err(|e| e.to_string())?;
+            let mut library = args.open_library()?;
+            let photo = resolve_photo(&library, &target)?;
+            let base = library.edit(&photo.photo_id).map_err(|e| e.to_string())?;
+            let merged = preset.apply_to(&base);
+            let rev = library
+                .set_edit_from(&photo.photo_id, Some(&base), &merged)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "applied preset `{}` ({}) to {} -> committed revision {rev}",
+                preset.id, preset.name, photo.file_name
+            );
+            Ok(())
+        }
+        "export" => {
+            let id = args.positional(2)?;
+            let out = PathBuf::from(
+                args.flag(&["o", "out", "output"])
+                    .ok_or("preset export requires -o <out.latentpreset>")?,
+            );
+            let p = lib.export(&id, &out).map_err(|e| e.to_string())?;
+            println!("exported preset `{}` ({}) to {}", p.id, p.name, out.display());
+            Ok(())
+        }
+        "import" => {
+            let src = PathBuf::from(args.positional(2)?);
+            let (p, dest) = lib.import(&src).map_err(|e| e.to_string())?;
+            println!("imported preset `{}` ({}) -> {}", p.id, p.name, dest.display());
+            Ok(())
+        }
+        "delete" => {
+            let id = args.positional(2)?;
+            lib.delete(&id).map_err(|e| e.to_string())?;
+            println!("deleted user preset `{id}`");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown preset subcommand {other:?} (try list, create, apply, export, import, delete)"
+        )),
+    }
+}
+
+fn cmd_lut(args: &Args) -> Result<(), String> {
+    let sub = args.positional.get(1).map(|s| s.as_str()).unwrap_or("inspect");
+    if sub != "inspect" {
+        return Err(format!("unknown lut subcommand {sub:?} (try `latent lut inspect <file>`)"));
+    }
+    let path = PathBuf::from(args.positional(2)?);
+    let space_str = args.flag(&["lut-space"]).unwrap_or("srgb");
+    let space = latent_app::LutColorSpace::parse(space_str).ok_or_else(|| {
+        format!("unknown --lut-space {space_str:?} (try srgb, ap1-display, ap1-scene)")
+    })?;
+    let lut = latent_render::load_lut_file(&path, space).map_err(|e| e.to_string())?;
+    println!("LUT valid: {}", path.display());
+    println!("  format:      {}", lut.format.label());
+    if let Some(ref t) = lut.title {
+        println!("  title:       {t}");
+    }
+    println!("  grid size:   {} ({} entries)", lut.size(), lut.entry_count());
+    println!("  color space: {}", lut.color_space.name());
+    println!(
+        "  domain:      [{:.4}, {:.4}, {:.4}] .. [{:.4}, {:.4}, {:.4}]",
+        lut.domain_min[0],
+        lut.domain_min[1],
+        lut.domain_min[2],
+        lut.domain_max[0],
+        lut.domain_max[1],
+        lut.domain_max[2],
+    );
+    let mid = lut.evaluate([0.5, 0.5, 0.5]);
+    println!(
+        "  probe(0.5):  [{:.4}, {:.4}, {:.4}]",
+        mid[0], mid[1], mid[2]
+    );
+    Ok(())
+}
+
 fn render_request(args: &Args) -> Result<RenderRequest, String> {
     let default_demosaic = if args.boolean(&["half"]) { "fast" } else { "ahd" };
-    let demosaic = match args.flag(&["demosaic"]).unwrap_or(default_demosaic) {
-        "fast" | "bilinear" => Demosaic::Fast,
-        "ahd" => Demosaic::Ahd,
-        "best" => Demosaic::Best,
-        other => return Err(format!("unknown demosaic {other:?} (try fast, ahd, best)")),
-    };
-    let highlight = match args.flag(&["highlight"]).unwrap_or("clip") {
-        "clip" => HighlightMode::Clip,
-        "blend" => HighlightMode::Blend,
-        other => return Err(format!("unknown highlight mode {other:?} (try clip, blend)")),
-    };
+    let demosaic_str = args.flag(&["demosaic"]).unwrap_or(default_demosaic);
+    let demosaic = Demosaic::parse(demosaic_str).ok_or_else(|| {
+        format!(
+            "unknown demosaic {demosaic_str:?} (try fast, vng, ppg, ahd, dcb, dht, aahd, best)"
+        )
+    })?;
+    let highlight_str = args.flag(&["highlight"]).unwrap_or("clip");
+    let highlight = HighlightMode::parse(highlight_str).ok_or_else(|| {
+        format!(
+            "unknown highlight mode {highlight_str:?} (try clip, unclip, blend, reconstruct, reconstruct:3..9)"
+        )
+    })?;
+    let green_matching = args.boolean(&["green-matching"]);
     let intent = match args.flag(&["intent"]).unwrap_or("relative") {
         "relative" => RenderIntent::RelativeColorimetric,
         "perceptual" => RenderIntent::Perceptual,
@@ -1919,6 +2369,7 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
             demosaic,
             half_size: half,
             highlight,
+            green_matching,
             ..DecodeOptions::default()
         },
         exposure_stops: 0.0,
@@ -1932,28 +2383,45 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
 /// Edit overrides from the command line, or `None` when none were given (meaning "use the
 /// photo's stored edits").
 fn edit_overrides(args: &Args) -> Result<Option<latent_app::EditParams>, String> {
-    let names = ["exposure", "temperature", "tint", "contrast", "saturation", "crop"];
+    let names = [
+        "look",
+        "exposure",
+        "temperature",
+        "tint",
+        "contrast",
+        "highlights",
+        "shadows",
+        "whites",
+        "blacks",
+        "levels",
+        "curve-luma",
+        "curve-r",
+        "curve-g",
+        "curve-b",
+        "hsl",
+        "saturation",
+        "clarity",
+        "sharpen",
+        "sharpen-radius",
+        "sharpen-threshold",
+        "luma-nr",
+        "chroma-nr",
+        "lens-profile",
+        "distortion",
+        "distortion-k2",
+        "vignette",
+        "vignette-midpoint",
+        "ca-red",
+        "ca-blue",
+        "defringe-purple",
+        "defringe-green",
+        "crop",
+    ];
     if !names.iter().any(|n| args.flag(&[n]).is_some()) {
         return Ok(None);
     }
     let mut e = latent_app::EditParams::default();
-    e.exposure = args.f32_flag(&["exposure"], 0.0)?;
-    e.temperature = args.f32_flag(&["temperature"], 0.0)?;
-    e.tint = args.f32_flag(&["tint"], 0.0)?;
-    e.contrast = args.f32_flag(&["contrast"], 0.0)?;
-    e.saturation = args.f32_flag(&["saturation"], 0.0)?;
-    if let Some(c) = args.flag(&["crop"]) {
-        let parts: Vec<&str> = c.split(',').collect();
-        if parts.len() != 4 {
-            return Err("--crop expects x,y,width,height as fractions, e.g. 0.1,0.1,0.8,0.8".into());
-        }
-        let nums: Result<Vec<f32>, String> = parts
-            .iter()
-            .map(|p| p.parse::<f32>().map_err(|_| format!("--crop part {p:?} is not a number")))
-            .collect();
-        let n = nums?;
-        e.crop = latent_app::Crop { x: n[0], y: n[1], w: n[2], h: n[3] };
-    }
+    apply_edit_flags(args, &mut e)?;
     Ok(Some(e.sanitised()))
 }
 

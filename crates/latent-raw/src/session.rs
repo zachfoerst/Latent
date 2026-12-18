@@ -309,11 +309,36 @@ impl RawFile {
     /// requested output space is (linear ProPhoto by default) — it is *not* yet in
     /// Latent's working space and not yet display-ready.
     pub fn decode(&mut self, options: &DecodeOptions) -> Result<DecodedRaw> {
+        self.decode_with_icc_profile(options, None)
+    }
+
+    /// Demosaic with an optional camera input ICC profile path (or `"embed"` to instruct
+    /// LibRaw to honour an embedded ICC camera profile when present).
+    pub fn decode_with_icc_profile(
+        &mut self,
+        options: &DecodeOptions,
+        camera_profile_icc: Option<&Path>,
+    ) -> Result<DecodedRaw> {
         self.unpack()?;
 
         let mut c_opts: ffi::RawOptionsC = unsafe { std::mem::zeroed() };
         unsafe { ffi::latent_raw_options_default(&mut c_opts) };
         options.apply_to(&mut c_opts);
+
+        let profile_cstr = match camera_profile_icc {
+            Some(path) => {
+                let s = path.to_string_lossy();
+                let c = CString::new(s.as_ref()).map_err(|_| Error::Engine {
+                    context: format!("camera profile {}", path.display()),
+                    detail: "profile path contains an interior NUL byte".into(),
+                })?;
+                Some(c)
+            }
+            None => None,
+        };
+        if let Some(ref c) = profile_cstr {
+            c_opts.camera_profile_path = c.as_ptr();
+        }
 
         let mut c_img: ffi::RawImageC = unsafe { std::mem::zeroed() };
         let mut c_report: ffi::DecodeReportC = unsafe { std::mem::zeroed() };
@@ -329,6 +354,7 @@ impl RawFile {
                 ERR_BUF,
             )
         };
+        drop(profile_cstr);
         if status != ffi::STATUS_OK {
             unsafe { ffi::latent_raw_image_free(&mut c_img) };
             return Err(read_stage_error(status, &self.path, unsafe { err_text(&err) }));

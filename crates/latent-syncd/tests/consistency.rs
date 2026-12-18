@@ -41,8 +41,33 @@ fn ios_output_encoding_matches_little_cms_srgb() {
     let w = decode_to_working_space(&path, &DecodeOptions::full_quality()).unwrap();
     let rw = latent_color::exposure::analyse_default(&w.image).reference_white;
     for ev in [0.0f32, 1.0, -1.5] {
+        let mut hsl = latent_edit::HslAdjustments::default();
+        hsl.blue = latent_edit::HslBand { hue: -10.0, saturation: 20.0, luminance: -5.0 };
+        let mut curves = latent_edit::ToneCurve::default();
+        curves.luma = latent_edit::CurveChannel::from_points(&[[0.0, 0.0], [0.3, 0.25], [0.7, 0.76], [1.0, 1.0]]);
         let params = EditParams {
-            exposure: ev, temperature: 18.0, tint: -7.5, contrast: 12.0, saturation: 24.0,
+            look: latent_edit::Look::Portrait,
+            exposure: ev, temperature: 18.0, tint: -7.5, contrast: 12.0,
+            highlights: -30.0, shadows: 25.0, whites: 10.0, blacks: -10.0,
+            levels: latent_edit::Levels { black: 0.02, gamma: 1.05, white: 0.98 },
+            curves,
+            hsl,
+            saturation: 24.0,
+            clarity: 15.0,
+            sharpen_amount: 40.0,
+            sharpen_radius: 1.0,
+            sharpen_threshold: 2.0,
+            luma_nr: 10.0,
+            chroma_nr: 15.0,
+            optics: latent_edit::OpticsParams {
+                distortion: 12.0,
+                vignette: 25.0,
+                vignette_midpoint: 48.0,
+                ca_red: -4.0,
+                ca_blue: 3.0,
+                defringe_purple: 20.0,
+                ..Default::default()
+            },
             crop: Crop { x: 0.25, y: 0.25, w: 0.5, h: 0.5 },
         };
         let desktop = latent_render::render_scene_with_edits(
