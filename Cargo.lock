@@ -994,6 +994,7 @@ dependencies = [
 name = "latent-render"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "jpeg-encoder",
  "latent-color",
  "latent-core",
@@ -1001,6 +1002,7 @@ dependencies = [
  "latent-gpu",
  "latent-meta",
  "latent-raw",
+ "png",
  "serde",
  "serde_json",
  "tokio",

@@ -32,6 +32,7 @@
 #![warn(clippy::all)]
 
 pub mod benchmark;
+pub mod compare;
 pub mod export;
 pub mod gpu;
 pub mod preset_io;
@@ -67,6 +68,11 @@ pub enum RenderMode {
 pub use benchmark::{
     benchmark_demosaic_and_highlights, measure_demosaic_metrics, measure_highlight_metrics,
     DemosaicBenchRow, DemosaicBenchmarkReport, HighlightBenchRow,
+};
+pub use compare::{
+    compare_images, image_channel_means, image_pixel_blake3, load_png_rgb8, render_diff_heatmap,
+    render_side_by_side, render_triptych, write_png_rgb8, BaselineVerification,
+    ComparisonTolerance, ImageMetrics, ReferenceBaseline, ToleranceCheck, BASELINE_SCHEMA,
 };
 pub use latent_raw::{
     audit_priority_cameras, camera_count, camera_in_libraw_table, decoder_summary,

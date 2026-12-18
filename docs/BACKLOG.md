@@ -277,6 +277,10 @@ batch queue and conflict policy.
 Spec §12. Controlled reference renders, numeric tolerances derived from measured baselines, and
 a side-by-side comparison tool.
 
+- **Done:**
+  - `crates/latent-render/src/compare.rs`: full numeric image comparison (`compare_images` -> `ImageMetrics`: max/mean overall & per-channel error, RMSE, PSNR, luminance SSIM on 8×8 windows, outlier percentages >1/>2/>4 levels, and CIE76 ΔE mean/p99/max); `ComparisonTolerance` with `strict_parity()` and `from_measured_baseline(metrics, headroom)` to derive numeric tolerances directly from measured baselines; `ReferenceBaseline` (`latent-reference-baseline/v1`) JSON manifests with BLAKE3 pixel hashing and regression verification; visual output generators (`render_side_by_side`, `render_diff_heatmap`, `render_triptych`) and PNG RGB8 I/O helpers.
+  - `crates/latent-cli/src/main.rs`: `latent compare <ref> <cand>` (accepting PNGs or RAWs directly, emitting `--side-by-side`, `--diff`, `--triptych`, `--json`, and enforcing `--max-diff`/`--min-psnr`/`--min-ssim`/`--max-de` with non-zero exit on failure) and `latent baseline create|verify` for controlled reference-render regression checking.
+
 ---
 
 ## P5 — professional tools and local AI

@@ -1053,3 +1053,73 @@ fn priority_camera_audit_covers_all_six_owner_cameras() {
         .iter()
         .any(|s| s.name.contains("GR Digital IV") && !s.matched_entries.is_empty()));
 }
+
+/// P4-6: controlled reference renders, measured baseline tolerances, and visual comparison PNGs.
+#[test]
+fn controlled_reference_comparison_and_baseline_workflow() {
+    let dir = common::TempDir::new("ref-compare");
+    let dng = write_fixture(&dir.path, "patches.dng", primary_patches_spec());
+    let display = latent_color::DisplayProfile::srgb_fallback();
+
+    let cpu = latent_render::render(&dng, &display, &latent_render::RenderOptions::default()).unwrap();
+    let gpu = latent_render::render(
+        &dng,
+        &display,
+        &latent_render::RenderOptions {
+            mode: latent_render::RenderMode::Gpu,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let shifted = latent_render::render(
+        &dng,
+        &display,
+        &latent_render::RenderOptions {
+            exposure_stops: 0.75,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // CPU vs GPU must satisfy strict parity tolerances.
+    let m_parity = latent_render::compare_images(&cpu.image, &gpu.image).unwrap();
+    let parity_check = latent_render::ComparisonTolerance::strict_parity().check(&m_parity);
+    assert!(
+        parity_check.passed,
+        "CPU vs GPU parity failed: {:?}",
+        parity_check.failures
+    );
+
+    // Controlled baseline manifest created from CPU vs GPU passes for GPU and fails for +0.75 EV.
+    let baseline_path = dir.path.join("patches-baseline.json");
+    let baseline = latent_render::ReferenceBaseline::from_render(
+        "primary-patches-gpu",
+        "patches.dng",
+        "LibRaw AHD -> AP1 -> ACES -> sRGB",
+        &gpu.image,
+        Some(&cpu.image),
+        0.15,
+    )
+    .unwrap();
+    baseline.write_file(&baseline_path).unwrap();
+    let loaded = latent_render::ReferenceBaseline::read_file(&baseline_path).unwrap();
+
+    let ok = loaded
+        .verify_against_image(&gpu.image, Some(&cpu.image))
+        .unwrap();
+    assert!(ok.passed && ok.exact_hash_match);
+
+    let fail = loaded
+        .verify_against_image(&shifted.image, Some(&cpu.image))
+        .unwrap();
+    assert!(!fail.passed);
+    assert!(!fail.failures.is_empty());
+
+    // Triptych PNG round-trips cleanly with exact 3-panel dimensions.
+    let tri_path = dir.path.join("triptych.png");
+    let tri = latent_render::render_triptych(&cpu.image, &shifted.image, 8.0, 2).unwrap();
+    latent_render::write_png_rgb8(&tri, &tri_path).unwrap();
+    let reloaded = latent_render::load_png_rgb8(&tri_path).unwrap();
+    assert_eq!(reloaded.width(), cpu.image.width() * 3 + 4);
+    assert_eq!(reloaded.height(), cpu.image.height());
+}
