@@ -259,6 +259,11 @@ Spec §8. Create/save/import/export presets; `.cube` and `.3dl` LUT import with 
 colour-space validation, correct interpolation, intensity, and clear rejection of malformed
 files.
 
+- **Done:**
+  - `crates/latent-edit/src/lut.rs`: pure-Rust `.cube` (1D & 3D, R-fastest) and Autodesk/Lustre `.3dl` (3D, B-fastest with shaper header & bit-depth normalisation) parser with strict domain, colour-space (`srgb`, `ap1-display`, `ap1-scene`), finiteness, and row-count validation; tetrahedral 3D interpolation + linear 1D interpolation; `0..100%` intensity blending; clear line-numbered rejection of malformed files.
+  - `crates/latent-edit/src/preset.rs` & `crates/latent-render/src/preset_io.rs`: `EditPreset` (`latent-preset/v1`) with selective field-level merging (preserves untouched exposure, WB, optics, and crop), 5 built-in presets (`clean-daylight`, `soft-portrait`, `vivid-landscape`, `monochrome-classic`, `matte-film`), and directory-backed `PresetLibrary` supporting create, save, import, export, and delete.
+  - Wired LUT application into both CPU and Metal/wgpu GPU render paths (`render_with_camera_profile_and_lut`, verified ≤1 8-bit level GPU↔CPU parity) and added CLI commands `latent preset list|create|apply|export|import|delete`, `latent lut inspect <file>`, and `--lut / --lut-intensity / --lut-space / --preset` on `latent render`.
+
 ### P4-5 Export recipes and batch
 Spec §8. Output profile, bit depth, resize, sharpening, watermark, naming, metadata options,
 batch queue and conflict policy.

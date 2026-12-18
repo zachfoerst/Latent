@@ -103,6 +103,8 @@ SETTINGS COMMANDS
     demosaic-bench <file>        Benchmark all 7 Bayer demosaic algorithms & highlight modes
     camera-audit                 Audit LibRaw support for the 6 priority camera models
     lens-profiles [file]         List built-in lens profiles (or match EXIF of <file>)
+    preset <subcommand>          Manage reusable presets: list | create | apply | export | import | delete
+    lut inspect <file>           Validate & inspect a .cube (1D/3D) or .3dl LUT file
 
 SESSION COMMANDS
     session new <name>    Create a Capture One–style Session under the Sessions root
@@ -134,6 +136,10 @@ RENDER OPTIONS
     --intent <name>       relative | perceptual | absolute (default: relative)
     --highlight <mode>    clip | unclip | blend | reconstruct[:3..9] (default: clip)
     --camera-profile <p>  Calibrated camera profile (.json AP1 matrix or .icc/.icm input)
+    --lut <path>          Apply a .cube (1D/3D) or .3dl LUT during render
+    --lut-intensity <pct> LUT blend intensity 0..100 (default: 100)
+    --lut-space <space>   srgb | ap1-display | ap1-scene (default: srgb)
+    --preset <id|path>    Apply a preset non-destructively to render overrides
     --green-matching      Enable LibRaw green-channel equilibration
     --16bit               Write a 16-bit PNG instead of 8-bit
     --high-precision      Evaluate the display transform at 16-bit linear instead of the
@@ -226,6 +232,8 @@ fn main() {
         "demosaic-bench" => cmd_demosaic_bench(&args),
         "camera-audit" => cmd_camera_audit(),
         "lens-profiles" => cmd_lens_profiles(&args),
+        "preset" => cmd_preset(&args),
+        "lut" => cmd_lut(&args),
         "edit" => cmd_edit(&args),
         "meta" => cmd_meta(&args),
         "export" => cmd_export(&args),
@@ -1904,16 +1912,43 @@ fn cmd_render(args: &Args) -> Result<(), String> {
         args.flag(&["o", "out", "output"])
             .ok_or("render requires -o <output.png>")?,
     );
-    let request = render_request(args)?;
+    let mut request = render_request(args)?;
+    if let Some(preset_ref) = args.flag(&["preset"]) {
+        let lib = preset_library(args);
+        let preset = lib.resolve(&preset_ref).map_err(|e| e.to_string())?;
+        let base = request.edits_override.unwrap_or_default();
+        request.edits_override = Some(preset.apply_to(&base));
+    }
     let camera_profile = match args.flag(&["camera-profile"]) {
         Some(p) => Some(
             latent_render::load_camera_profile(Path::new(p)).map_err(|e| e.to_string())?,
         ),
         None => None,
     };
+    let lut_spec: Option<(latent_app::Lut, f32)> = match args.flag(&["lut"]) {
+        Some(p) => {
+            let space_str = args.flag(&["lut-space"]).unwrap_or("srgb");
+            let space = latent_app::LutColorSpace::parse(space_str).ok_or_else(|| {
+                format!("unknown --lut-space {space_str:?} (try srgb, ap1-display, ap1-scene)")
+            })?;
+            let pct: f32 = match args.flag(&["lut-intensity"]) {
+                Some(v) => v
+                    .parse::<f32>()
+                    .map_err(|_| "--lut-intensity expects a number in 0..100")?,
+                None => 100.0,
+            };
+            if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                return Err("--lut-intensity must be between 0 and 100".into());
+            }
+            let lut = latent_render::load_lut_file(Path::new(p), space)
+                .map_err(|e| e.to_string())?;
+            Some((lut, pct / 100.0))
+        }
+        None => None,
+    };
 
     let started = Instant::now();
-    let (image, report, provenance) = if let Some(ref cam_prof) = camera_profile {
+    let (image, report, provenance) = if camera_profile.is_some() || lut_spec.is_some() {
         let display = match args.display_icc()? {
             Some(bytes) => latent_color::DisplayProfile::from_display_icc(bytes)
                 .map_err(|e| e.to_string())?,
@@ -1928,8 +1963,15 @@ fn cmd_render(args: &Args) -> Result<(), String> {
             edits: request.edits_override.unwrap_or_default(),
             mode: request.mode,
         };
-        let res = latent_render::render_with_camera_profile(&path, &display, &opts, Some(cam_prof))
-            .map_err(|e| e.to_string())?;
+        let lut_ref = lut_spec.as_ref().map(|(l, k)| (l, *k));
+        let res = latent_render::render_with_camera_profile_and_lut(
+            &path,
+            &display,
+            &opts,
+            camera_profile.as_ref(),
+            lut_ref,
+        )
+        .map_err(|e| e.to_string())?;
         (res.image, res.report, latent_core::meta::PreviewKind::LatentRender)
     } else {
         let library = args.open_library()?;
@@ -1946,6 +1988,15 @@ fn cmd_render(args: &Args) -> Result<(), String> {
     if !args.boolean(&["quiet", "q"]) {
         if let Some(ref cam_prof) = camera_profile {
             println!("camera profile: {}", cam_prof.label());
+        }
+        if let Some((ref lut, intensity)) = lut_spec {
+            println!(
+                "LUT applied: {} (size {}, space {}, intensity {:.0}%)",
+                lut.format.label(),
+                lut.size(),
+                lut.color_space.name(),
+                intensity * 100.0,
+            );
         }
         print!("{}", report.describe());
         println!("wrote {} ({}x{}, {}) in {:?}",
@@ -2129,6 +2180,142 @@ fn cmd_lens_profiles(args: &Args) -> Result<(), String> {
         let stops: Vec<String> = p.stops.iter().map(|s| format!("{:.1}mm", s.focal_mm)).collect();
         println!("{:<22}  {:<38}  {}", p.id, p.name, stops.join(", "));
     }
+    Ok(())
+}
+
+fn preset_library(args: &Args) -> latent_render::PresetLibrary {
+    let dir = args
+        .flag(&["presets-dir"])
+        .map(PathBuf::from)
+        .unwrap_or_else(latent_render::default_presets_dir);
+    latent_render::PresetLibrary::new(dir)
+}
+
+fn cmd_preset(args: &Args) -> Result<(), String> {
+    let sub = args.positional.get(1).map(|s| s.as_str()).unwrap_or("list");
+    let lib = preset_library(args);
+    match sub {
+        "list" => {
+            let list = lib.list().map_err(|e| e.to_string())?;
+            println!("Presets ({}, user dir: {}):", list.len(), lib.dir().display());
+            println!("{:<22}  {:<12}  {:<22}  {}", "ID", "Category", "Name", "Fields");
+            println!("{}", "-".repeat(82));
+            for p in list {
+                let fields = if p.fields.is_empty() {
+                    "(all non-crop)".to_string()
+                } else {
+                    p.fields.join(", ")
+                };
+                println!("{:<22}  {:<12}  {:<22}  {}", p.id, p.category, p.name, fields);
+            }
+            Ok(())
+        }
+        "create" => {
+            let name = args.positional(2)?;
+            let target = args.positional(3)?;
+            let library = args.open_library()?;
+            let photo = resolve_photo(&library, &target)?;
+            let params = library.edit(&photo.photo_id).map_err(|e| e.to_string())?;
+            let id = latent_app::slugify_preset_id(&name);
+            let category = args.flag(&["category"]).unwrap_or("User").to_string();
+            let description = args.flag(&["description"]).unwrap_or("").to_string();
+            let include_crop = args.boolean(&["include-crop"]);
+            let include_optics = args.boolean(&["include-optics"]);
+            let preset = latent_app::EditPreset::from_params(
+                id,
+                name,
+                category,
+                description,
+                &params,
+                include_crop,
+                include_optics,
+            );
+            let saved = lib.save(&preset).map_err(|e| e.to_string())?;
+            println!(
+                "saved preset `{}` ({} field(s)) to {}",
+                preset.id,
+                preset.fields.len(),
+                saved.display()
+            );
+            Ok(())
+        }
+        "apply" => {
+            let preset_ref = args.positional(2)?;
+            let target = args.positional(3)?;
+            let preset = lib.resolve(&preset_ref).map_err(|e| e.to_string())?;
+            let mut library = args.open_library()?;
+            let photo = resolve_photo(&library, &target)?;
+            let base = library.edit(&photo.photo_id).map_err(|e| e.to_string())?;
+            let merged = preset.apply_to(&base);
+            let rev = library
+                .set_edit_from(&photo.photo_id, Some(&base), &merged)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "applied preset `{}` ({}) to {} -> committed revision {rev}",
+                preset.id, preset.name, photo.file_name
+            );
+            Ok(())
+        }
+        "export" => {
+            let id = args.positional(2)?;
+            let out = PathBuf::from(
+                args.flag(&["o", "out", "output"])
+                    .ok_or("preset export requires -o <out.latentpreset>")?,
+            );
+            let p = lib.export(&id, &out).map_err(|e| e.to_string())?;
+            println!("exported preset `{}` ({}) to {}", p.id, p.name, out.display());
+            Ok(())
+        }
+        "import" => {
+            let src = PathBuf::from(args.positional(2)?);
+            let (p, dest) = lib.import(&src).map_err(|e| e.to_string())?;
+            println!("imported preset `{}` ({}) -> {}", p.id, p.name, dest.display());
+            Ok(())
+        }
+        "delete" => {
+            let id = args.positional(2)?;
+            lib.delete(&id).map_err(|e| e.to_string())?;
+            println!("deleted user preset `{id}`");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown preset subcommand {other:?} (try list, create, apply, export, import, delete)"
+        )),
+    }
+}
+
+fn cmd_lut(args: &Args) -> Result<(), String> {
+    let sub = args.positional.get(1).map(|s| s.as_str()).unwrap_or("inspect");
+    if sub != "inspect" {
+        return Err(format!("unknown lut subcommand {sub:?} (try `latent lut inspect <file>`)"));
+    }
+    let path = PathBuf::from(args.positional(2)?);
+    let space_str = args.flag(&["lut-space"]).unwrap_or("srgb");
+    let space = latent_app::LutColorSpace::parse(space_str).ok_or_else(|| {
+        format!("unknown --lut-space {space_str:?} (try srgb, ap1-display, ap1-scene)")
+    })?;
+    let lut = latent_render::load_lut_file(&path, space).map_err(|e| e.to_string())?;
+    println!("LUT valid: {}", path.display());
+    println!("  format:      {}", lut.format.label());
+    if let Some(ref t) = lut.title {
+        println!("  title:       {t}");
+    }
+    println!("  grid size:   {} ({} entries)", lut.size(), lut.entry_count());
+    println!("  color space: {}", lut.color_space.name());
+    println!(
+        "  domain:      [{:.4}, {:.4}, {:.4}] .. [{:.4}, {:.4}, {:.4}]",
+        lut.domain_min[0],
+        lut.domain_min[1],
+        lut.domain_min[2],
+        lut.domain_max[0],
+        lut.domain_max[1],
+        lut.domain_max[2],
+    );
+    let mid = lut.evaluate([0.5, 0.5, 0.5]);
+    println!(
+        "  probe(0.5):  [{:.4}, {:.4}, {:.4}]",
+        mid[0], mid[1], mid[2]
+    );
     Ok(())
 }
 

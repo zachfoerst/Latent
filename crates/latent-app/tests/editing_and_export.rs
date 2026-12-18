@@ -835,3 +835,169 @@ fn optics_corrections_render_persist_and_lens_profiles_round_trip() {
     // 3. Undo returns to neutral optics cleanly.
     assert_eq!(t.library.undo(&id).unwrap(), Some(EditParams::default()));
 }
+
+#[test]
+fn preset_library_create_export_import_apply_and_delete() {
+    let mut t = TestLibrary::new("p44-presets");
+    let photos = t.photos();
+    write_fixture(&photos, "ramp.dng", neutral_ramp_spec());
+    let report = t.import();
+    let id = report.imported[0].photo_id;
+
+    let presets_dir = t.dir.join("presets");
+    let lib = latent_render::PresetLibrary::new(&presets_dir);
+    assert!(lib.list().unwrap().len() >= 5, "built-in presets present");
+
+    // Set edits on the photo including exposure + crop, then create a preset (excluding crop).
+    let src_edits = EditParams {
+        look: latent_app::Look::Vivid,
+        exposure: 0.75,
+        contrast: 18.0,
+        saturation: -25.0,
+        crop: Crop { x: 0.1, y: 0.1, w: 0.8, h: 0.8 },
+        ..EditParams::default()
+    };
+    let custom = latent_app::EditPreset::from_params(
+        "street-punch",
+        "Street Punch",
+        "User",
+        "Test custom preset",
+        &src_edits,
+        false,
+        false,
+    );
+    lib.save(&custom).unwrap();
+
+    // Export to external .latentpreset, delete from library, re-import cleanly.
+    let exported_path = t.dir.join("street_punch.latentpreset");
+    lib.export("street-punch", &exported_path).unwrap();
+    lib.delete("street-punch").unwrap();
+    assert!(lib.resolve("street-punch").is_err());
+
+    let (reimported, _) = lib.import(&exported_path).unwrap();
+    assert_eq!(reimported, custom);
+
+    // Apply onto a photo that has its own crop — crop must be preserved!
+    let existing = EditParams {
+        crop: Crop { x: 0.2, y: 0.2, w: 0.6, h: 0.6 },
+        ..EditParams::default()
+    };
+    t.library.set_edit(&id, &existing).unwrap();
+    let merged = reimported.apply_to(&t.library.edit(&id).unwrap());
+    t.library.set_edit(&id, &merged).unwrap();
+    let stored = t.library.edit(&id).unwrap();
+    assert_eq!(stored.look, latent_app::Look::Vivid);
+    assert_eq!(stored.contrast, 18.0);
+    assert_eq!(stored.crop, existing.crop);
+}
+
+#[test]
+fn lut_cube_and_3dl_render_intensity_and_gpu_parity() {
+    let dir = common::TempDir::new("p44-luts");
+    let file = write_fixture(&dir.photos(), "grey.dng", mid_grey_spec());
+
+    // Build a 5x5x5 warm-shift 3D .cube LUT (lifts R, lowers B) and an identity .cube LUT.
+    let mut warm_cube = String::from("TITLE \"Warm Test\"\nLUT_3D_SIZE 5\n");
+    let mut id_cube = String::from("TITLE \"Identity Test\"\nLUT_3D_SIZE 5\n");
+    for b in 0..5 {
+        for g in 0..5 {
+            for r in 0..5 {
+                let rf = r as f32 / 4.0;
+                let gf = g as f32 / 4.0;
+                let bf = b as f32 / 4.0;
+                id_cube.push_str(&format!("{rf:.6} {gf:.6} {bf:.6}\n"));
+                let rw = (rf * 1.15).min(1.0);
+                let bw = (bf * 0.80).max(0.0);
+                warm_cube.push_str(&format!("{rw:.6} {gf:.6} {bw:.6}\n"));
+            }
+        }
+    }
+    let warm_path = dir.join("warm.cube");
+    let id_path = dir.join("identity.cube");
+    let bad_path = dir.join("broken.cube");
+    fs::write(&warm_path, warm_cube).unwrap();
+    fs::write(&id_path, id_cube).unwrap();
+    fs::write(&bad_path, "LUT_3D_SIZE 17\n0 0 0\n").unwrap();
+
+    assert!(latent_render::load_lut_file(&bad_path, latent_app::LutColorSpace::DisplaySrgb).is_err());
+    let id_lut =
+        latent_render::load_lut_file(&id_path, latent_app::LutColorSpace::DisplaySrgb).unwrap();
+    let warm_lut =
+        latent_render::load_lut_file(&warm_path, latent_app::LutColorSpace::DisplaySrgb).unwrap();
+
+    let display = latent_color::DisplayProfile::srgb_fallback();
+    let opts = latent_render::RenderOptions {
+        exposure_mode: ExposureMode::Fixed(1.0),
+        ..Default::default()
+    };
+
+    let base = latent_render::render(&file, &display, &opts).unwrap();
+    let with_id = latent_render::render_with_camera_profile_and_lut(
+        &file,
+        &display,
+        &opts,
+        None,
+        Some((&id_lut, 1.0)),
+    )
+    .unwrap();
+    let with_half = latent_render::render_with_camera_profile_and_lut(
+        &file,
+        &display,
+        &opts,
+        None,
+        Some((&warm_lut, 0.5)),
+    )
+    .unwrap();
+    let with_full = latent_render::render_with_camera_profile_and_lut(
+        &file,
+        &display,
+        &opts,
+        None,
+        Some((&warm_lut, 1.0)),
+    )
+    .unwrap();
+
+    // Identity LUT matches baseline within 1 8-bit level.
+    let c = (base.image.height() as usize / 2 * base.image.width() as usize
+        + base.image.width() as usize / 2)
+        * 3;
+    for ch in 0..3 {
+        assert!(
+            base.image.data()[c + ch].abs_diff(with_id.image.data()[c + ch]) <= 1,
+            "identity LUT drifted channel {ch}"
+        );
+    }
+
+    // Warm LUT raises R, lowers B, and 50% intensity sits strictly between 0% and 100%.
+    let r0 = base.image.data()[c];
+    let r50 = with_half.image.data()[c];
+    let r100 = with_full.image.data()[c];
+    assert!(r0 < r50 && r50 < r100, "warm LUT R progression: {r0} -> {r50} -> {r100}");
+    let b0 = base.image.data()[c + 2];
+    let b50 = with_half.image.data()[c + 2];
+    let b100 = with_full.image.data()[c + 2];
+    assert!(b0 > b50 && b50 > b100, "warm LUT B progression: {b0} -> {b50} -> {b100}");
+
+    // GPU + LUT matches CPU + LUT within 1 8-bit level.
+    let gpu_opts = latent_render::RenderOptions {
+        mode: latent_render::RenderMode::Gpu,
+        ..opts
+    };
+    let with_gpu = latent_render::render_with_camera_profile_and_lut(
+        &file,
+        &display,
+        &gpu_opts,
+        None,
+        Some((&warm_lut, 1.0)),
+    )
+    .unwrap();
+    let worst = with_full
+        .image
+        .data()
+        .iter()
+        .zip(with_gpu.image.data())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(worst <= 1, "GPU+LUT vs CPU+LUT worst delta {worst} levels");
+}

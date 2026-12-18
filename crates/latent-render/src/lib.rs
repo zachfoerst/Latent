@@ -34,6 +34,7 @@
 pub mod benchmark;
 pub mod export;
 pub mod gpu;
+pub mod preset_io;
 pub mod profile_io;
 
 use std::path::{Path, PathBuf};
@@ -71,6 +72,9 @@ pub use latent_raw::{
     dng_version_text, libraw_version, looks_like_raw, supported_cameras as camera_list,
     CameraMatrixMode, DecodeOptions, Demosaic, HighlightMode, OutputSpace, PriorityCameraStatus,
     RawFileInfo, KNOWN_RAW_EXTENSIONS,
+};
+pub use preset_io::{
+    default_presets_dir, load_lut_file, load_preset_file, save_preset_file, PresetLibrary,
 };
 pub use profile_io::{
     load_camera_profile, load_lens_profile, save_camera_profile_json, save_lens_profile,
@@ -619,6 +623,19 @@ pub fn render_with_camera_profile(
     render_working(working, display, options, path)
 }
 
+/// Decode a file with an optional camera profile and/or creative LUT (`.cube` or `.3dl`)
+/// and render it to display-referred 8-bit RGB.
+pub fn render_with_camera_profile_and_lut(
+    path: &Path,
+    display: &DisplayProfile,
+    options: &RenderOptions,
+    camera_profile: Option<&CameraProfileFile>,
+    lut: Option<(&latent_edit::Lut, f32)>,
+) -> Result<RenderResult> {
+    let working = decode_to_working_space_with_profile(path, &options.decode, camera_profile)?;
+    render_working_with_lut(working, display, options, path, lut)
+}
+
 /// Render an already-decoded working-space image. Use this to re-render without decoding
 /// again.
 pub fn render_working(
@@ -626,6 +643,18 @@ pub fn render_working(
     display: &DisplayProfile,
     options: &RenderOptions,
     path: &Path,
+) -> Result<RenderResult> {
+    render_working_with_lut(working, display, options, path, None)
+}
+
+/// Render an already-decoded working-space image with an optional `.cube`/`.3dl` LUT and
+/// intensity (`0.0..=1.0`).
+pub fn render_working_with_lut(
+    working: WorkingImage,
+    display: &DisplayProfile,
+    options: &RenderOptions,
+    path: &Path,
+    lut: Option<(&latent_edit::Lut, f32)>,
 ) -> Result<RenderResult> {
     // Captured before tone mapping mutates the buffer, so the report can prove the working
     // space still held out-of-range values.
@@ -643,19 +672,25 @@ pub fn render_working(
     let t = Instant::now();
     
     let output = match options.mode {
-        RenderMode::Gpu => try_gpu_render(
-            &working.image, display, &params, options.exposure_mode, options.intent, options.precision,
+        RenderMode::Gpu => try_gpu_render_with_lut(
+            &working.image,
+            display,
+            &params,
+            options.exposure_mode,
+            options.intent,
+            options.precision,
+            lut,
         )?,
-        RenderMode::Cpu => {
-            render_scene_with_edits(
-                &working.image,
-                display,
-                &params,
-                options.exposure_mode,
-                options.intent,
-                options.precision,
-            )?
-        }
+        RenderMode::Cpu => render_scene_on_with_lut(
+            &working.image,
+            display,
+            &params,
+            options.exposure_mode,
+            options.intent,
+            options.precision,
+            None,
+            lut,
+        )?,
     };
     
     // The edit kernel, the ACES display transform and the Little CMS transform are fused
@@ -722,6 +757,20 @@ fn render_scene_on(
     precision: DisplayPrecision,
     gpu: Option<&latent_gpu::GpuRenderer>,
 ) -> Result<DisplayOutput> {
+    render_scene_on_with_lut(image, display, params, exposure_mode, intent, precision, gpu, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scene_on_with_lut(
+    image: &ImageRgbF32,
+    display: &DisplayProfile,
+    params: &EditParams,
+    exposure_mode: ExposureMode,
+    intent: RenderIntent,
+    precision: DisplayPrecision,
+    gpu: Option<&latent_gpu::GpuRenderer>,
+    lut: Option<(&latent_edit::Lut, f32)>,
+) -> Result<DisplayOutput> {
     let params = params.sanitised();
     let (exposure_stats, reference_white) =
         latent_color::display::resolve_reference_white(image, exposure_mode);
@@ -762,23 +811,40 @@ fn render_scene_on(
     } else {
         (out_w, out_h)
     };
-    let spatial_buf: Option<Vec<f32>> = if latent_edit::spatial::has_scene_spatial(&params) && out_w > 0 && out_h > 0 {
-        let mut buf = match cropped {
-            Some(c) => c,
-            None => image.data().to_vec(),
+    let has_scene_lut = matches!(
+        lut,
+        Some((l, k)) if k > 0.0 && l.color_space == latent_edit::LutColorSpace::SceneLinearAp1
+    );
+    let has_display_lut = matches!(
+        lut,
+        Some((l, k)) if k > 0.0 && l.color_space != latent_edit::LutColorSpace::SceneLinearAp1
+    );
+    let spatial_buf: Option<Vec<f32>> =
+        if (latent_edit::spatial::has_scene_spatial(&params) || has_scene_lut) && out_w > 0 && out_h > 0 {
+            let mut buf = match cropped {
+                Some(c) => c,
+                None => image.data().to_vec(),
+            };
+            if latent_edit::spatial::has_scene_spatial(&params) {
+                latent_edit::spatial::apply_scene_spatial(&mut buf, out_w, out_h, reference_white, &params);
+            }
+            if let Some((l, k)) = lut {
+                if l.color_space == latent_edit::LutColorSpace::SceneLinearAp1 && k > 0.0 {
+                    l.apply_scene_ap1_in_place(&mut buf, k);
+                }
+            }
+            Some(buf)
+        } else {
+            cropped
         };
-        latent_edit::spatial::apply_scene_spatial(&mut buf, out_w, out_h, reference_white, &params);
-        Some(buf)
-    } else {
-        cropped
-    };
     let scene: &[f32] = spatial_buf.as_deref().unwrap_or(image.data());
     let kernel = EditKernel::new(&params, reference_white);
     let mut out = ImageRgb8::new(out_w, out_h);
     let tone_stats = if out_w == 0 || out_h == 0 {
         ToneStats::default()
-    } else if latent_edit::spatial::has_display_sharpening(&params) {
-        // Run EditKernel/GPU to display-linear AP1, apply sharpening in display space, then ICC-encode.
+    } else if latent_edit::spatial::has_display_sharpening(&params) || has_display_lut {
+        // Run EditKernel/GPU to display-linear AP1, apply optional display LUT and
+        // sharpening in display space, then ICC-encode.
         let mut disp = scene.to_vec();
         let mut stats = ToneStats::default();
         if let Some(renderer) = gpu {
@@ -809,7 +875,14 @@ fn render_scene_on(
                 stats.total_samples += s.total_samples;
             }
         }
-        latent_edit::spatial::apply_display_sharpening(&mut disp, out_w, out_h, &params);
+        if let Some((l, k)) = lut {
+            if l.color_space != latent_edit::LutColorSpace::SceneLinearAp1 && k > 0.0 {
+                l.apply_display_ap1_in_place(&mut disp, k);
+            }
+        }
+        if latent_edit::spatial::has_display_sharpening(&params) {
+            latent_edit::spatial::apply_display_sharpening(&mut disp, out_w, out_h, &params);
+        }
         latent_color::display::render_bands_with(
             &disp, out_w, out_h, display, intent, precision, &mut out,
             |_row| ToneStats::default(),
@@ -862,25 +935,29 @@ fn render_scene_on(
 }
 
 /// Try to render using GPU acceleration. Returns an error if GPU is unavailable or fails.
-fn try_gpu_render(
+fn try_gpu_render_with_lut(
     image: &ImageRgbF32,
     display: &DisplayProfile,
     params: &EditParams,
     exposure_mode: ExposureMode,
     intent: RenderIntent,
     precision: DisplayPrecision,
+    lut: Option<(&latent_edit::Lut, f32)>,
 ) -> Result<DisplayOutput> {
     use crate::gpu::GpuRenderContext;
-    
-    // Create a tokio runtime for async GPU initialization
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| Error::Gpu(format!("failed to create tokio runtime: {}", e)))?;
-    
+
     rt.block_on(async {
         let mut gpu_ctx = GpuRenderContext::new();
-        gpu_ctx.render_scene_with_edits(image, display, params, exposure_mode, intent, precision).await
+        gpu_ctx
+            .render_scene_with_edits_and_lut(
+                image, display, params, exposure_mode, intent, precision, lut,
+            )
+            .await
     })
 }
 

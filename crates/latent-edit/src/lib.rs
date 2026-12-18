@@ -12,17 +12,21 @@
 
 pub mod curves;
 pub mod hsl;
+pub mod lut;
 pub mod optics;
 pub mod params;
+pub mod preset;
 pub mod render;
 pub mod spatial;
 pub mod wb;
 
 pub use curves::{CurveChannel, Levels, ToneCurve, CURVE_LUT_SIZE, MAX_CURVE_POINTS};
 pub use hsl::{HslAdjustments, HslBand, HslColor, HSL_BAND_COUNT};
+pub use lut::{Lut, LutColorSpace, LutError, LutFormat, LutTable, MAX_LUT_1D_SIZE, MAX_LUT_3D_SIZE};
 pub use optics::{
     apply_optics_scene, LensFocalStop, LensProfile, LensProfileRegistry, OpticsParams,
 };
+pub use preset::{builtin_presets, slugify_preset_id, EditPreset, PRESET_SCHEMA};
 pub use params::{
     Crop, EditParams, Field, Look, LookProfile, ParamError, EDIT_SCHEMA, EDIT_SCHEMA_V1,
 };

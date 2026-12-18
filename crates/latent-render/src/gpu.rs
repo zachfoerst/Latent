@@ -65,9 +65,27 @@ impl GpuRenderContext {
         intent: RenderIntent,
         precision: DisplayPrecision,
     ) -> Result<DisplayOutput> {
+        self.render_scene_with_edits_and_lut(
+            image, display, params, exposure_mode, intent, precision, None,
+        )
+        .await
+    }
+
+    /// Render a scene-linear image with an optional `.cube`/`.3dl` LUT using the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_scene_with_edits_and_lut(
+        &mut self,
+        image: &ImageRgbF32,
+        display: &DisplayProfile,
+        params: &EditParams,
+        exposure_mode: ExposureMode,
+        intent: RenderIntent,
+        precision: DisplayPrecision,
+        lut: Option<(&latent_edit::Lut, f32)>,
+    ) -> Result<DisplayOutput> {
         self.ensure_initialized().await?;
 
-        crate::render_scene_on(
+        crate::render_scene_on_with_lut(
             image,
             display,
             params,
@@ -75,6 +93,7 @@ impl GpuRenderContext {
             intent,
             precision,
             self.renderer.as_deref(),
+            lut,
         )
     }
 }
@@ -125,7 +144,7 @@ fn gpu_matches_cpu_through_colour_management() {
                 crate::render_scene_with_edits(&scene, display, &params, mode, intent, precision)
                     .unwrap();
             let gpu =
-                crate::try_gpu_render(&scene, display, &params, mode, intent, precision).unwrap();
+                crate::try_gpu_render_with_lut(&scene, display, &params, mode, intent, precision, None).unwrap();
             assert_eq!(gpu.precision, precision);
             assert_eq!(gpu.intent, intent);
             assert_eq!(gpu.profile_label, cpu.profile_label);
