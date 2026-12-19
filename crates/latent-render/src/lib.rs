@@ -32,10 +32,12 @@
 #![warn(clippy::all)]
 
 pub mod benchmark;
+pub mod compare;
 pub mod export;
 pub mod gpu;
 pub mod preset_io;
 pub mod profile_io;
+pub mod recipe;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -67,6 +69,11 @@ pub use benchmark::{
     benchmark_demosaic_and_highlights, measure_demosaic_metrics, measure_highlight_metrics,
     DemosaicBenchRow, DemosaicBenchmarkReport, HighlightBenchRow,
 };
+pub use compare::{
+    compare_images, image_channel_means, image_pixel_blake3, load_png_rgb8, render_diff_heatmap,
+    render_side_by_side, render_triptych, write_png_rgb8, BaselineVerification,
+    ComparisonTolerance, ImageMetrics, ReferenceBaseline, ToleranceCheck, BASELINE_SCHEMA,
+};
 pub use latent_raw::{
     audit_priority_cameras, camera_count, camera_in_libraw_table, decoder_summary,
     dng_version_text, libraw_version, looks_like_raw, supported_cameras as camera_list,
@@ -79,6 +86,11 @@ pub use preset_io::{
 pub use profile_io::{
     load_camera_profile, load_lens_profile, save_camera_profile_json, save_lens_profile,
     CameraProfileFile,
+};
+pub use recipe::{
+    apply_recipe_postprocess, builtin_recipes, default_recipes_dir, ExportConflictPolicy,
+    ExportRecipe, OutputSharpening, RecipeColorProfile, RecipeContainer, RecipeLibrary,
+    RecipeMetadataPolicy, ResizeSpec, WatermarkPosition, WatermarkSpec, RECIPE_SCHEMA,
 };
 
 /// Samples per pixel the phase-1 pipeline expects from the decoder.

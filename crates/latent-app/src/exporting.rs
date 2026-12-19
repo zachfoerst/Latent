@@ -20,6 +20,9 @@ use latent_meta::{
     build_export_payloads, read_photo_metadata, ExportMetadataOptions, PhotoMetadata,
 };
 use latent_render::export::{export_image_with_metadata, ExportFormat};
+use latent_render::recipe::{
+    apply_recipe_postprocess, ExportConflictPolicy, ExportRecipe,
+};
 use latent_render::{decode_to_working_space, DecodeOptions};
 
 use crate::Library;
@@ -257,6 +260,307 @@ impl Library {
             precision: "High (16-bit linear into Little CMS)",
             metadata_policy: metadata_options.describe().to_string(),
         })
+    }
+
+    /// Export a single file using a full [`ExportRecipe`] (output profile, container/depth,
+    /// resize, output sharpening, optional watermark, metadata policy, atomic publish).
+    pub fn export_file_with_recipe(
+        &self,
+        source: &Path,
+        dest: &Path,
+        edits: &EditParams,
+        metadata: Option<&PhotoMetadata>,
+        recipe: &ExportRecipe,
+    ) -> Result<ExportReport> {
+        if dest.exists() && latent_render::identify(dest).is_ok() {
+            return Err(Error::io(dest, "the export destination is an original image"));
+        }
+        let working = decode_to_working_space(source, &DecodeOptions::full_quality())?;
+
+        let profile = recipe.profile.to_export_profile();
+        let format = recipe.container.to_export_format();
+        let metadata_options = recipe.metadata_policy.to_metadata_options();
+        let icc = profile.icc_bytes()?;
+        let display = profile.display_profile()?;
+
+        let options = latent_render::RenderOptions {
+            edits: edits.sanitised(),
+            precision: DisplayPrecision::High,
+            ..Default::default()
+        };
+        let result = latent_render::render_working(working, &display, &options, source)?;
+        let delivered = apply_recipe_postprocess(&result.image, recipe)?;
+
+        let payloads = if metadata_options.is_strip_all() {
+            None
+        } else {
+            let owned_meta;
+            let meta_ref = match metadata {
+                Some(m) => m,
+                None => {
+                    owned_meta = read_photo_metadata(source)
+                        .map(|l| l.metadata)
+                        .unwrap_or_default();
+                    &owned_meta
+                }
+            };
+            let now_exif = exif_utc_now();
+            let p = build_export_payloads(
+                meta_ref,
+                metadata_options,
+                EXPORT_SOFTWARE,
+                delivered.width(),
+                delivered.height(),
+                Some(&now_exif),
+            );
+            if p.is_empty() { None } else { Some(p) }
+        };
+
+        let bytes = export_image_with_metadata(&delivered, format, &icc, payloads.as_ref())?;
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| Error::io(parent, format!("cannot create export directory: {e}")))?;
+            }
+        }
+        let temporary = dest.with_file_name(format!(
+            ".latent-export-{}.tmp",
+            latent_sync::client::random_id()
+        ));
+        let mut file =
+            fs::File::create_new(&temporary).map_err(|e| Error::io(&temporary, e.to_string()))?;
+        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(err) = written.and_then(|_| fs::rename(&temporary, dest)) {
+            let _ = fs::remove_file(&temporary);
+            return Err(Error::io(dest, format!("cannot publish export: {err}")));
+        }
+
+        Ok(ExportReport {
+            path: dest.to_path_buf(),
+            bytes: bytes.len() as u64,
+            format: format.describe(),
+            width: delivered.width(),
+            height: delivered.height(),
+            edits: edits.sanitised(),
+            embedded_profile: display.label(),
+            export_profile: profile,
+            precision: "High (16-bit linear into Little CMS)",
+            metadata_policy: metadata_options.describe().to_string(),
+        })
+    }
+
+    /// Run a batch export queue over `photo_ids` into `dest_dir` using `recipe`.
+    ///
+    /// Processes every queued item deterministically in order, enforcing the recipe's naming
+    /// template and [`ExportConflictPolicy`], and records per-item outcomes so a single bad
+    /// file or collision never loses track of the rest of the batch.
+    pub fn batch_export(
+        &self,
+        photo_ids: &[PhotoId],
+        dest_dir: &Path,
+        recipe: &ExportRecipe,
+        seq_start: u32,
+    ) -> Result<BatchExportReport> {
+        fs::create_dir_all(dest_dir)
+            .map_err(|e| Error::io(dest_dir, format!("cannot create batch export directory: {e}")))?;
+
+        let mut items = Vec::with_capacity(photo_ids.len());
+        let mut exported = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+
+        for (idx, photo_id) in photo_ids.iter().enumerate() {
+            let seq = seq_start.saturating_add(idx as u32);
+            let record = match self.catalog.photo(photo_id) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    failed += 1;
+                    items.push(BatchExportItem {
+                        photo_id: *photo_id,
+                        file_name: photo_id.to_hex(),
+                        outcome: BatchExportOutcome::Failed(format!(
+                            "no photo with id {photo_id} in catalog"
+                        )),
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    failed += 1;
+                    items.push(BatchExportItem {
+                        photo_id: *photo_id,
+                        file_name: photo_id.to_hex(),
+                        outcome: BatchExportOutcome::Failed(e.to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            let orig_stem = Path::new(&record.file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("photo");
+            let filename = recipe.render_filename(
+                orig_stem,
+                &record.metadata.make,
+                &record.metadata.model,
+                seq,
+            );
+            let dest = match resolve_export_dest(dest_dir, &filename, recipe.conflict_policy) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    skipped += 1;
+                    items.push(BatchExportItem {
+                        photo_id: *photo_id,
+                        file_name: record.file_name,
+                        outcome: BatchExportOutcome::SkippedConflict(dest_dir.join(&filename)),
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    failed += 1;
+                    items.push(BatchExportItem {
+                        photo_id: *photo_id,
+                        file_name: record.file_name,
+                        outcome: BatchExportOutcome::Failed(e.to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            let edits = match self.edit(photo_id) {
+                Ok(e) => e,
+                Err(e) => {
+                    failed += 1;
+                    items.push(BatchExportItem {
+                        photo_id: *photo_id,
+                        file_name: record.file_name,
+                        outcome: BatchExportOutcome::Failed(e.to_string()),
+                    });
+                    continue;
+                }
+            };
+            let meta = self.metadata(photo_id).ok();
+            match self.export_file_with_recipe(
+                &record.file_path,
+                &dest,
+                &edits,
+                meta.as_ref(),
+                recipe,
+            ) {
+                Ok(report) => {
+                    exported += 1;
+                    items.push(BatchExportItem {
+                        photo_id: *photo_id,
+                        file_name: record.file_name,
+                        outcome: BatchExportOutcome::Exported(report),
+                    });
+                }
+                Err(e) => {
+                    failed += 1;
+                    items.push(BatchExportItem {
+                        photo_id: *photo_id,
+                        file_name: record.file_name,
+                        outcome: BatchExportOutcome::Failed(e.to_string()),
+                    });
+                }
+            }
+        }
+
+        Ok(BatchExportReport {
+            recipe_id: recipe.id.clone(),
+            total: photo_ids.len(),
+            exported,
+            skipped,
+            failed,
+            items,
+        })
+    }
+}
+
+/// Outcome of one photo inside a [`BatchExportReport`].
+#[derive(Clone, Debug)]
+pub enum BatchExportOutcome {
+    /// Export succeeded and wrote the output file atomically.
+    Exported(ExportReport),
+    /// Destination already existed and the recipe's conflict policy was `Skip`.
+    SkippedConflict(PathBuf),
+    /// Export failed (e.g., collision under `Fail` policy, missing source, decode error).
+    Failed(String),
+}
+
+/// Per-item entry in a [`BatchExportReport`].
+#[derive(Clone, Debug)]
+pub struct BatchExportItem {
+    /// Catalog photo ID processed.
+    pub photo_id: PhotoId,
+    /// Original filename from the catalog.
+    pub file_name: String,
+    /// Result of processing this item.
+    pub outcome: BatchExportOutcome,
+}
+
+/// Aggregate result of running [`Library::batch_export`].
+#[derive(Clone, Debug)]
+pub struct BatchExportReport {
+    /// Recipe ID used for the batch.
+    pub recipe_id: String,
+    /// Total queued items.
+    pub total: usize,
+    /// Count of files written.
+    pub exported: usize,
+    /// Count skipped due to `ExportConflictPolicy::Skip`.
+    pub skipped: usize,
+    /// Count of failed items.
+    pub failed: usize,
+    /// Individual item outcomes in queue order.
+    pub items: Vec<BatchExportItem>,
+}
+
+/// Resolve an export destination path according to `policy`, never allowing a source RAW
+/// to be overwritten.
+fn resolve_export_dest(
+    dest_dir: &Path,
+    filename: &str,
+    policy: ExportConflictPolicy,
+) -> Result<Option<PathBuf>> {
+    let candidate = dest_dir.join(filename);
+    if !candidate.exists() {
+        return Ok(Some(candidate));
+    }
+    if latent_render::identify(&candidate).is_ok() {
+        return Err(Error::io(
+            &candidate,
+            "refusing to overwrite an original RAW image",
+        ));
+    }
+    match policy {
+        ExportConflictPolicy::Fail => Err(Error::io(
+            &candidate,
+            "destination already exists (conflict policy = fail)",
+        )),
+        ExportConflictPolicy::Skip => Ok(None),
+        ExportConflictPolicy::Overwrite => Ok(Some(candidate)),
+        ExportConflictPolicy::AutoSuffix => {
+            let stem = Path::new(filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("export");
+            let ext = Path::new(filename)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("jpg");
+            for n in 1..=9999u32 {
+                let next = dest_dir.join(format!("{stem}_{n:03}.{ext}"));
+                if !next.exists() {
+                    return Ok(Some(next));
+                }
+            }
+            Err(Error::io(
+                &candidate,
+                "could not find a free auto-suffixed destination filename after 9999 attempts",
+            ))
+        }
     }
 }
 

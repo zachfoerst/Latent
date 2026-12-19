@@ -1001,3 +1001,128 @@ fn lut_cube_and_3dl_render_intensity_and_gpu_parity() {
         .unwrap_or(0);
     assert!(worst <= 1, "GPU+LUT vs CPU+LUT worst delta {worst} levels");
 }
+
+#[test]
+fn export_recipes_and_batch_export_conflict_policies() {
+    let mut t = TestLibrary::new("recipes-batch");
+    write_fixture(&t.photos(), "shot_a.dng", neutral_ramp_spec());
+    write_fixture(&t.photos(), "shot_b.dng", primary_patches_spec());
+    let imported_report = t.import();
+    assert_eq!(imported_report.imported.len(), 2);
+
+    let all = t
+        .library
+        .photos(latent_app::SortOrder::FileNameAsc)
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    let ids: Vec<_> = all.iter().map(|p| p.photo_id).collect();
+
+    // Exercise RecipeLibrary save / export / import / resolve / delete.
+    let rlib = latent_render::RecipeLibrary::new(t.dir.path.join("recipes"));
+    let builtins = rlib.list().unwrap();
+    assert!(builtins.len() >= 4, "expected 4+ built-in export recipes");
+
+    let mut recipe = rlib.resolve("web-srgb-2048").unwrap();
+    recipe.id = "client-proof".to_string();
+    recipe.name = "Client Proof".to_string();
+    recipe.resize = latent_render::ResizeSpec::LongEdge {
+        px: 32,
+        allow_upscale: false,
+    };
+    recipe.sharpen = latent_render::OutputSharpening {
+        amount: 0.35,
+        radius: 1.0,
+        threshold: 0,
+    };
+    recipe.watermark = Some(latent_render::WatermarkSpec {
+        text: "PROOF".to_string(),
+        ..Default::default()
+    });
+    recipe.naming_template = "{orig}_{recipe}_{seq:3}".to_string();
+    rlib.save(&recipe).unwrap();
+
+    let exported_json = t.dir.path.join("client-proof.json");
+    rlib.export("client-proof", &exported_json).unwrap();
+    rlib.delete("client-proof").unwrap();
+    assert!(rlib.resolve("client-proof").is_err());
+    let (imported, _) = rlib.import(&exported_json).unwrap();
+    assert_eq!(imported.id, "client-proof");
+
+    // Batch export run 1: fresh output directory -> 2 exported, resized to long edge 32.
+    let out_dir = t.dir.path.join("exports");
+    let rep1 = t.library.batch_export(&ids, &out_dir, &imported, 1).unwrap();
+    assert_eq!(rep1.exported, 2);
+    assert_eq!(rep1.skipped, 0);
+    assert_eq!(rep1.failed, 0);
+    for item in &rep1.items {
+        match &item.outcome {
+            latent_app::BatchExportOutcome::Exported(r) => {
+                assert_eq!(r.width.max(r.height), 32);
+                assert!(r.path.exists());
+                assert!(r
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("client-proof"));
+            }
+            other => panic!("expected Exported, got {other:?}"),
+        }
+    }
+
+    // Run 2 with Fail -> both collide and fail without touching existing files.
+    let mut fail_recipe = imported.clone();
+    fail_recipe.conflict_policy = latent_render::ExportConflictPolicy::Fail;
+    let rep_fail = t
+        .library
+        .batch_export(&ids, &out_dir, &fail_recipe, 1)
+        .unwrap();
+    assert_eq!(rep_fail.exported, 0);
+    assert_eq!(rep_fail.failed, 2);
+
+    // Run 3 with Skip -> both skipped cleanly.
+    let mut skip_recipe = imported.clone();
+    skip_recipe.conflict_policy = latent_render::ExportConflictPolicy::Skip;
+    let rep_skip = t
+        .library
+        .batch_export(&ids, &out_dir, &skip_recipe, 1)
+        .unwrap();
+    assert_eq!(rep_skip.exported, 0);
+    assert_eq!(rep_skip.skipped, 2);
+    assert_eq!(rep_skip.failed, 0);
+
+    // Run 4 with AutoSuffix -> creates `_001` suffixed outputs alongside originals.
+    let mut auto_recipe = imported.clone();
+    auto_recipe.conflict_policy = latent_render::ExportConflictPolicy::AutoSuffix;
+    let rep_auto = t
+        .library
+        .batch_export(&ids, &out_dir, &auto_recipe, 1)
+        .unwrap();
+    assert_eq!(rep_auto.exported, 2);
+    assert_eq!(rep_auto.failed, 0);
+    for item in &rep_auto.items {
+        match &item.outcome {
+            latent_app::BatchExportOutcome::Exported(r) => {
+                assert!(r
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("_001."));
+            }
+            other => panic!("expected Exported with _001 suffix, got {other:?}"),
+        }
+    }
+
+    // Run 5 with Overwrite -> replaces existing JPEG outputs atomically.
+    let mut over_recipe = imported.clone();
+    over_recipe.conflict_policy = latent_render::ExportConflictPolicy::Overwrite;
+    let rep_over = t
+        .library
+        .batch_export(&ids, &out_dir, &over_recipe, 1)
+        .unwrap();
+    assert_eq!(rep_over.exported, 2);
+    assert_eq!(rep_over.failed, 0);
+}

@@ -105,6 +105,11 @@ SETTINGS COMMANDS
     lens-profiles [file]         List built-in lens profiles (or match EXIF of <file>)
     preset <subcommand>          Manage reusable presets: list | create | apply | export | import | delete
     lut inspect <file>           Validate & inspect a .cube (1D/3D) or .3dl LUT file
+    recipe <subcommand>          Manage export recipes: list | show | export | import | delete
+    batch-export <recipe> --dest <dir> [--all | <id|file> ...]
+                                 Batch-export catalog photos using an export recipe
+    compare <ref> <cand>         Compare two PNGs or RAW renders (SSIM, PSNR, ΔE76, diff/side-by-side PNG)
+    baseline create|verify ...   Create or verify controlled reference-render baselines (.json)
 
 SESSION COMMANDS
     session new <name>    Create a Capture One–style Session under the Sessions root
@@ -234,6 +239,10 @@ fn main() {
         "lens-profiles" => cmd_lens_profiles(&args),
         "preset" => cmd_preset(&args),
         "lut" => cmd_lut(&args),
+        "recipe" => cmd_recipe(&args),
+        "batch-export" => cmd_batch_export(&args),
+        "compare" => cmd_compare(&args),
+        "baseline" => cmd_baseline(&args),
         "edit" => cmd_edit(&args),
         "meta" => cmd_meta(&args),
         "export" => cmd_export(&args),
@@ -2317,6 +2326,417 @@ fn cmd_lut(args: &Args) -> Result<(), String> {
         mid[0], mid[1], mid[2]
     );
     Ok(())
+}
+
+fn recipe_library(args: &Args) -> latent_render::RecipeLibrary {
+    let dir = args
+        .flag(&["recipes-dir"])
+        .map(PathBuf::from)
+        .unwrap_or_else(latent_render::default_recipes_dir);
+    latent_render::RecipeLibrary::new(dir)
+}
+
+fn cmd_recipe(args: &Args) -> Result<(), String> {
+    let sub = args.positional.get(1).map(|s| s.as_str()).unwrap_or("list");
+    let lib = recipe_library(args);
+    match sub {
+        "list" => {
+            let list = lib.list().map_err(|e| e.to_string())?;
+            println!("Export recipes ({}, user dir: {}):", list.len(), lib.dir().display());
+            println!("{:<26}  {:<12}  {:<14}  {}", "ID", "Format", "Profile", "Name");
+            println!("{}", "-".repeat(86));
+            for r in list {
+                let fmt = match r.container {
+                    latent_render::RecipeContainer::Jpeg { quality } => format!("JPEG q{quality}"),
+                    latent_render::RecipeContainer::Tiff8 => "TIFF 8-bit".to_string(),
+                    latent_render::RecipeContainer::Tiff16 => "TIFF 16-bit".to_string(),
+                };
+                println!(
+                    "{:<26}  {:<12}  {:<14}  {}",
+                    r.id,
+                    fmt,
+                    r.profile.to_export_profile().label(),
+                    r.name
+                );
+            }
+            Ok(())
+        }
+        "show" => {
+            let id_or_path = args.positional(2)?;
+            let r = lib.resolve(&id_or_path).map_err(|e| e.to_string())?;
+            let json = r.to_json_pretty().map_err(|e| e.to_string())?;
+            println!("{json}");
+            Ok(())
+        }
+        "export" => {
+            let id = args.positional(2)?;
+            let out = PathBuf::from(
+                args.flag(&["o", "out", "output"])
+                    .ok_or("recipe export requires -o <out.json>")?,
+            );
+            let r = lib.export(&id, &out).map_err(|e| e.to_string())?;
+            println!("exported recipe `{}` ({}) to {}", r.id, r.name, out.display());
+            Ok(())
+        }
+        "import" => {
+            let src = PathBuf::from(args.positional(2)?);
+            let (r, dest) = lib.import(&src).map_err(|e| e.to_string())?;
+            println!("imported recipe `{}` ({}) -> {}", r.id, r.name, dest.display());
+            Ok(())
+        }
+        "delete" => {
+            let id = args.positional(2)?;
+            lib.delete(&id).map_err(|e| e.to_string())?;
+            println!("deleted user recipe `{id}`");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown recipe subcommand {other:?} (try list, show, export, import, delete)"
+        )),
+    }
+}
+
+fn cmd_batch_export(args: &Args) -> Result<(), String> {
+    let recipe_ref = args.positional(1)?;
+    let dest_dir = PathBuf::from(
+        args.flag(&["dest", "o", "out"])
+            .ok_or("batch-export requires --dest <dir>")?,
+    );
+    let rlib = recipe_library(args);
+    let mut recipe = rlib.resolve(&recipe_ref).map_err(|e| e.to_string())?;
+
+    if let Some(conflict) = args.flag(&["conflict"]) {
+        recipe.conflict_policy = latent_render::ExportConflictPolicy::parse(conflict)
+            .ok_or_else(|| {
+                format!(
+                    "unknown --conflict {conflict:?} (try fail, skip, auto-suffix, overwrite)"
+                )
+            })?;
+    }
+    if let Some(edge_str) = args.flag(&["max-edge"]) {
+        let px: u32 = edge_str
+            .parse()
+            .map_err(|_| format!("invalid --max-edge {edge_str:?}"))?;
+        recipe.resize = latent_render::ResizeSpec::LongEdge {
+            px,
+            allow_upscale: false,
+        };
+    }
+    if let Some(wm_text) = args.flag(&["watermark"]) {
+        recipe.watermark = Some(latent_render::WatermarkSpec {
+            text: wm_text.to_string(),
+            ..Default::default()
+        });
+    }
+    let seq_start: u32 = match args.flag(&["seq-start"]) {
+        Some(s) => s
+            .parse()
+            .map_err(|_| format!("invalid --seq-start {s:?}"))?,
+        None => 1,
+    };
+
+    let library = args.open_library()?;
+    let photo_ids: Vec<latent_core::PhotoId> = if args.boolean(&["all"]) {
+        library
+            .photos(latent_app::SortOrder::FileNameAsc)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|p| p.photo_id)
+            .collect()
+    } else {
+        let targets = &args.positional[2..];
+        if targets.is_empty() {
+            return Err("batch-export requires --all or one or more <id|file> targets".to_string());
+        }
+        let mut ids = Vec::with_capacity(targets.len());
+        for t in targets {
+            let p = resolve_photo(&library, t)?;
+            ids.push(p.photo_id);
+        }
+        ids
+    };
+
+    let report = library
+        .batch_export(&photo_ids, &dest_dir, &recipe, seq_start)
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "batch export `{}` -> {}: {} exported, {} skipped, {} failed (of {})",
+        report.recipe_id,
+        dest_dir.display(),
+        report.exported,
+        report.skipped,
+        report.failed,
+        report.total
+    );
+    for item in &report.items {
+        match &item.outcome {
+            latent_app::BatchExportOutcome::Exported(r) => {
+                println!(
+                    "  [ok]   {} -> {} ({}x{}, {} bytes)",
+                    item.file_name,
+                    r.path.display(),
+                    r.width,
+                    r.height,
+                    r.bytes
+                );
+            }
+            latent_app::BatchExportOutcome::SkippedConflict(p) => {
+                println!("  [skip] {} (exists: {})", item.file_name, p.display());
+            }
+            latent_app::BatchExportOutcome::Failed(msg) => {
+                println!("  [fail] {}: {msg}", item.file_name);
+            }
+        }
+    }
+    if report.failed > 0 {
+        return Err(format!("{} batch export item(s) failed", report.failed));
+    }
+    Ok(())
+}
+
+/// Load a PNG directly or render a RAW file through Latent's pipeline so `latent compare`
+/// and `latent baseline` work uniformly on PNGs and RAWs.
+fn load_or_render_image(
+    path: &Path,
+    args: &Args,
+) -> Result<(latent_core::image::ImageRgb8, String), String> {
+    let is_png = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    if is_png {
+        let img = latent_render::load_png_rgb8(path).map_err(|e| e.to_string())?;
+        return Ok((img, format!("PNG ({})", path.display())));
+    }
+    let display = match args.display_icc()? {
+        Some(bytes) => {
+            latent_color::DisplayProfile::from_display_icc(bytes).map_err(|e| e.to_string())?
+        }
+        None => latent_color::DisplayProfile::srgb_fallback(),
+    };
+    let req = render_request(args)?;
+    let opts = latent_render::RenderOptions {
+        decode: req.decode,
+        exposure_mode: req.exposure_mode,
+        exposure_stops: req.exposure_stops,
+        intent: req.intent,
+        precision: req.precision,
+        edits: req.edits_override.unwrap_or_default(),
+        mode: req.mode,
+    };
+    let rendered = latent_render::render(path, &display, &opts).map_err(|e| e.to_string())?;
+    let desc = format!(
+        "{} ({}, {:?}, {})",
+        rendered.report.metadata.decoder,
+        opts.decode.demosaic.name(),
+        opts.decode.highlight,
+        rendered.report.display_profile
+    );
+    Ok((rendered.image, desc))
+}
+
+fn cmd_compare(args: &Args) -> Result<(), String> {
+    let ref_path = PathBuf::from(args.positional(1)?);
+    let cand_path = PathBuf::from(args.positional(2)?);
+    let (ref_img, ref_desc) = load_or_render_image(&ref_path, args)?;
+    let (cand_img, cand_desc) = load_or_render_image(&cand_path, args)?;
+
+    let metrics = latent_render::compare_images(&ref_img, &cand_img).map_err(|e| e.to_string())?;
+
+    let amp: f32 = match args.flag(&["amp", "amplification"]) {
+        Some(s) => s
+            .parse()
+            .map_err(|_| format!("invalid --amp {s:?}"))?,
+        None => 8.0,
+    };
+
+    if let Some(sbs_out) = args.flag(&["side-by-side", "sbs"]) {
+        let sbs = latent_render::render_side_by_side(&ref_img, &cand_img, 2)
+            .map_err(|e| e.to_string())?;
+        latent_render::write_png_rgb8(&sbs, Path::new(sbs_out)).map_err(|e| e.to_string())?;
+    }
+    if let Some(diff_out) = args.flag(&["diff"]) {
+        let heat = latent_render::render_diff_heatmap(&ref_img, &cand_img, amp)
+            .map_err(|e| e.to_string())?;
+        latent_render::write_png_rgb8(&heat, Path::new(diff_out)).map_err(|e| e.to_string())?;
+    }
+    if let Some(tri_out) = args.flag(&["triptych"]) {
+        let tri = latent_render::render_triptych(&ref_img, &cand_img, amp, 2)
+            .map_err(|e| e.to_string())?;
+        latent_render::write_png_rgb8(&tri, Path::new(tri_out)).map_err(|e| e.to_string())?;
+    }
+
+    let mut tol = latent_render::ComparisonTolerance::default();
+    if let Some(s) = args.flag(&["max-diff"]) {
+        tol.max_abs_diff = Some(s.parse().map_err(|_| format!("invalid --max-diff {s:?}"))?);
+    }
+    if let Some(s) = args.flag(&["min-psnr"]) {
+        tol.min_psnr_db = Some(s.parse().map_err(|_| format!("invalid --min-psnr {s:?}"))?);
+    }
+    if let Some(s) = args.flag(&["min-ssim"]) {
+        tol.min_ssim = Some(s.parse().map_err(|_| format!("invalid --min-ssim {s:?}"))?);
+    }
+    if let Some(s) = args.flag(&["max-de"]) {
+        tol.max_delta_e_mean = Some(s.parse().map_err(|_| format!("invalid --max-de {s:?}"))?);
+    }
+    let check = tol.check(&metrics);
+
+    if args.boolean(&["json"]) {
+        let json = serde_json::to_string_pretty(&metrics).map_err(|e| e.to_string())?;
+        println!("{json}");
+    } else {
+        println!("Reference: {ref_desc}");
+        println!("Candidate: {cand_desc}");
+        println!(
+            "Size:      {}x{} ({} pixels)",
+            metrics.width, metrics.height, metrics.pixel_count
+        );
+        println!(
+            "Max diff:  {} (R={}, G={}, B={})",
+            metrics.max_abs_diff,
+            metrics.channel_max_abs_diff[0],
+            metrics.channel_max_abs_diff[1],
+            metrics.channel_max_abs_diff[2]
+        );
+        println!(
+            "Mean diff: {:.4} (R={:.4}, G={:.4}, B={:.4})",
+            metrics.mean_abs_diff,
+            metrics.channel_mean_abs_diff[0],
+            metrics.channel_mean_abs_diff[1],
+            metrics.channel_mean_abs_diff[2]
+        );
+        println!("RMSE:      {:.4}", metrics.rmse);
+        println!("PSNR:      {}", metrics.psnr_display());
+        println!("SSIM:      {:.6}", metrics.ssim);
+        println!(
+            "Delta-E76: mean {:.4} | p99 {:.4} | max {:.4}",
+            metrics.delta_e76_mean, metrics.delta_e76_p99, metrics.delta_e76_max
+        );
+        println!(
+            "Outliers:  >1 lvl: {:.3}% | >2 lvl: {:.3}% | >4 lvl: {:.3}%",
+            metrics.pct_pixels_over_1, metrics.pct_pixels_over_2, metrics.pct_pixels_over_4
+        );
+    }
+
+    if !check.passed {
+        return Err(format!(
+            "comparison tolerance failed:\n  - {}",
+            check.failures.join("\n  - ")
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_baseline(args: &Args) -> Result<(), String> {
+    let sub = args.positional.get(1).map(|s| s.as_str()).unwrap_or("");
+    match sub {
+        "create" => {
+            let src_path = PathBuf::from(args.positional(2)?);
+            let out_path = PathBuf::from(
+                args.flag(&["o", "out", "output"])
+                    .ok_or("baseline create requires -o <baseline.json>")?,
+            );
+            let (rendered, pipeline_desc) = load_or_render_image(&src_path, args)?;
+            let ref_img = match args.flag(&["ref-png", "ref"]) {
+                Some(p) => Some(latent_render::load_png_rgb8(Path::new(p)).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let headroom: f64 = match args.flag(&["headroom"]) {
+                Some(s) => s
+                    .parse()
+                    .map_err(|_| format!("invalid --headroom {s:?}"))?,
+                None => 0.15,
+            };
+            let source_name = src_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let label = args
+                .flag(&["label"])
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| source_name.clone());
+
+            let baseline = latent_render::ReferenceBaseline::from_render(
+                label,
+                source_name,
+                pipeline_desc,
+                &rendered,
+                ref_img.as_ref(),
+                headroom,
+            )
+            .map_err(|e| e.to_string())?;
+            baseline.write_file(&out_path).map_err(|e| e.to_string())?;
+            println!(
+                "wrote reference baseline `{}` ({}x{}, blake3 {}…) -> {}",
+                baseline.label,
+                baseline.width,
+                baseline.height,
+                &baseline.pixel_blake3[..12],
+                out_path.display()
+            );
+            Ok(())
+        }
+        "verify" => {
+            let baseline_path = PathBuf::from(args.positional(2)?);
+            let cand_path = PathBuf::from(args.positional(3)?);
+            let baseline = latent_render::ReferenceBaseline::read_file(&baseline_path)
+                .map_err(|e| e.to_string())?;
+            let (cand_img, _) = load_or_render_image(&cand_path, args)?;
+            let ref_img = match args.flag(&["ref-png", "ref"]) {
+                Some(p) => Some(latent_render::load_png_rgb8(Path::new(p)).map_err(|e| e.to_string())?),
+                None => None,
+            };
+
+            let v = baseline
+                .verify_against_image(&cand_img, ref_img.as_ref())
+                .map_err(|e| e.to_string())?;
+
+            if let Some(ref ref_i) = ref_img {
+                if let Some(tri_out) = args.flag(&["triptych"]) {
+                    let tri = latent_render::render_triptych(ref_i, &cand_img, 8.0, 2)
+                        .map_err(|e| e.to_string())?;
+                    latent_render::write_png_rgb8(&tri, Path::new(tri_out))
+                        .map_err(|e| e.to_string())?;
+                }
+                if let Some(diff_out) = args.flag(&["diff"]) {
+                    let heat = latent_render::render_diff_heatmap(ref_i, &cand_img, 8.0)
+                        .map_err(|e| e.to_string())?;
+                    latent_render::write_png_rgb8(&heat, Path::new(diff_out))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+
+            if v.passed {
+                println!(
+                    "PASS `{}` ({}x{}, exact_hash={})",
+                    baseline.label, baseline.width, baseline.height, v.exact_hash_match
+                );
+                if let Some(m) = v.metrics {
+                    println!(
+                        "  max_diff={} | PSNR={} | SSIM={:.6} | dE76 mean={:.4} p99={:.4}",
+                        m.max_abs_diff,
+                        m.psnr_display(),
+                        m.ssim,
+                        m.delta_e76_mean,
+                        m.delta_e76_p99
+                    );
+                }
+                Ok(())
+            } else {
+                Err(format!(
+                    "baseline `{}` FAILED:\n  - {}",
+                    baseline.label,
+                    v.failures.join("\n  - ")
+                ))
+            }
+        }
+        other => Err(format!(
+            "unknown baseline subcommand {other:?} (try create, verify)"
+        )),
+    }
 }
 
 fn render_request(args: &Args) -> Result<RenderRequest, String> {

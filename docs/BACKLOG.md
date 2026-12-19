@@ -269,9 +269,18 @@ files.
 Spec §8. Output profile, bit depth, resize, sharpening, watermark, naming, metadata options,
 batch queue and conflict policy.
 
+- **Done:**
+  - `crates/latent-render/src/recipe.rs`: `ExportRecipe` (`latent-export-recipe/v1`) covering output colour profile (`srgb`, `display-p3`, `adobe-rgb`, `prophoto`), container & bit depth (`Jpeg { quality }`, `Tiff8`, `Tiff16`), resize (`None`, `LongEdge`, `ShortEdge`, `FitBox`, `ScalePercent` with optional upscale guard), luminance-only Gaussian output sharpening, deterministic bitmap text watermark (position, opacity, margin, scale, drop shadow), tokenised naming template (`{orig}`, `{recipe}`, `{camera}`, `{model}`, `{seq}`, `{seq:N}`), metadata policy, and conflict policy (`fail`, `skip`, `auto-suffix`, `overwrite`, always refusing RAW overwrite); 4 built-in recipes + directory-backed `RecipeLibrary` (`list`, `resolve`, `save`, `import`, `export`, `delete`).
+  - `crates/latent-app/src/exporting.rs`: `Library::export_file_with_recipe` and `Library::batch_export` queue runner returning per-item `BatchExportOutcome` (`Exported`, `SkippedConflict`, `Failed`) with atomic temp-file publish and post-processed dimensions embedded in EXIF/XMP metadata.
+  - `crates/latent-cli/src/main.rs`: `latent recipe list|show|export|import|delete` and `latent batch-export <recipe> --dest <dir> [--all | <id|file> ...] [--conflict ...] [--max-edge ...] [--watermark ...] [--seq-start ...]`.
+
 ### P4-6 Reference comparison tooling
 Spec §12. Controlled reference renders, numeric tolerances derived from measured baselines, and
 a side-by-side comparison tool.
+
+- **Done:**
+  - `crates/latent-render/src/compare.rs`: full numeric image comparison (`compare_images` -> `ImageMetrics`: max/mean overall & per-channel error, RMSE, PSNR, luminance SSIM on 8×8 windows, outlier percentages >1/>2/>4 levels, and CIE76 ΔE mean/p99/max); `ComparisonTolerance` with `strict_parity()` and `from_measured_baseline(metrics, headroom)` to derive numeric tolerances directly from measured baselines; `ReferenceBaseline` (`latent-reference-baseline/v1`) JSON manifests with BLAKE3 pixel hashing and regression verification; visual output generators (`render_side_by_side`, `render_diff_heatmap`, `render_triptych`) and PNG RGB8 I/O helpers.
+  - `crates/latent-cli/src/main.rs`: `latent compare <ref> <cand>` (accepting PNGs or RAWs directly, emitting `--side-by-side`, `--diff`, `--triptych`, `--json`, and enforcing `--max-diff`/`--min-psnr`/`--min-ssim`/`--max-de` with non-zero exit on failure) and `latent baseline create|verify` for controlled reference-render regression checking.
 
 ---
 

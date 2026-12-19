@@ -73,7 +73,7 @@ pub use backup::{
     restore_backup, verify_backup, BackupManifest, BackupPolicy, BackupRecord, BackupTrigger,
     BackupVerification, HealthReport, RestoreReport, BACKUP_FORMAT_VERSION,
 };
-pub use exporting::ExportReport;
+pub use exporting::{BatchExportItem, BatchExportOutcome, BatchExportReport, ExportReport};
 pub use concurrency::{
     clamp_concurrency, ConcurrencyLimit, DEFAULT_BACKGROUND_CONCURRENCY,
     MAX_BACKGROUND_CONCURRENCY, MIN_BACKGROUND_CONCURRENCY,
