@@ -80,7 +80,7 @@ struct MacView: View {
     }
 
     private var knownMacsSection: some View {
-        Section("Known Macs") {
+        Section {
             ForEach(model.knownServers) { mac in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -102,6 +102,8 @@ struct MacView: View {
                     Button("Remove", role: .destructive) { model.removeKnownMac(mac) }
                 }
             }
+        } header: {
+            Text("Known Macs")
         } footer: {
             Text("You can pair with more than one Mac over time. Only one is active for sync; switch when there are no unsent edits.")
         }

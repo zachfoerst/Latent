@@ -121,7 +121,8 @@ impl Library {
             .ok_or_else(|| Error::NotFound(format!("no photo with id {photo_id} in this catalog")))?;
         let edits = self.edit(photo_id)?;
         let metadata = self.metadata(photo_id)?;
-        self.export_file_with_profile(
+        let lut = self.loaded_lut(photo_id)?;
+        self.export_file_with_profile_and_lut(
             &record.file_path,
             dest,
             format,
@@ -129,6 +130,7 @@ impl Library {
             Some(&metadata),
             profile,
             metadata_options,
+            lut.as_ref().map(|(l, i)| (l, *i)),
         )
     }
 
@@ -185,6 +187,29 @@ impl Library {
         profile: ExportProfile,
         metadata_options: ExportMetadataOptions,
     ) -> Result<ExportReport> {
+        self.export_file_with_profile_and_lut(
+            source,
+            dest,
+            format,
+            edits,
+            metadata,
+            profile,
+            metadata_options,
+            None,
+        )
+    }
+
+    fn export_file_with_profile_and_lut(
+        &self,
+        source: &Path,
+        dest: &Path,
+        format: ExportFormat,
+        edits: &EditParams,
+        metadata: Option<&PhotoMetadata>,
+        profile: ExportProfile,
+        metadata_options: ExportMetadataOptions,
+        lut: Option<(&latent_edit::Lut, f32)>,
+    ) -> Result<ExportReport> {
         // Reject an existing RAW even when a different catalog photo was selected or a
         // symlink names the destination. Identification only reads the file header.
         if dest.exists() && latent_render::identify(dest).is_ok() {
@@ -201,7 +226,7 @@ impl Library {
             precision: DisplayPrecision::High,
             ..Default::default()
         };
-        let result = latent_render::render_working(working, &display, &options, source)?;
+        let result = latent_render::render_working_with_lut(&working, &display, &options, source, lut)?;
 
         let payloads = if metadata_options.is_strip_all() {
             None
@@ -272,6 +297,18 @@ impl Library {
         metadata: Option<&PhotoMetadata>,
         recipe: &ExportRecipe,
     ) -> Result<ExportReport> {
+        self.export_file_with_recipe_lut(source, dest, edits, metadata, recipe, None)
+    }
+
+    pub(crate) fn export_file_with_recipe_lut(
+        &self,
+        source: &Path,
+        dest: &Path,
+        edits: &EditParams,
+        metadata: Option<&PhotoMetadata>,
+        recipe: &ExportRecipe,
+        lut: Option<(&latent_edit::Lut, f32)>,
+    ) -> Result<ExportReport> {
         if dest.exists() && latent_render::identify(dest).is_ok() {
             return Err(Error::io(dest, "the export destination is an original image"));
         }
@@ -288,7 +325,8 @@ impl Library {
             precision: DisplayPrecision::High,
             ..Default::default()
         };
-        let result = latent_render::render_working(working, &display, &options, source)?;
+        let result =
+            latent_render::render_working_with_lut(&working, &display, &options, source, lut)?;
         let delivered = apply_recipe_postprocess(&result.image, recipe)?;
 
         let payloads = if metadata_options.is_strip_all() {
@@ -441,7 +479,8 @@ impl Library {
                 }
             };
             let meta = self.metadata(photo_id).ok();
-            match self.export_file_with_recipe(
+            match self.export_file_with_recipe_and_lut(
+                photo_id,
                 &record.file_path,
                 &dest,
                 &edits,

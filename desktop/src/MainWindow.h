@@ -8,6 +8,7 @@
 #include <QFutureWatcher>
 #include <QMainWindow>
 #include <QString>
+#include <QStringList>
 
 #include "DisplayProfile.h"
 #include "LatentCore.h"
@@ -39,6 +40,7 @@ public:
 protected:
     void keyPressEvent(QKeyEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
 private slots:
     void onImportFolder();
@@ -75,10 +77,25 @@ private slots:
     void onExportJpeg();
     void onExportTiff8();
     void onExportTiff16();
+    void onApplyPreset();
+    void onSavePreset();
+    void onImportPreset();
+    void onApplyLut();
+    void onClearLut();
+    void onExportRecipe();
+    void onBatchExport();
+    void onCreateVirtualCopy();
+    void onSaveSnapshot();
+    void onRestoreSnapshot();
+    void onCopyAdjustments();
+    void onPasteAdjustments();
+    void onCompareBeforeAfter();
+    void onCompareReference();
     void onPreferences();
     void onCacheStats();
     void onClearCache();
     void onPreviewDebounce();
+    void onRefinePreview();
 
     void onSaveMetadata(const QString &iptcJson);
     void onWriteXmpSidecar();
@@ -93,6 +110,9 @@ private:
     void updateSessionSidebar();
     bool reopenWithCore(Core &&core, const QString &catalogPath, const QString &assetPath);
     void renderSelected(bool previewQuality, bool useOverride);
+    void startRender();
+    void waitForRender();
+    void closeRenderWorker();
     void loadStoredEdit();
     void loadMetadata();
     /// Push a state obtained from the catalog (load, undo, redo) into panel, view and render.
@@ -105,6 +125,9 @@ private:
     void exportCurrent(int formatCode, const QString &filter, const QString &defaultSuffix);
     /// Mirror the catalog's background_concurrency preference onto QThreadPool.
     void applyThreadPoolFromPrefs();
+    /// Viewer-proxy long edge: the fitted preview area, capped by the display, matching
+    /// Capture One's preview size and Lightroom's Develop preview-area rule.
+    int interactivePreviewMaxEdge() const;
 
     Core m_core;
     QString m_catalogPath;
@@ -129,6 +152,7 @@ private:
     QLabel *m_statusLabel = nullptr;
     QLabel *m_zoomLabel = nullptr;
     QTimer *m_previewDebounce = nullptr;
+    QTimer *m_refineTimer = nullptr;
 
     QComboBox *m_collections = nullptr;
     QLineEdit *m_searchField = nullptr;
@@ -139,6 +163,20 @@ private:
     QByteArray m_searchTextUtf8;  // kept alive for the duration of reloadGrid
 
     QFutureWatcher<RenderedImage> *m_watcher = nullptr;
+    /// Persistent worker handle so the decoded working-image cache survives across slider ticks.
+    Core m_renderCore;
+    QString m_renderCatalog;
+    QString m_renderAssets;
+    QByteArray m_renderIcc;
+    QString m_viewPhotoId;
+    quint64 m_renderGeneration = 0;
+    quint64 m_startedGeneration = 0;
+    bool m_renderInFlight = false;
+    bool m_renderPending = false;
+    bool m_pendingPreviewQuality = true;
+    bool m_pendingUseOverride = false;
+    bool m_lastAppliedPreview = false;
+    int m_interactiveMaxEdge = 0;
     QString m_activePhotoId;
     qint64 m_changeSeq = -1;
     qint64 m_revision = 0;
@@ -148,6 +186,10 @@ private:
     LatentEditState m_overrideEdit{};
     /// True while the view shows an override rather than the stored edits.
     bool m_useOverride = false;
+    QString m_copiedAdjustments;
+    QString selectedPhotoId() const;
+    QStringList selectedPhotoIds() const;
+    void reloadAfterEdit();
 };
 
 }  // namespace latent

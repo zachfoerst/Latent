@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define LATENT_M_ABI_VERSION 4
+#define LATENT_M_ABI_VERSION 5
 
 typedef struct LatentMobile LatentMobile;
 typedef struct LatentMPairing LatentMPairing;
@@ -73,6 +73,11 @@ char *latent_m_import_local(const LatentMobile *h, const char *file_name, uint32
                             const uint8_t *rgba, size_t rgba_len, int32_t color_space,
                             const char *meta_json, char **err);
 int32_t latent_m_delete_local(const LatentMobile *h, const char *asset, char **err);
+
+/* Built-in presets and copy/paste adjustments (ABI 5). */
+char *latent_m_presets_json(char **err);
+char *latent_m_apply_preset(const LatentMobile *h, const char *asset, const char *preset_id, char **err);
+char *latent_m_paste_adjustments(const LatentMobile *h, const char *asset, const char *params_json, char **err);
 
 #ifdef __cplusplus
 }

@@ -270,6 +270,71 @@ impl ImageRgbF32 {
         (self.width as usize) * (self.height as usize)
     }
 
+    /// Box-filter downscale to `target_width` x `target_height`.
+    ///
+    /// Used for interactive scene-linear previews, where nearest-neighbour would alias
+    /// highlights and colour. Each output pixel averages the whole input box it covers.
+    pub fn downscale_box(&self, target_width: u32, target_height: u32) -> Result<ImageRgbF32> {
+        if target_width == 0 || target_height == 0 {
+            return Err(Error::Geometry("cannot downscale to zero".into()));
+        }
+        if target_width > self.width || target_height > self.height {
+            return Err(Error::Geometry(format!(
+                "box downscale to {target_width}x{target_height} is an upscale of {}x{}",
+                self.width, self.height
+            )));
+        }
+        if target_width == self.width && target_height == self.height {
+            return Ok(self.clone());
+        }
+        let mut out = ImageRgbF32::new(target_width, target_height);
+        for oy in 0..target_height {
+            let y0 = (oy as u64 * self.height as u64 / target_height as u64) as usize;
+            let y1 = (((oy + 1) as u64) * self.height as u64 / target_height as u64) as usize;
+            let y1 = y1.max(y0 + 1).min(self.height as usize);
+            for ox in 0..target_width {
+                let x0 = (ox as u64 * self.width as u64 / target_width as u64) as usize;
+                let x1 = (((ox + 1) as u64) * self.width as u64 / target_width as u64) as usize;
+                let x1 = x1.max(x0 + 1).min(self.width as usize);
+                let mut acc = [0f32; 3];
+                let mut count = 0u32;
+                for sy in y0..y1 {
+                    let row = sy * self.width as usize;
+                    for sx in x0..x1 {
+                        let i = (row + sx) * CHANNELS;
+                        acc[0] += self.data[i];
+                        acc[1] += self.data[i + 1];
+                        acc[2] += self.data[i + 2];
+                        count += 1;
+                    }
+                }
+                let o = (oy as usize * target_width as usize + ox as usize) * CHANNELS;
+                let inv = 1.0 / count as f32;
+                out.data[o] = acc[0] * inv;
+                out.data[o + 1] = acc[1] * inv;
+                out.data[o + 2] = acc[2] * inv;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Box-filter downscale so the longest edge is at most `max_edge`.
+    ///
+    /// An image that already fits is returned unchanged. `max_edge` of 0 is rejected.
+    pub fn downscale_to_max_edge(&self, max_edge: u32) -> Result<ImageRgbF32> {
+        if max_edge == 0 {
+            return Err(Error::Geometry("cannot downscale to a zero max edge".into()));
+        }
+        let longest = self.width.max(self.height);
+        if longest <= max_edge || longest == 0 {
+            return Ok(self.clone());
+        }
+        let scale = f64::from(max_edge) / f64::from(longest);
+        let out_w = ((f64::from(self.width) * scale).round() as u32).max(1);
+        let out_h = ((f64::from(self.height) * scale).round() as u32).max(1);
+        self.downscale_box(out_w, out_h)
+    }
+
     /// The sample range actually present, for diagnostics and tests.
     ///
     /// Reporting this is how "we preserved highlights" can be *checked* rather than
@@ -363,6 +428,30 @@ mod tests {
         // Upscaling is refused: a thumbnail generator must not invent resolution.
         assert!(img.downscale_box(8, 8).is_err());
         assert!(img.downscale_box(0, 2).is_err());
+    }
+
+    #[test]
+    fn float_box_downscale_averages_and_caps_the_long_edge() {
+        let mut img = ImageRgbF32::new(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = if x % 2 == 0 { 0.0 } else { 2.0 };
+                let i = (y * 4 + x) * 3;
+                img.data_mut()[i..i + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        let small = img.downscale_box(2, 2).unwrap();
+        for v in small.data() {
+            assert!(
+                (0.99..=1.01).contains(v),
+                "box filter must average the checker, got {v}"
+            );
+        }
+        let capped = ImageRgbF32::new(40, 20).downscale_to_max_edge(10).unwrap();
+        assert_eq!((capped.width(), capped.height()), (10, 5));
+        let same = img.downscale_to_max_edge(8).unwrap();
+        assert_eq!((same.width(), same.height()), (4, 4));
+        assert!(img.downscale_to_max_edge(0).is_err());
     }
 
     #[test]

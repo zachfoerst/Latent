@@ -8,9 +8,13 @@ use wgpu::util::DeviceExt;
 use crate::context::{GpuContext, GpuError};
 use crate::shaders;
 
-/// Maximum pixels per tile (conservative limit to stay within dispatch workgroup count).
-/// 65535 workgroups * 64 threads = ~4M pixels max, but we use 2M for safety.
-const MAX_PIXELS_PER_TILE: usize = 2_000_000;
+/// Maximum pixels per tile. 65535 workgroups * 64 threads is just over 4M pixels, so a
+/// 4M-pixel tile stays inside one dispatch. Interactive viewer proxies fit in that size
+/// and can stay resident on the GPU between slider ticks.
+const MAX_PIXELS_PER_TILE: usize = 4_000_000;
+
+/// Pixel count that can stay uploaded as one resident scene.
+pub const RESIDENT_SCENE_PIXELS: usize = MAX_PIXELS_PER_TILE;
 
 /// Uniform block matching the WGSL `EditUniforms` layout (16-byte aligned).
 #[repr(C)]
@@ -126,6 +130,16 @@ struct BandBuffers {
     staging: wgpu::Buffer,
 }
 
+/// Scene-linear pixels kept on the GPU so a slider tick only updates edit uniforms.
+struct ResidentScene {
+    scene_id: u64,
+    float_count: usize,
+    input: wgpu::Buffer,
+    output: wgpu::Buffer,
+    staging: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
 /// GPU-accelerated renderer for the ACES display transform.
 pub struct GpuRenderer {
     context: Arc<GpuContext>,
@@ -135,6 +149,7 @@ pub struct GpuRenderer {
     srgb_bind_group_layout: wgpu::BindGroupLayout,
     edit_uniform_buffer: wgpu::Buffer,
     band_pool: Mutex<Option<BandBuffers>>,
+    resident: Mutex<Option<ResidentScene>>,
 }
 
 impl GpuRenderer {
@@ -263,6 +278,7 @@ impl GpuRenderer {
             srgb_bind_group_layout,
             edit_uniform_buffer,
             band_pool: Mutex::new(None),
+            resident: Mutex::new(None),
         })
     }
 
@@ -434,6 +450,143 @@ impl GpuRenderer {
         }
         buffers.staging.unmap();
         Ok(())
+    }
+
+    /// Develop a viewer-sized scene that stays uploaded between slider ticks.
+    ///
+    /// Capture One and Lightroom keep the cached RAW/proxy on the GPU and only rerun the
+    /// develop kernel when a control moves. `scene_id` identifies the working image; a
+    /// matching id skips the upload. Pass `0` when the source is a temporary buffer.
+    pub fn process_resident_scene(
+        &self,
+        src: &[f32],
+        dst: &mut [f32],
+        edits: &EditUniforms,
+        scene_id: u64,
+    ) -> Result<(), GpuError> {
+        if src.len() != dst.len() || src.len() % 3 != 0 {
+            return Err(GpuError::ComputeDispatch(
+                "resident scene source and destination must be equal RGB lengths".into(),
+            ));
+        }
+        let pixel_count = src.len() / 3;
+        if pixel_count == 0 {
+            return Ok(());
+        }
+        if pixel_count > RESIDENT_SCENE_PIXELS {
+            return Err(GpuError::ComputeDispatch(
+                "resident scene exceeds one GPU dispatch".into(),
+            ));
+        }
+
+        self.context
+            .queue
+            .write_buffer(&self.edit_uniform_buffer, 0, bytemuck::bytes_of(edits));
+
+        let mut resident = self.resident.lock().map_err(|_| {
+            GpuError::ComputeDispatch("resident scene lock poisoned".into())
+        })?;
+        let needs_new = match resident.as_ref() {
+            Some(scene) => scene.float_count != src.len(),
+            None => true,
+        };
+        if needs_new {
+            *resident = Some(self.create_resident_scene(src.len())?);
+        }
+        let scene = resident.as_mut().expect("resident scene just ensured");
+        let reuse_upload = scene_id != 0 && scene.scene_id == scene_id && scene.float_count == src.len();
+        if !reuse_upload {
+            self.context
+                .queue
+                .write_buffer(&scene.input, 0, bytemuck::cast_slice(src));
+            scene.scene_id = scene_id;
+            scene.float_count = src.len();
+        }
+
+        let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Resident ACES Compute Encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Resident ACES Compute Pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.aces_pipeline);
+            pass.set_bind_group(0, &scene.bind_group, &[]);
+            let workgroup_count = (pixel_count as u32 + 63) / 64;
+            pass.dispatch_workgroups(workgroup_count, 1, 1);
+        }
+        let bytes = (src.len() * std::mem::size_of::<f32>()) as u64;
+        encoder.copy_buffer_to_buffer(&scene.output, 0, &scene.staging, 0, bytes);
+        self.context.queue.submit(std::iter::once(encoder.finish()));
+
+        let buffer_slice = scene.staging.slice(0..bytes);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.context
+            .device
+            .poll(wgpu::PollType::wait())
+            .map_err(|e| GpuError::ComputeDispatch(e.to_string()))?;
+        receiver
+            .recv()
+            .map_err(|e| GpuError::ComputeDispatch(e.to_string()))?
+            .map_err(|e| GpuError::ComputeDispatch(format!("buffer mapping failed: {e:?}")))?;
+        {
+            let data = buffer_slice.get_mapped_range();
+            dst.copy_from_slice(bytemuck::cast_slice(&data[..bytes as usize]));
+        }
+        scene.staging.unmap();
+        Ok(())
+    }
+
+    fn create_resident_scene(&self, float_count: usize) -> Result<ResidentScene, GpuError> {
+        let size = (float_count * std::mem::size_of::<f32>()) as u64;
+        let input = self.context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Resident Scene Input"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let output = self.context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Resident Scene Output"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging = self.context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Resident Scene Staging"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Resident ACES Bind Group"),
+            layout: &self.aces_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.edit_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output.as_entire_binding(),
+                },
+            ],
+        });
+        Ok(ResidentScene {
+            scene_id: 0,
+            float_count,
+            input,
+            output,
+            staging,
+            bind_group,
+        })
     }
 
     /// Process an image through the ACES display transform on the GPU (non-tiled version).

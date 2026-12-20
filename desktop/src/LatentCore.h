@@ -417,6 +417,30 @@ public:
     bool syncShare(const QString &photoId, QString *error);
     bool syncUnshare(const QString &assetId, QString *error);
 
+    QString presetsJson(QString *error) const;
+    bool applyPreset(const QString &photoId, const QString &presetId, qint64 *revision, QString *error);
+    bool savePresetFromPhoto(const QString &photoId, const QString &name, QString *error);
+    bool importPreset(const QString &path, QString *error);
+    bool deletePreset(const QString &presetId, QString *error);
+    QString recipesJson(QString *error) const;
+    bool exportRecipe(const QString &photoId, const QString &dest, const QString &recipeId,
+                      LatentExportReport *out, QString *error);
+    QString batchExportJson(const QStringList &photoIds, const QString &destDir, const QString &recipeId,
+                            QString *error);
+    bool setLut(const QString &photoId, const QString &path, float intensity, const QString &space,
+                QString *error);
+    bool clearLut(const QString &photoId, QString *error);
+    QString lutJson(const QString &photoId, QString *error) const;
+    bool createVirtualCopy(const QString &photoId, QString *outId, QString *error);
+    QString snapshotsJson(const QString &photoId, QString *error) const;
+    bool saveSnapshot(const QString &photoId, const QString &name, QString *error);
+    bool restoreSnapshot(const QString &photoId, const QString &snapshotId, qint64 *revision, QString *error);
+    QString editJson(const QString &photoId, QString *error) const;
+    bool pasteAdjustments(const QString &photoId, const QString &paramsJson, qint64 *revision, QString *error);
+    QString compareBeforeAfter(const QString &photoId, const QString &sideBySidePng, QString *error);
+    QString compareReference(const QString &photoId, const QString &referencePng,
+                             const QString &sideBySidePng, QString *error);
+
     /// Close the open library handle (needed before restoring a backup over the live files).
     void close() { m_handle.reset(); }
 

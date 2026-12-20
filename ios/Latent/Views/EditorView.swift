@@ -28,6 +28,7 @@ struct EditorView: View {
     @State private var canvas: CGSize = .zero
     @State private var showExport = false
     @State private var showInfo = false
+    @State private var showPresets = false
     @State private var meta: PreviewMetadata?
 
     // Zoom & pan state (active when not cropping or split-viewing).
@@ -79,6 +80,20 @@ struct EditorView: View {
                     Button { showExport = true } label: {
                         Label("Export JPEG (preview resolution)", systemImage: "square.and.arrow.up")
                     }
+                    Button { showPresets = true } label: {
+                        Label("Apply Preset", systemImage: "slider.horizontal.3")
+                    }
+                    Button {
+                        model.copiedAdjustments = params
+                    } label: {
+                        Label("Copy Adjustments", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        pasteAdjustments()
+                    } label: {
+                        Label("Paste Adjustments", systemImage: "doc.on.clipboard")
+                    }
+                    .disabled(model.copiedAdjustments == nil)
                     Divider()
                     Button("Reset all adjustments", role: .destructive) { params = .neutral; commit() }
                 } label: { Image(systemName: "ellipsis.circle") }
@@ -89,6 +104,11 @@ struct EditorView: View {
         }
         .sheet(isPresented: $showInfo) {
             PhotoInfoSheet(asset: liveAsset, meta: meta, displayColorSpace: model.displayColorSpace)
+        }
+        .sheet(isPresented: $showPresets) {
+            PresetPickerSheet(presets: model.presets()) { preset in
+                applyPreset(preset.id)
+            }
         }
         .onAppear {
             meta = try? core.previewMetadata(asset: asset.asset_id)
@@ -482,6 +502,58 @@ struct EditorView: View {
             params = next
             refreshHistory()
             requestRender()
+        }
+    }
+
+    private func applyPreset(_ presetId: String) {
+        if let next = model.applyPreset(asset: asset.asset_id, presetId: presetId) {
+            committed = next
+            params = next
+            refreshHistory()
+            requestRender()
+        }
+    }
+
+    private func pasteAdjustments() {
+        guard let copied = model.copiedAdjustments else { return }
+        if let next = model.pasteAdjustments(asset: asset.asset_id, params: copied) {
+            committed = next
+            params = next
+            refreshHistory()
+            requestRender()
+        }
+    }
+}
+
+private struct PresetPickerSheet: View {
+    let presets: [EditPresetInfo]
+    let onPick: (EditPresetInfo) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List(presets) { preset in
+                Button {
+                    onPick(preset)
+                    dismiss()
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(preset.name).font(.headline)
+                        if !preset.description.isEmpty {
+                            Text(preset.description)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Presets")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
         }
     }
 }

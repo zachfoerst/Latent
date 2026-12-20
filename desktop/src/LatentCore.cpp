@@ -14,6 +14,8 @@ namespace {
 // forgotten field at compile time on the C++ side.
 static_assert(offsetof(LatentImportOptions, allow_duplicates) == 12 * sizeof(int32_t) + 7 * sizeof(const char *),
               "LatentImportOptions must match crates/latent-capi/src/lib.rs");
+static_assert(offsetof(LatentRenderRequest, max_edge) > offsetof(LatentRenderRequest, edits_override),
+              "LatentRenderRequest must match crates/latent-capi/src/lib.rs");
 
 /// Read a fixed-size C string buffer written by the core.
 QString fromFixed(const char *buf, int maxLen) {
@@ -32,19 +34,23 @@ QString fromCString(const char *s) {
     return s == nullptr ? QString() : QString::fromUtf8(s);
 }
 
-/// Copy borrowed RGB888 pixels into an owning QImage.
+/// Copy borrowed RGB888 pixels into an owning RGB32 QImage.
 ///
 /// The core's buffer is valid only until its handle is freed, so the shell always deep
-/// copies. `width * 3` as the stride is safe because the core documents tightly packed
-/// rows with no padding.
+/// copies. RGB32 is what the viewer paints, so the worker does the conversion once
+/// instead of making the UI thread convert every slider tick.
 QImage copyRgb(const uint8_t *data, int width, int height) {
     if (data == nullptr || width <= 0 || height <= 0) {
         return QImage();
     }
-    QImage img(width, height, QImage::Format_RGB888);
+    QImage img(width, height, QImage::Format_RGB32);
     for (int y = 0; y < height; ++y) {
-        std::memcpy(img.scanLine(y), data + static_cast<size_t>(y) * width * 3,
-                    static_cast<size_t>(width) * 3);
+        auto *dst = reinterpret_cast<QRgb *>(img.scanLine(y));
+        const uint8_t *src = data + static_cast<size_t>(y) * static_cast<size_t>(width) * 3;
+        for (int x = 0; x < width; ++x) {
+            dst[x] = qRgb(src[0], src[1], src[2]);
+            src += 3;
+        }
     }
     return img;
 }
@@ -1486,6 +1492,188 @@ bool Core::syncUnshare(const QString &assetId, QString *error) {
         return false;
     }
     return true;
+}
+
+namespace {
+QString takeJson(char *raw, QString *error) {
+    if (raw == nullptr) {
+        if (error != nullptr) {
+            *error = lastError();
+        }
+        return {};
+    }
+    const QString text = QString::fromUtf8(raw);
+    latent_string_free(raw);
+    return text;
+}
+}  // namespace
+
+QString Core::presetsJson(QString *error) const {
+    return takeJson(latent_library_presets_json(m_handle.get()), error);
+}
+
+bool Core::applyPreset(const QString &photoId, const QString &presetId, qint64 *revision, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray preset = presetId.toUtf8();
+    const qint64 rev = latent_library_apply_preset(m_handle.get(), id.constData(), preset.constData());
+    if (rev <= 0) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    if (revision != nullptr) *revision = rev;
+    return true;
+}
+
+bool Core::savePresetFromPhoto(const QString &photoId, const QString &name, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray n = name.toUtf8();
+    if (latent_library_save_preset_from_photo(m_handle.get(), id.constData(), n.constData()) != LATENT_OK) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+bool Core::importPreset(const QString &path, QString *error) {
+    const QByteArray p = path.toUtf8();
+    if (latent_library_import_preset(m_handle.get(), p.constData()) != LATENT_OK) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+bool Core::deletePreset(const QString &presetId, QString *error) {
+    const QByteArray p = presetId.toUtf8();
+    if (latent_library_delete_preset(m_handle.get(), p.constData()) != LATENT_OK) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+QString Core::recipesJson(QString *error) const {
+    return takeJson(latent_library_recipes_json(m_handle.get()), error);
+}
+
+bool Core::exportRecipe(const QString &photoId, const QString &dest, const QString &recipeId,
+                        LatentExportReport *out, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray d = dest.toUtf8();
+    const QByteArray r = recipeId.toUtf8();
+    if (latent_library_export_recipe(m_handle.get(), id.constData(), d.constData(), r.constData(), out) != LATENT_OK) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+QString Core::batchExportJson(const QStringList &photoIds, const QString &destDir, const QString &recipeId,
+                              QString *error) {
+    const QByteArray csv = photoIds.join(QLatin1Char(',')).toUtf8();
+    const QByteArray dest = destDir.toUtf8();
+    const QByteArray recipe = recipeId.toUtf8();
+    return takeJson(latent_library_batch_export_json(m_handle.get(), csv.constData(), dest.constData(),
+                                                     recipe.constData()),
+                    error);
+}
+
+bool Core::setLut(const QString &photoId, const QString &path, float intensity, const QString &space,
+                  QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray p = path.toUtf8();
+    const QByteArray s = space.toUtf8();
+    if (latent_library_set_lut(m_handle.get(), id.constData(), p.constData(), intensity, s.constData()) != LATENT_OK) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+bool Core::clearLut(const QString &photoId, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    if (latent_library_clear_lut(m_handle.get(), id.constData()) != LATENT_OK) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+QString Core::lutJson(const QString &photoId, QString *error) const {
+    const QByteArray id = photoId.toUtf8();
+    return takeJson(latent_library_lut_json(m_handle.get(), id.constData()), error);
+}
+
+bool Core::createVirtualCopy(const QString &photoId, QString *outId, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    char buf[33] = {};
+    if (latent_library_create_virtual_copy(m_handle.get(), id.constData(), buf) != LATENT_OK) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    if (outId != nullptr) *outId = QString::fromLatin1(buf);
+    return true;
+}
+
+QString Core::snapshotsJson(const QString &photoId, QString *error) const {
+    const QByteArray id = photoId.toUtf8();
+    return takeJson(latent_library_snapshots_json(m_handle.get(), id.constData()), error);
+}
+
+bool Core::saveSnapshot(const QString &photoId, const QString &name, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray n = name.toUtf8();
+    if (latent_library_save_snapshot(m_handle.get(), id.constData(), n.constData()) != LATENT_OK) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    return true;
+}
+
+bool Core::restoreSnapshot(const QString &photoId, const QString &snapshotId, qint64 *revision, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray s = snapshotId.toUtf8();
+    const qint64 rev = latent_library_restore_snapshot(m_handle.get(), id.constData(), s.constData());
+    if (rev <= 0) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    if (revision != nullptr) *revision = rev;
+    return true;
+}
+
+QString Core::editJson(const QString &photoId, QString *error) const {
+    const QByteArray id = photoId.toUtf8();
+    return takeJson(latent_library_edit_json(m_handle.get(), id.constData()), error);
+}
+
+bool Core::pasteAdjustments(const QString &photoId, const QString &paramsJson, qint64 *revision, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray json = paramsJson.toUtf8();
+    const qint64 rev = latent_library_paste_adjustments(m_handle.get(), id.constData(), json.constData());
+    if (rev <= 0) {
+        if (error != nullptr) *error = lastError();
+        return false;
+    }
+    if (revision != nullptr) *revision = rev;
+    return true;
+}
+
+QString Core::compareBeforeAfter(const QString &photoId, const QString &sideBySidePng, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray png = sideBySidePng.toUtf8();
+    return takeJson(latent_library_compare_before_after_json(m_handle.get(), id.constData(), png.constData()),
+                    error);
+}
+
+QString Core::compareReference(const QString &photoId, const QString &referencePng,
+                               const QString &sideBySidePng, QString *error) {
+    const QByteArray id = photoId.toUtf8();
+    const QByteArray ref = referencePng.toUtf8();
+    const QByteArray png = sideBySidePng.toUtf8();
+    return takeJson(latent_library_compare_reference_json(m_handle.get(), id.constData(), ref.constData(),
+                                                          png.constData()),
+                    error);
 }
 
 }  // namespace latent

@@ -2797,6 +2797,7 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
         intent,
         edits_override: edit_overrides(args)?,
         mode,
+        max_edge: None,
     })
 }
 

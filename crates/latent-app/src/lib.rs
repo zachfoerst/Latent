@@ -22,6 +22,7 @@ pub mod metadata;
 pub mod prefs;
 pub mod sessions;
 pub mod syncing;
+pub mod workflow;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ use latent_core::error::{Error, Result};
 use latent_core::meta::{ImportOutcome, PreviewKind};
 use latent_core::{hash_file, ContentHash, PhotoId};
 use latent_render::{
-    embedded_preview, identify, looks_like_raw, render, RenderOptions, RenderReport, RenderResult,
+    embedded_preview, identify, looks_like_raw, RenderOptions, RenderReport, RenderResult,
 };
 
 // Re-exported so that consumers of the application API (the C ABI, the CLI, later sync) can
@@ -74,6 +75,7 @@ pub use backup::{
     BackupVerification, HealthReport, RestoreReport, BACKUP_FORMAT_VERSION,
 };
 pub use exporting::{BatchExportItem, BatchExportOutcome, BatchExportReport, ExportReport};
+pub use workflow::{CompareView, SnapshotSummary};
 pub use concurrency::{
     clamp_concurrency, ConcurrencyLimit, DEFAULT_BACKGROUND_CONCURRENCY,
     MAX_BACKGROUND_CONCURRENCY, MIN_BACKGROUND_CONCURRENCY,
@@ -85,7 +87,7 @@ pub use prefs::Preferences;
 pub use syncing::{ShareReport, default_share_long_edge};
 pub use latent_render::{
     camera_count, camera_list, decoder_summary, dng_version_text, libraw_version, DecodeOptions,
-    Demosaic, HighlightMode, OutputSpace, RawFileInfo,
+    Demosaic, HighlightMode, OutputSpace, RawFileInfo, RenderMode,
 };
 
 /// Where Latent keeps its catalog and disposable caches when the caller has no opinion.
@@ -451,6 +453,10 @@ pub struct RenderRequest {
     pub edits_override: Option<EditParams>,
     /// Rendering backend: CPU or GPU.
     pub mode: latent_render::RenderMode,
+    /// If set, box-filter the decoded working image so its longest edge is at most this
+    /// many pixels before tone mapping. Used by the interactive desktop preview so a
+    /// slider tick does not tone-map a 44 MP frame. `None` keeps the decoded size.
+    pub max_edge: Option<u32>,
 }
 
 impl Default for RenderRequest {
@@ -463,9 +469,13 @@ impl Default for RenderRequest {
             precision: DisplayPrecision::default(),
             edits_override: None,
             mode: latent_render::RenderMode::default(),
+            max_edge: None,
         }
     }
 }
+
+/// Longest edge of an interactive desktop preview after the half-size decode.
+pub const INTERACTIVE_PREVIEW_MAX_EDGE: u32 = 2048;
 
 impl RenderRequest {
     /// A fast, low-quality request for interactive previews. Never use for export: it
@@ -473,6 +483,20 @@ impl RenderRequest {
     pub fn preview() -> Self {
         RenderRequest {
             decode: DecodeOptions::preview(),
+            ..Default::default()
+        }
+    }
+
+    /// Desktop slider preview: half-size fast decode, then capped to
+    /// [`INTERACTIVE_PREVIEW_MAX_EDGE`]. Never use for export.
+    ///
+    /// Interactive requests ask for the GPU backend. [`Library::render`] falls back to
+    /// the CPU if the GPU path is unavailable, and the report says so.
+    pub fn interactive() -> Self {
+        RenderRequest {
+            decode: DecodeOptions::preview(),
+            max_edge: Some(INTERACTIVE_PREVIEW_MAX_EDGE),
+            mode: latent_render::RenderMode::Gpu,
             ..Default::default()
         }
     }
@@ -504,7 +528,7 @@ pub struct SessionContext {
 
 /// An open Latent library: a catalog plus the display profile renders are aimed at.
 pub struct Library {
-    catalog: Catalog,
+    pub(crate) catalog: Catalog,
     display: DisplayProfile,
     /// Problems found while cataloguing files that were otherwise imported fine. Drained
     /// into the [`ImportReport`] at the end of each import run.
@@ -518,6 +542,9 @@ pub struct Library {
     session: Option<SessionContext>,
     /// Bounded in-memory render cache (P2-7 memory budget).
     render_cache: Mutex<memory_cache::RenderCache>,
+    /// Decoded scene-linear working images, keyed by path and decode options. A slider
+    /// tick re-renders from this instead of decoding the RAW again.
+    working_cache: Mutex<memory_cache::WorkingImageCache>,
     /// Shared background-task concurrency gate (P2-7).
     background_limit: Arc<ConcurrencyLimit>,
 }
@@ -573,6 +600,9 @@ impl Library {
             edit_store_path: edit_store_path.to_path_buf(),
             session: None,
             render_cache: Mutex::new(memory_cache::RenderCache::new(
+                u64::from(AUTOMATIC_MEMORY_BUDGET_MB) * 1024 * 1024,
+            )),
+            working_cache: Mutex::new(memory_cache::WorkingImageCache::new(
                 u64::from(AUTOMATIC_MEMORY_BUDGET_MB) * 1024 * 1024,
             )),
             background_limit: ConcurrencyLimit::new(DEFAULT_BACKGROUND_CONCURRENCY),
@@ -1304,7 +1334,7 @@ impl Library {
             precision: DisplayPrecision::Display8,
             ..Default::default()
         };
-        let output = latent_render::render_working(working, &self.display, &options, path)?;
+        let output = latent_render::render_working(&working, &self.display, &options, path)?;
         let jpeg = latent_render::export::encode_thumbnail_jpeg(
             &output.image,
             prefs.thumbnail_max_edge,
@@ -1383,49 +1413,96 @@ impl Library {
 
     /// Decode a photo through the real pipeline and render it to the display profile.
     ///
-    /// This is the only path that produces a [`PreviewKind::LatentRender`] image. Results are
-    /// retained in the bounded in-memory render cache when the request matches; a cache miss
-    /// always re-reads the original rather than promoting a camera JPEG preview.
+    /// This is the only path that produces a [`PreviewKind::LatentRender`] image. Identical
+    /// RGB8 requests are served from the render cache. A different edit of the same file
+    /// re-renders from a cached scene-linear working image when one is warm, and only
+    /// re-reads the original after a working-cache miss. Camera JPEG previews are never
+    /// promoted to a Latent render.
     pub fn render(&self, id: &PhotoId, request: &RenderRequest) -> Result<RenderedPhoto> {
         let record = self
             .catalog
             .photo(id)?
             .ok_or_else(|| Error::NotFound(format!("no photo with id {id} in this catalog")))?;
         let mut request = *request;
+        // A slider drag supplies an override so the catalog is not written per tick.
+        // Those frames are never asked for twice, so caching them only clones pixels.
+        let live_override = request.edits_override.is_some();
         if request.edits_override.is_none() {
             request.edits_override = Some(self.edit(id)?);
         }
-        self.render_path(&record.file_path, &request)
+        let lut = self.loaded_lut(id)?;
+        self.render_path_with_lut(
+            &record.file_path,
+            &request,
+            lut.as_ref().map(|(l, i)| (l, *i)),
+            live_override,
+        )
     }
 
     /// Render a file that is not necessarily in the catalog. Used by the CLI and by tests.
     pub fn render_path(&self, path: &Path, request: &RenderRequest) -> Result<RenderedPhoto> {
-        let key = memory_cache::render_cache_key(path, request, &self.display);
-        if let Ok(mut cache) = self.render_cache.lock() {
-            if let Some((image, provenance, report)) = cache.get(&key) {
-                return Ok(RenderedPhoto {
-                    image,
-                    provenance,
-                    report,
-                });
+        self.render_path_with_lut(path, request, None, false)
+    }
+
+    fn render_path_with_lut(
+        &self,
+        path: &Path,
+        request: &RenderRequest,
+        lut: Option<(&latent_edit::Lut, f32)>,
+        live_override: bool,
+    ) -> Result<RenderedPhoto> {
+        // Lightroom and Capture One keep the working image and recompute the develop
+        // result. Cloning every intermediate slider frame into the RGB cache is what
+        // made the viewer hitch.
+        let cache_result = !live_override;
+        let mut key = String::new();
+        if cache_result {
+            key = memory_cache::render_cache_key(path, request, &self.display);
+            if let Some((lut_ref, intensity)) = lut {
+                key.push_str(&format!(
+                    "|lut:{}:{:.4}:{}",
+                    lut_ref.title.clone().unwrap_or_default(),
+                    intensity,
+                    lut_ref.size()
+                ));
+            }
+            if let Ok(mut cache) = self.render_cache.lock() {
+                if let Some((image, provenance, report)) = cache.get(&key) {
+                    return Ok(RenderedPhoto {
+                        image,
+                        provenance,
+                        report,
+                    });
+                }
             }
         }
 
         let mut options = request.to_render_options();
         options.edits = request.edits_override.unwrap_or_default();
-        let RenderResult { image, report } = render(path, &self.display, &options)?;
+        let (working, reused) = self.working_image(path, &request.decode, request.max_edge)?;
+        let RenderResult { image, mut report } =
+            self.render_working_with_fallback(working.as_ref(), &options, path, lut)?;
+        if reused {
+            report.working_reused = true;
+            report.timings.identify = Duration::ZERO;
+            report.timings.decode = Duration::ZERO;
+            report.timings.to_working_space = Duration::ZERO;
+            report.timings.total = report.timings.tone_map + report.timings.colour_manage;
+        }
         let rendered = RenderedPhoto {
             image,
             provenance: report.provenance,
             report,
         };
-        if let Ok(mut cache) = self.render_cache.lock() {
-            cache.insert(
-                key,
-                rendered.image.clone(),
-                rendered.provenance,
-                rendered.report.clone(),
-            );
+        if cache_result {
+            if let Ok(mut cache) = self.render_cache.lock() {
+                cache.insert(
+                    key,
+                    rendered.image.clone(),
+                    rendered.provenance,
+                    rendered.report.clone(),
+                );
+            }
         }
         Ok(rendered)
     }
@@ -1434,6 +1511,9 @@ impl Library {
     pub(crate) fn apply_resource_limits(&mut self, prefs: &prefs::Preferences) -> Result<()> {
         let budget = effective_memory_budget_bytes(prefs);
         if let Ok(mut cache) = self.render_cache.lock() {
+            cache.set_budget_bytes(budget);
+        }
+        if let Ok(mut cache) = self.working_cache.lock() {
             cache.set_budget_bytes(budget);
         }
         self.background_limit
@@ -1454,10 +1534,100 @@ impl Library {
         Ok(())
     }
 
-    /// Empty the in-memory render cache without touching disk previews.
+    /// Empty the in-memory render and working-image caches without touching disk previews.
     pub fn clear_render_cache(&self) {
         if let Ok(mut cache) = self.render_cache.lock() {
             cache.clear();
+        }
+        if let Ok(mut cache) = self.working_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    /// Fetch or decode the scene-linear working image for this path and decode options.
+    ///
+    /// Returns `true` when the decode was served from cache. When `max_edge` is set, the
+    /// returned image is the downscaled interactive copy; the native decode is cached too
+    /// so a later full-size refine does not have to start from the RAW if it used the same
+    /// decode options.
+    fn working_image(
+        &self,
+        path: &Path,
+        decode: &DecodeOptions,
+        max_edge: Option<u32>,
+    ) -> Result<(Arc<latent_render::WorkingImage>, bool)> {
+        let native_key = memory_cache::working_cache_key(path, decode, 0);
+        let mut reused = false;
+        let native = if let Ok(mut cache) = self.working_cache.lock() {
+            if let Some(hit) = cache.get(&native_key) {
+                reused = true;
+                hit
+            } else {
+                drop(cache);
+                let decoded = Arc::new(latent_render::decode_to_working_space(path, decode)?);
+                if let Ok(mut cache) = self.working_cache.lock() {
+                    cache.insert(native_key, Arc::clone(&decoded));
+                }
+                decoded
+            }
+        } else {
+            Arc::new(latent_render::decode_to_working_space(path, decode)?)
+        };
+
+        let Some(max_edge) = max_edge.filter(|edge| *edge > 0) else {
+            return Ok((native, reused));
+        };
+        let longest = native.image.width().max(native.image.height());
+        if longest <= max_edge {
+            return Ok((native, reused));
+        }
+
+        let small_key = memory_cache::working_cache_key(path, decode, max_edge);
+        if let Ok(mut cache) = self.working_cache.lock() {
+            if let Some(hit) = cache.get(&small_key) {
+                return Ok((hit, true));
+            }
+        }
+        let small = Arc::new(native.downscale_to_max_edge(max_edge)?);
+        if let Ok(mut cache) = self.working_cache.lock() {
+            cache.insert(small_key, Arc::clone(&small));
+        }
+        Ok((small, reused))
+    }
+
+    /// Render a working image, falling back to the CPU if a GPU request cannot run.
+    fn render_working_with_fallback(
+        &self,
+        working: &latent_render::WorkingImage,
+        options: &RenderOptions,
+        path: &Path,
+        lut: Option<(&latent_edit::Lut, f32)>,
+    ) -> Result<RenderResult> {
+        let attempt = |opts: &RenderOptions| match lut {
+            Some(spec) => latent_render::render_working_with_lut(
+                working,
+                &self.display,
+                opts,
+                path,
+                Some(spec),
+            ),
+            None => latent_render::render_working(working, &self.display, opts, path),
+        };
+        match attempt(options) {
+            Ok(result) => Ok(result),
+            Err(Error::Gpu(detail)) if options.mode == latent_render::RenderMode::Gpu => {
+                let mut cpu = *options;
+                cpu.mode = latent_render::RenderMode::Cpu;
+                let mut result = attempt(&cpu)?;
+                if !result.report.intent_note.is_empty() {
+                    result.report.intent_note.push(' ');
+                }
+                result.report.intent_note.push_str(&format!(
+                    "GPU render failed ({detail}); this image was rendered on the CPU."
+                ));
+                Ok(result)
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -2226,6 +2396,125 @@ mod tests {
             half.image.pixel_count(),
             full.image.pixel_count()
         );
+    }
+
+    #[test]
+    fn a_second_edit_reuses_the_decoded_working_image() {
+        let mut t = TempLibrary::new("working-reuse");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        let id = report.imported[0].photo_id;
+
+        let mut request = RenderRequest::preview();
+        let first = t.library.render(&id, &request).unwrap();
+        assert!(!first.report.working_reused);
+
+        request.edits_override = Some(EditParams {
+            exposure: 0.75,
+            ..EditParams::default()
+        });
+        let second = t.library.render(&id, &request).unwrap();
+        assert!(second.report.working_reused);
+        assert_eq!(second.report.timings.decode, Duration::ZERO);
+        assert!(
+            second.report.describe().contains("reused cached scene-linear"),
+            "{}",
+            second.report.describe()
+        );
+        assert_ne!(first.image.data(), second.image.data());
+    }
+
+    #[test]
+    fn interactive_max_edge_caps_the_preview_without_changing_half_size_preview() {
+        let mut t = TempLibrary::new("interactive-edge");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        let id = report.imported[0].photo_id;
+
+        let half = t.library.render(&id, &RenderRequest::preview()).unwrap();
+        let mut capped = RenderRequest::default();
+        capped.max_edge = Some(8);
+        let small = t.library.render(&id, &capped).unwrap();
+        assert!(small.image.width() <= 8 && small.image.height() <= 8);
+        assert!(
+            small.image.width() < half.image.width() || small.image.height() < half.image.height()
+        );
+        assert!(!small.report.decode.half_size);
+
+        capped.edits_override = Some(EditParams {
+            exposure: 0.4,
+            ..EditParams::default()
+        });
+        let again = t.library.render(&id, &capped).unwrap();
+        assert!(again.report.working_reused);
+        assert_ne!(small.image.data(), again.image.data());
+    }
+
+    #[test]
+    fn a_viewer_sized_interactive_preview_stays_on_the_working_image() {
+        let mut t = TempLibrary::new("viewer-proxy");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        let id = report.imported[0].photo_id;
+
+        let mut request = RenderRequest::interactive();
+        request.max_edge = Some(8);
+        let first = t.library.render(&id, &request).unwrap();
+        assert!(first.image.width() <= 8 && first.image.height() <= 8);
+
+        request.edits_override = Some(EditParams {
+            exposure: 0.5,
+            ..EditParams::default()
+        });
+        let second = t.library.render(&id, &request).unwrap();
+        assert!(second.report.working_reused);
+        assert_eq!(second.image.width(), first.image.width());
+        assert_eq!(second.image.height(), first.image.height());
+        assert_ne!(first.image.data(), second.image.data());
+    }
+
+    #[test]
+    fn a_gpu_request_still_produces_a_latent_render() {
+        let mut t = TempLibrary::new("gpu-or-cpu");
+        let photos = t.photos_dir();
+        write_fixture(&photos, "a.dng", 8000);
+        let report = t
+            .library
+            .import_folder(&photos, &ImportOptions::default())
+            .unwrap();
+        let id = report.imported[0].photo_id;
+        let mut request = RenderRequest::interactive();
+        request.mode = latent_render::RenderMode::Gpu;
+        let rendered = t.library.render(&id, &request).unwrap();
+        assert_eq!(rendered.provenance, PreviewKind::LatentRender);
+        assert!(rendered.image.width() > 0);
+        assert!(
+            matches!(
+                rendered.report.backend,
+                latent_render::RenderMode::Gpu | latent_render::RenderMode::Cpu
+            ),
+            "backend {:?}",
+            rendered.report.backend
+        );
+        if rendered.report.backend == latent_render::RenderMode::Cpu {
+            assert!(
+                rendered.report.intent_note.contains("rendered on the CPU"),
+                "{}",
+                rendered.report.intent_note
+            );
+        }
     }
 
     #[test]
