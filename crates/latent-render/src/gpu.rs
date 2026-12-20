@@ -6,7 +6,34 @@ use latent_core::error::{Error, Result};
 use latent_core::image::ImageRgbF32;
 use latent_edit::EditParams;
 use latent_gpu::{GpuContext, GpuRenderer};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Process-wide GPU renderer. Capture One and Lightroom keep the device and pipelines
+/// alive across slider ticks; creating them per frame is what made Latent hitch.
+struct SharedGpu {
+    renderer: Mutex<Arc<GpuRenderer>>,
+}
+
+static SHARED_GPU: OnceLock<std::result::Result<SharedGpu, String>> = OnceLock::new();
+
+fn shared_gpu() -> Result<&'static SharedGpu> {
+    match SHARED_GPU.get_or_init(|| {
+        let context = match GpuContext::new_blocking() {
+            Ok(context) => Arc::new(context),
+            Err(err) => return Err(err.to_string()),
+        };
+        let renderer = match GpuRenderer::new(context) {
+            Ok(renderer) => renderer,
+            Err(err) => return Err(err.to_string()),
+        };
+        Ok(SharedGpu {
+            renderer: Mutex::new(Arc::new(renderer)),
+        })
+    }) {
+        Ok(gpu) => Ok(gpu),
+        Err(detail) => Err(Error::Gpu(detail.clone())),
+    }
+}
 
 /// GPU-accelerated renderer with lazy initialization.
 pub struct GpuRenderContext {
@@ -94,8 +121,42 @@ impl GpuRenderContext {
             precision,
             self.renderer.as_deref(),
             lut,
+            0,
         )
     }
+}
+
+/// Render with the process-wide GPU device and pipelines.
+///
+/// The first call creates the adapter, device and compute pipelines. Later calls reuse
+/// them, which is what makes a slider drag stay continuous.
+#[allow(clippy::too_many_arguments)]
+pub fn render_with_shared_gpu(
+    image: &ImageRgbF32,
+    display: &DisplayProfile,
+    params: &EditParams,
+    exposure_mode: ExposureMode,
+    intent: RenderIntent,
+    precision: DisplayPrecision,
+    lut: Option<(&latent_edit::Lut, f32)>,
+    scene_id: u64,
+) -> Result<DisplayOutput> {
+    let gpu = shared_gpu()?;
+    let renderer = gpu
+        .renderer
+        .lock()
+        .map_err(|_| Error::Gpu("GPU renderer lock poisoned".into()))?;
+    crate::render_scene_on_with_lut(
+        image,
+        display,
+        params,
+        exposure_mode,
+        intent,
+        precision,
+        Some(renderer.as_ref()),
+        lut,
+        scene_id,
+    )
 }
 
 #[test]
@@ -144,7 +205,7 @@ fn gpu_matches_cpu_through_colour_management() {
                 crate::render_scene_with_edits(&scene, display, &params, mode, intent, precision)
                     .unwrap();
             let gpu =
-                crate::try_gpu_render_with_lut(&scene, display, &params, mode, intent, precision, None).unwrap();
+                crate::try_gpu_render_with_lut(&scene, display, &params, mode, intent, precision, None, 0).unwrap();
             assert_eq!(gpu.precision, precision);
             assert_eq!(gpu.intent, intent);
             assert_eq!(gpu.profile_label, cpu.profile_label);

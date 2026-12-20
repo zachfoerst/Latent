@@ -66,6 +66,9 @@ final class Core: @unchecked Sendable {
     func conflicts() throws -> [Conflict] { try json([Conflict].self) { latent_m_conflicts_json(handle, $0) } }
     func params(asset: String) throws -> EditParams { try json(EditParams.self) { latent_m_get_params(handle, asset, $0) } }
     func historyState(asset: String) throws -> HistoryState { try json(HistoryState.self) { latent_m_history_json(handle, asset, $0) } }
+    func presets() throws -> [EditPresetInfo] {
+        try json([EditPresetInfo].self) { latent_m_presets_json($0) }
+    }
     func previewMetadata(asset: String) throws -> PreviewMetadata {
         try json(PreviewMetadata.self) { latent_m_preview_metadata(handle, asset, $0) }
     }
@@ -79,6 +82,22 @@ final class Core: @unchecked Sendable {
         let n = latent_m_set_params(handle, asset, params.json, &err)
         if n < 0 { throw Core.error(err) }
         return Int(n)
+    }
+
+    func applyPreset(asset: String, presetId: String) throws -> EditParams {
+        var err: UnsafeMutablePointer<CChar>?
+        guard let s = Core.take(latent_m_apply_preset(handle, asset, presetId, &err)) else {
+            throw Core.error(err)
+        }
+        return try JSONDecoder().decode(EditParams.self, from: Data(s.utf8))
+    }
+
+    func pasteAdjustments(asset: String, params: EditParams) throws -> EditParams {
+        var err: UnsafeMutablePointer<CChar>?
+        guard let s = Core.take(latent_m_paste_adjustments(handle, asset, params.json, &err)) else {
+            throw Core.error(err)
+        }
+        return try JSONDecoder().decode(EditParams.self, from: Data(s.utf8))
     }
 
     /// Step back one edit in the phone's persisted timeline. Returns nil when at baseline.

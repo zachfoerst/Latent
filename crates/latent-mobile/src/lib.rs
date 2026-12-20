@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// ABI version. Bump on any signature or semantic change.
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// The app's handle.
 pub struct LatentMobile {
@@ -639,6 +639,76 @@ pub extern "C" fn latent_m_import_local(
     })
 }
 
+/// Built-in presets as JSON `[{id,name,category,description}, ...]`.
+#[no_mangle]
+pub extern "C" fn latent_m_presets_json(err: *mut *mut c_char) -> *mut c_char {
+    guard(err, std::ptr::null_mut(), || {
+        let rows: Vec<serde_json::Value> = latent_edit::builtin_presets()
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "category": p.category,
+                    "description": p.description,
+                })
+            })
+            .collect();
+        Ok(out_string(json(&rows)))
+    })
+}
+
+/// Apply a built-in preset onto the asset's current edits, persist, and return the new
+/// `EditParams` JSON. Crop, exposure, and white balance stay unless the preset declares them.
+#[no_mangle]
+pub extern "C" fn latent_m_apply_preset(
+    h: *const LatentMobile,
+    asset: *const c_char,
+    preset_id: *const c_char,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    guard(err, std::ptr::null_mut(), || {
+        let m = handle(h)?;
+        let asset = cstr(asset)?;
+        let preset_id = cstr(preset_id)?;
+        let preset = latent_edit::builtin_presets()
+            .into_iter()
+            .find(|p| p.id == preset_id)
+            .ok_or_else(|| format!("unknown preset `{preset_id}`"))?;
+        let mut store = m.store.lock().map_err(|_| "lock")?;
+        let base = store.local_params(&asset).map_err(|e| e.to_string())?;
+        let merged = preset.apply_to(&base);
+        store
+            .set_local_params(&asset, &merged)
+            .map_err(|e| e.to_string())?;
+        Ok(out_string(merged.to_json()))
+    })
+}
+
+/// Paste an edit document onto an asset, preserving the destination crop.
+/// Returns the applied `EditParams` JSON.
+#[no_mangle]
+pub extern "C" fn latent_m_paste_adjustments(
+    h: *const LatentMobile,
+    asset: *const c_char,
+    params_json: *const c_char,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    guard(err, std::ptr::null_mut(), || {
+        let m = handle(h)?;
+        let asset = cstr(asset)?;
+        let incoming = EditParams::from_json(&cstr(params_json)?).map_err(|e| e.to_string())?;
+        let mut store = m.store.lock().map_err(|_| "lock")?;
+        let current = store.local_params(&asset).map_err(|e| e.to_string())?;
+        let mut next = incoming.sanitised();
+        next.crop = current.crop;
+        store
+            .set_local_params(&asset, &next)
+            .map_err(|e| e.to_string())?;
+        Ok(out_string(next.to_json()))
+    })
+}
+
 /// Remove an on-device local asset, its edit timeline, and its `.lsp` preview file.
 /// Refuses to delete Mac-synced assets. Returns 0 on success, -1 on error.
 #[no_mangle]
@@ -746,6 +816,56 @@ mod tests {
         let undone = latent_m_undo(h, cid.as_ptr(), &mut err_ed);
         assert!(!undone.is_null() && err_ed.is_null());
         unsafe { latent_m_string_free(undone) };
+
+        // Built-in presets and paste preserve crop/exposure unless the preset declares them.
+        let presets = latent_m_presets_json(&mut err_ed);
+        assert!(!presets.is_null() && err_ed.is_null());
+        let preset_rows: serde_json::Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(presets) }.to_str().unwrap()).unwrap();
+        unsafe { latent_m_string_free(presets) };
+        assert!(preset_rows.as_array().map(|a| a.len()).unwrap_or(0) >= 5);
+        let cropped = EditParams {
+            exposure: 0.4,
+            crop: latent_edit::Crop {
+                x: 0.1,
+                y: 0.1,
+                w: 0.8,
+                h: 0.8,
+            },
+            ..Default::default()
+        };
+        let cropped_json = CString::new(cropped.to_json()).unwrap();
+        assert!(latent_m_set_params(h, cid.as_ptr(), cropped_json.as_ptr(), &mut err_ed) >= 1);
+        let preset = CString::new("clean-daylight").unwrap();
+        let applied = latent_m_apply_preset(h, cid.as_ptr(), preset.as_ptr(), &mut err_ed);
+        assert!(!applied.is_null() && err_ed.is_null());
+        let applied_params =
+            EditParams::from_json(unsafe { CStr::from_ptr(applied) }.to_str().unwrap()).unwrap();
+        unsafe { latent_m_string_free(applied) };
+        assert!((applied_params.exposure - 0.4).abs() < 1e-5);
+        assert!((applied_params.crop.x - 0.1).abs() < 1e-5);
+
+        let paste_src = CString::new(
+            EditParams {
+                contrast: 18.0,
+                crop: latent_edit::Crop {
+                    x: 0.2,
+                    y: 0.2,
+                    w: 0.5,
+                    h: 0.5,
+                },
+                ..Default::default()
+            }
+            .to_json(),
+        )
+        .unwrap();
+        let pasted = latent_m_paste_adjustments(h, cid.as_ptr(), paste_src.as_ptr(), &mut err_ed);
+        assert!(!pasted.is_null() && err_ed.is_null());
+        let pasted_params =
+            EditParams::from_json(unsafe { CStr::from_ptr(pasted) }.to_str().unwrap()).unwrap();
+        unsafe { latent_m_string_free(pasted) };
+        assert!((pasted_params.contrast - 18.0).abs() < 1e-5);
+        assert!((pasted_params.crop.x - 0.1).abs() < 1e-5);
 
         // Delete local asset cleanly.
         assert_eq!(latent_m_delete_local(h, cid.as_ptr(), &mut err_ed), 0);

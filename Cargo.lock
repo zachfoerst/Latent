@@ -1005,7 +1005,6 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]

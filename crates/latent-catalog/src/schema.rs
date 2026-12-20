@@ -16,7 +16,7 @@
 use latent_core::error::{Error, Result};
 
 /// Schema version this build of Latent writes.
-pub const CURRENT_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 /// One schema migration.
 pub struct Migration {
@@ -179,7 +179,43 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         description: "preview cache LRU access time for disk-cache limit eviction (P2-7)",
         sql: MIGRATION_8_SQL,
     },
+    Migration {
+        version: 9,
+        description: "virtual copies, named snapshots, and per-photo LUT assignments (P5-1 / P4-4)",
+        sql: MIGRATION_9_SQL,
+    },
 ];
+
+/// Schema v9: virtual copies share a master's `file_path` (distinguished by `copy_index`),
+/// named edit snapshots, and optional per-photo LUT bindings. Existing rows become masters
+/// (`copy_index = 0`, `copy_of IS NULL`).
+pub static MIGRATION_9_SQL: &str = r#"
+ALTER TABLE photos ADD COLUMN copy_of TEXT;
+ALTER TABLE photos ADD COLUMN copy_index INTEGER NOT NULL DEFAULT 0;
+
+DROP INDEX IF EXISTS photos_path;
+CREATE UNIQUE INDEX IF NOT EXISTS photos_path_copy ON photos(file_path, copy_index);
+CREATE INDEX IF NOT EXISTS photos_copy_of ON photos(copy_of);
+
+CREATE TABLE IF NOT EXISTS photo_luts (
+    photo_id        TEXT    PRIMARY KEY REFERENCES photos(photo_id) ON DELETE CASCADE,
+    lut_path        TEXT    NOT NULL,
+    intensity       REAL    NOT NULL DEFAULT 1.0,
+    color_space     TEXT    NOT NULL DEFAULT 'srgb'
+);
+
+CREATE TABLE IF NOT EXISTS photo_snapshots (
+    snapshot_id     TEXT    PRIMARY KEY,
+    photo_id        TEXT    NOT NULL REFERENCES photos(photo_id) ON DELETE CASCADE,
+    name            TEXT    NOT NULL,
+    created_at_unix INTEGER NOT NULL,
+    params_json     TEXT    NOT NULL,
+    lut_path        TEXT,
+    lut_intensity   REAL,
+    lut_color_space TEXT
+);
+CREATE INDEX IF NOT EXISTS photo_snapshots_photo ON photo_snapshots(photo_id);
+"#;
 
 /// Phase 2 reconciliation (decision 0005): the phase-2 edit rows become `latent-edit/v1`
 /// JSON documents, the same bytes the phone and the sync endpoint exchange. The normalised

@@ -24,12 +24,16 @@ public:
 
     /// Show a decoded image. `provenance` is drawn over the image and must state whether it
     /// came from Latent's pipeline or from the camera.
-    void setImage(const QImage &image, const QString &provenance, const QString &report);
+    ///
+    /// `preserveView` keeps the current zoom and pan when this is an update of the photo
+    /// already on screen, so a slider tick does not jump back to fit.
+    void setImage(const QImage &image, const QString &provenance, const QString &report,
+                  bool preserveView = false);
 
     /// Clear the view and show a message instead.
     void showMessage(const QString &message);
 
-    /// Show or hide the busy overlay while a decode runs in the background.
+    /// Show a small updating badge while a render runs. The last image stays visible.
     void setBusy(bool busy);
     bool isBusy() const { return m_busy; }
 
@@ -47,6 +51,11 @@ public:
 
     double zoom() const { return m_zoom; }
     bool hasImage() const { return !m_image.isNull(); }
+    /// True when the whole image is fitted in the viewport, the usual editing view.
+    bool isFitted() const;
+    /// True when the current zoom is magnifying the displayed pixels and a full-resolution
+    /// render would show more detail, matching Lightroom's switch to the original at 1:1.
+    bool wantsFullResolution() const;
     QString report() const { return m_report; }
 
     QSize sizeHint() const override { return QSize(760, 520); }

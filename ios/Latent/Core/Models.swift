@@ -221,6 +221,14 @@ struct EditParams: Codable, Equatable, Sendable {
     var before: EditParams { var p = EditParams(); p.crop = crop; return p }
 }
 
+/// Built-in preset row from `latent_m_presets_json`.
+struct EditPresetInfo: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let category: String
+    let description: String
+}
+
 struct HistoryState: Codable, Equatable, Sendable {
     let can_undo: Bool
     let can_redo: Bool

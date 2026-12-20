@@ -1126,3 +1126,72 @@ fn export_recipes_and_batch_export_conflict_policies() {
     assert_eq!(rep_over.exported, 2);
     assert_eq!(rep_over.failed, 0);
 }
+
+#[test]
+fn presets_luts_virtual_copies_snapshots_and_compare() {
+    let mut t = TestLibrary::new("workflow-p5");
+    let id = import_one(&mut t, "a.dng");
+
+    t.library
+        .set_edit(
+            &id,
+            &EditParams {
+                exposure: 0.5,
+                contrast: 12.0,
+                ..EditParams::default()
+            },
+        )
+        .unwrap();
+    let preset = t
+        .library
+        .save_preset_from_photo(&id, "Workflow Punch", false, false)
+        .unwrap();
+    t.library.reset_edit(&id).unwrap();
+    t.library.apply_preset(&id, &preset.id).unwrap();
+    let applied = t.library.edit(&id).unwrap();
+    assert!((applied.exposure - 0.5).abs() < 1e-5);
+    assert!((applied.contrast - 12.0).abs() < 1e-5);
+
+    let mut warm_cube = String::from("TITLE \"Warm Test\"\nLUT_3D_SIZE 5\n");
+    for b in 0..5 {
+        for g in 0..5 {
+            for r in 0..5 {
+                let rf = (r as f32 / 4.0 * 1.1).min(1.0);
+                let gf = g as f32 / 4.0;
+                let bf = (b as f32 / 4.0 * 0.9).min(1.0);
+                warm_cube.push_str(&format!("{rf:.6} {gf:.6} {bf:.6}\n"));
+            }
+        }
+    }
+    let lut_path = t.dir.join("warm.cube");
+    fs::write(&lut_path, warm_cube).unwrap();
+    t.library
+        .set_photo_lut(&id, &lut_path, 1.0, "srgb")
+        .unwrap();
+
+    let snap = t.library.save_snapshot(&id, "graded").unwrap();
+    t.library.reset_edit(&id).unwrap();
+    t.library.clear_photo_lut(&id).unwrap();
+    t.library.restore_snapshot(&id, &snap.snapshot_id).unwrap();
+    assert!((t.library.edit(&id).unwrap().exposure - 0.5).abs() < 1e-5);
+    assert!(t.library.photo_lut(&id).unwrap().is_some());
+
+    let copy = t.library.create_virtual_copy(&id).unwrap();
+    assert_ne!(copy, id);
+    assert_eq!(t.library.photos(latent_app::SortOrder::FileNameAsc).unwrap().len(), 2);
+    t.library
+        .set_edit(
+            &copy,
+            &EditParams {
+                exposure: -1.0,
+                ..EditParams::default()
+            },
+        )
+        .unwrap();
+    assert!((t.library.edit(&id).unwrap().exposure - 0.5).abs() < 1e-5);
+    assert!((t.library.edit(&copy).unwrap().exposure + 1.0).abs() < 1e-5);
+
+    let cmp = t.library.compare_before_after(&id).unwrap();
+    assert_eq!(cmp.side_by_side.height(), cmp.heatmap.height());
+    assert!(cmp.side_by_side.width() > cmp.heatmap.width());
+}

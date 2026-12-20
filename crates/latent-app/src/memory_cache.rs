@@ -6,11 +6,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use std::sync::Arc;
+
 use latent_color::display::DisplayProfile;
 use latent_core::hash_bytes;
 use latent_core::image::ImageRgb8;
 use latent_core::meta::PreviewKind;
-use latent_render::{RenderMode, RenderReport};
+use latent_render::{DecodeOptions, RenderMode, RenderReport, WorkingImage};
 
 use crate::prefs::Preferences;
 use crate::RenderRequest;
@@ -158,6 +160,7 @@ pub fn render_cache_key(
     payload.push(0);
     payload.extend_from_slice(&request.decode.demosaic.quality().to_le_bytes());
     payload.push(u8::from(request.decode.half_size));
+    payload.extend_from_slice(&request.max_edge.unwrap_or(0).to_le_bytes());
     payload.extend_from_slice(&format!("{:?}", request.exposure_mode).as_bytes());
     payload.extend_from_slice(&request.exposure_stops.to_le_bytes());
     payload.extend_from_slice(&format!("{:?}", request.intent).as_bytes());
@@ -174,6 +177,108 @@ pub fn render_cache_key(
         None => payload.extend_from_slice(b"srgb-fallback"),
     }
     hash_bytes(&payload).as_hex().to_string()
+}
+
+/// Stable cache key for a decoded scene-linear working image.
+///
+/// Edits and the display profile are omitted: those are applied after decode, which is
+/// what makes a slider tick cheap once the working image is warm.
+pub fn working_cache_key(path: &Path, decode: &DecodeOptions, max_edge: u32) -> String {
+    let mut payload = Vec::with_capacity(256);
+    payload.extend_from_slice(path.as_os_str().as_encoded_bytes());
+    payload.push(0);
+    payload.extend_from_slice(&decode.demosaic.quality().to_le_bytes());
+    payload.push(u8::from(decode.half_size));
+    payload.push(u8::from(decode.use_camera_wb));
+    payload.push(u8::from(decode.no_auto_bright));
+    payload.push(u8::from(decode.four_color_rgb));
+    payload.extend_from_slice(&decode.bright.to_le_bytes());
+    payload.extend_from_slice(&max_edge.to_le_bytes());
+    payload.extend_from_slice(format!("{decode:?}").as_bytes());
+    hash_bytes(&payload).as_hex().to_string()
+}
+
+#[derive(Clone)]
+struct WorkingEntry {
+    image: Arc<WorkingImage>,
+    bytes: u64,
+    last_used: u64,
+}
+
+/// LRU cache of decoded scene-linear working images.
+///
+/// At least the most recently used entry is kept even if it exceeds the budget, so a
+/// large RAW still gets interactive re-renders after the first decode.
+#[derive(Default)]
+pub struct WorkingImageCache {
+    entries: HashMap<String, WorkingEntry>,
+    clock: u64,
+    budget_bytes: u64,
+}
+
+impl WorkingImageCache {
+    /// Create a cache with the given byte budget.
+    pub fn new(budget_bytes: u64) -> Self {
+        WorkingImageCache {
+            entries: HashMap::new(),
+            clock: 0,
+            budget_bytes: budget_bytes.max(1),
+        }
+    }
+
+    /// Update the budget and evict until under the new limit.
+    pub fn set_budget_bytes(&mut self, budget_bytes: u64) {
+        self.budget_bytes = budget_bytes.max(1);
+        self.evict_to_budget();
+    }
+
+    /// Look up a cached working image, refreshing its LRU stamp on hit.
+    pub fn get(&mut self, key: &str) -> Option<Arc<WorkingImage>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.saturating_add(1);
+        entry.last_used = self.clock;
+        Some(Arc::clone(&entry.image))
+    }
+
+    /// Insert a working image, then evict older entries until under budget.
+    pub fn insert(&mut self, key: String, image: Arc<WorkingImage>) {
+        let bytes = image.byte_len();
+        self.entries.remove(&key);
+        self.clock = self.clock.saturating_add(1);
+        self.entries.insert(
+            key,
+            WorkingEntry {
+                image,
+                bytes,
+                last_used: self.clock,
+            },
+        );
+        self.evict_to_budget();
+    }
+
+    /// Drop every entry.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.entries.values().map(|e| e.bytes).sum()
+    }
+
+    fn evict_to_budget(&mut self) {
+        while self.total_bytes() > self.budget_bytes && self.entries.len() > 1 {
+            let victim = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(key) = victim {
+                self.entries.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -26,14 +26,47 @@ PhotoView::PhotoView(QWidget *parent) : QWidget(parent) {
     setAttribute(Qt::WA_OpaquePaintEvent, true);
 }
 
-void PhotoView::setImage(const QImage &image, const QString &provenance, const QString &report) {
-    m_image = image;
+void PhotoView::setImage(const QImage &image, const QString &provenance, const QString &report,
+                         bool preserveView) {
+    const bool hadImage = !m_image.isNull();
+    const bool fitted = hadImage && std::abs(m_zoom - fitZoom()) < 1e-3;
+    const QSize oldSize = m_image.size();
+    const double oldW = hadImage ? static_cast<double>(m_image.width()) : 1.0;
+    const QPointF oldCenter = m_topLeft + QPointF(width() / (2.0 * m_zoom), height() / (2.0 * m_zoom));
+
+    // The worker already delivers RGB32. Keep that buffer so a slider tick is one paint.
+    m_image = image.format() == QImage::Format_RGB32 ? image
+                                                    : image.convertToFormat(QImage::Format_RGB32);
     m_provenance = provenance;
     m_report = report;
     m_message.clear();
     m_busy = false;
-    m_fittedOnce = false;
-    zoomToFit();
+
+    if (!preserveView || !hadImage || m_image.isNull()) {
+        m_fittedOnce = false;
+        zoomToFit();
+        return;
+    }
+
+    if (fitted) {
+        // A same-size proxy update must not recompute fit zoom or emit another zoom
+        // change. Capture One leaves the viewer geometry alone while a slider moves.
+        if (m_image.size() != oldSize) {
+            zoomToFit();
+        } else {
+            clampOffset();
+            update();
+        }
+        return;
+    }
+
+    const double scaleX = static_cast<double>(m_image.width()) / oldW;
+    m_zoom = std::clamp(m_zoom / scaleX, kMinZoom, kMaxZoom);
+    const QPointF newCenter(oldCenter.x() * scaleX, oldCenter.y() * scaleX);
+    m_topLeft = newCenter - QPointF(width() / (2.0 * m_zoom), height() / (2.0 * m_zoom));
+    clampOffset();
+    m_fittedOnce = true;
+    emit zoomChanged(m_zoom);
     update();
 }
 
@@ -47,8 +80,15 @@ void PhotoView::showMessage(const QString &message) {
 }
 
 void PhotoView::setBusy(bool busy) {
+    if (m_busy == busy) {
+        return;
+    }
     m_busy = busy;
-    update();
+    // The current frame stays on screen while a render runs. Repainting only matters
+    // when there is no image yet and the decoding message is visible.
+    if (m_image.isNull()) {
+        update();
+    }
 }
 
 double PhotoView::fitZoom() const {
@@ -114,6 +154,17 @@ void PhotoView::zoomToFit() {
 }
 
 void PhotoView::zoomActual() { applyZoom(1.0, QPointF(width() / 2.0, height() / 2.0)); }
+
+bool PhotoView::isFitted() const {
+    return !m_image.isNull() && std::abs(m_zoom - fitZoom()) < 1e-3;
+}
+
+bool PhotoView::wantsFullResolution() const {
+    // Below 1:1 the viewer is scaling the current frame down or only slightly up. A
+    // screen-sized proxy is enough there. At 1:1 and above, Lightroom and Capture One
+    // switch to the original so focus and noise can be judged.
+    return !m_image.isNull() && !isFitted() && m_zoom >= 0.99;
+}
 
 void PhotoView::setCropMode(bool on) {
     m_cropMode = on;
@@ -273,18 +324,13 @@ void PhotoView::paintEvent(QPaintEvent *) {
     QPainter p(this);
     p.fillRect(rect(), QColor(28, 29, 33));
 
-    if (m_busy) {
-        p.setPen(QColor(210, 214, 222));
-        p.drawText(rect(), Qt::AlignCenter,
-                   QStringLiteral("Decoding RAW…\nLibRaw demosaic → ACEScg → display profile"));
-        return;
-    }
-
     if (m_image.isNull()) {
         p.setPen(QColor(150, 155, 165));
-        const QString text = m_message.isEmpty()
-                                 ? QStringLiteral("Select a photo to decode and view it")
-                                 : m_message;
+        const QString text = m_busy
+                                 ? QStringLiteral("Decoding RAW…\nLibRaw demosaic → ACEScg → display profile")
+                                 : (m_message.isEmpty()
+                                        ? QStringLiteral("Select a photo to decode and view it")
+                                        : m_message);
         p.drawText(rect().adjusted(24, 24, -24, -24), Qt::AlignCenter | Qt::TextWordWrap, text);
         return;
     }
@@ -300,6 +346,7 @@ void PhotoView::paintEvent(QPaintEvent *) {
 
     drawCropOverlay(p);
     drawProvenanceBanner(p);
+
 }
 
 }  // namespace latent

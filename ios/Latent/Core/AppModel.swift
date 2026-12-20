@@ -23,6 +23,7 @@ final class AppModel: ObservableObject {
     @Published var status: CoreStatus?
     @Published var syncState: SyncState = .notPaired
     @Published var lastReport: SyncReport?
+    @Published var copiedAdjustments: EditParams?
 
     let discovery = Discovery()
 
@@ -175,6 +176,36 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: edits, undo/redo & culling
+
+    func presets() -> [EditPresetInfo] {
+        (try? core?.presets()) ?? []
+    }
+
+    func applyPreset(asset: String, presetId: String) -> EditParams? {
+        guard let core else { return nil }
+        do {
+            let next = try core.applyPreset(asset: asset, presetId: presetId)
+            reload()
+            scheduleSync()
+            return next
+        } catch {
+            syncState = .failed(kind: "store", message: error.localizedDescription)
+            return nil
+        }
+    }
+
+    func pasteAdjustments(asset: String, params: EditParams) -> EditParams? {
+        guard let core else { return nil }
+        do {
+            let next = try core.pasteAdjustments(asset: asset, params: params)
+            reload()
+            scheduleSync()
+            return next
+        } catch {
+            syncState = .failed(kind: "store", message: error.localizedDescription)
+            return nil
+        }
+    }
 
     func commit(asset: String, params: EditParams) {
         guard let core else { return }

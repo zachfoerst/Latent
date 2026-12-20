@@ -51,7 +51,7 @@ pub fn sqlite_version() -> String {
 /// Engine identity recorded with every row Latent writes, so a decode can be reproduced
 /// or invalidated after the engine changes (spec section 5: "Record deterministic
 /// processing versions with edits").
-pub const ENGINE_VERSION: &str = concat!("latent/", env!("CARGO_PKG_VERSION"), "+schema7");
+pub const ENGINE_VERSION: &str = concat!("latent/", env!("CARGO_PKG_VERSION"), "+schema9");
 
 /// How a file entered the catalog.
 ///
@@ -107,6 +107,34 @@ impl ImportMode {
             ImportMode::Managed => "app-managed library",
         }
     }
+}
+
+/// A creative LUT bound to one catalog photo.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhotoLut {
+    /// Absolute path of the `.cube` or `.3dl` file.
+    pub path: PathBuf,
+    /// Blend intensity in `0..=1`.
+    pub intensity: f32,
+    /// LUT colour-space token (`srgb`, `ap1-display`, `ap1-scene`).
+    pub color_space: String,
+}
+
+/// A named snapshot of a photo's edit parameters (and optional LUT) at a point in time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhotoSnapshot {
+    /// Stable snapshot id.
+    pub snapshot_id: String,
+    /// Photo this snapshot belongs to.
+    pub photo_id: PhotoId,
+    /// User-visible name.
+    pub name: String,
+    /// Creation time in Unix seconds.
+    pub created_at_unix: i64,
+    /// Serialised [`latent_edit::EditParams`] document.
+    pub params_json: String,
+    /// LUT assignment captured with the snapshot, if any.
+    pub lut: Option<PhotoLut>,
 }
 
 /// Everything the catalog stores about one photograph.
@@ -661,7 +689,7 @@ impl Catalog {
 
         let existing_by_path: Option<String> = tx
             .query_row(
-                "SELECT photo_id FROM photos WHERE file_path = ?1",
+                "SELECT photo_id FROM photos WHERE file_path = ?1 AND copy_index = 0",
                 params![path_text],
                 |r| r.get(0),
             )
@@ -689,7 +717,7 @@ impl Catalog {
         let existing_by_hash: Option<(String, String)> = tx
             .query_row(
                 "SELECT p.photo_id, p.file_path FROM photos p LEFT JOIN duplicate_keepers k ON k.photo_id=p.photo_id
-                 WHERE p.content_hash = ?1 AND NOT ?2 ORDER BY k.photo_id IS NULL, p.rowid LIMIT 1",
+                 WHERE p.content_hash = ?1 AND p.copy_index = 0 AND NOT ?2 ORDER BY k.photo_id IS NULL, p.rowid LIMIT 1",
                 params![input.content_hash.as_hex(), allow_duplicates],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -958,7 +986,7 @@ impl Catalog {
         let id: Option<String> = self
             .conn
             .query_row(
-                "SELECT photo_id FROM photos WHERE file_path = ?1",
+                "SELECT photo_id FROM photos WHERE file_path = ?1 AND copy_index = 0",
                 params![path.display().to_string()],
                 |r| r.get(0),
             )
@@ -979,7 +1007,7 @@ impl Catalog {
         let id: Option<String> = self
             .conn
             .query_row(
-                "SELECT photo_id FROM photos WHERE content_hash = ?1 LIMIT 1",
+                "SELECT photo_id FROM photos WHERE content_hash = ?1 AND copy_index = 0 LIMIT 1",
                 params![content_hash.as_hex()],
                 |r| r.get(0),
             )
@@ -1002,6 +1030,7 @@ impl Catalog {
             .prepare(
                 "SELECT content_hash, GROUP_CONCAT(photo_id, ',') as ids
                  FROM photos
+                 WHERE copy_index = 0
                  GROUP BY content_hash
                  HAVING COUNT(*) > 1
                  ORDER BY COUNT(*) DESC",
@@ -1032,8 +1061,8 @@ impl Catalog {
     pub fn choose_keeper(&mut self, id: &PhotoId) -> Result<()> {
         let changed = self.conn.execute(
             "INSERT INTO duplicate_keepers(content_hash, photo_id)
-             SELECT p.content_hash, p.photo_id FROM photos p WHERE p.photo_id=?1 AND EXISTS
-                (SELECT 1 FROM photos q WHERE q.content_hash=p.content_hash AND q.photo_id<>p.photo_id)
+             SELECT p.content_hash, p.photo_id FROM photos p WHERE p.photo_id=?1 AND p.copy_index=0 AND EXISTS
+                (SELECT 1 FROM photos q WHERE q.content_hash=p.content_hash AND q.photo_id<>p.photo_id AND q.copy_index=0)
              ON CONFLICT(content_hash) DO UPDATE SET photo_id=excluded.photo_id",
             [id.to_hex()],
         ).map_err(map_sqlite)?;
@@ -1061,7 +1090,7 @@ impl Catalog {
         let existing: Option<String> = self
             .conn
             .query_row(
-                "SELECT photo_id FROM photos WHERE file_path = ?1 AND photo_id != ?2",
+                "SELECT photo_id FROM photos WHERE file_path = ?1 AND photo_id != ?2 AND copy_index = 0",
                 params![new_path.display().to_string(), id.to_hex()],
                 |r| r.get(0),
             )
@@ -1121,6 +1150,22 @@ impl Catalog {
         if changed == 0 {
             return Err(Error::NotFound(format!("no photo with id {}", id.to_hex())));
         }
+        // Virtual copies share the master's file; keep them pointing at the relinked original.
+        self.conn
+            .execute(
+                "UPDATE photos SET file_path = ?1, file_size = ?2, file_mtime_unix = ?3,
+                        online = ?4, last_checked_unix = ?5
+                 WHERE file_path = ?6 AND copy_index > 0",
+                params![
+                    new_path.display().to_string(),
+                    file_size as i64,
+                    file_mtime_unix,
+                    i64::from(online),
+                    now_unix(),
+                    record.file_path.display().to_string()
+                ],
+            )
+            .map_err(map_sqlite)?;
         Ok(())
     }
 
@@ -1168,7 +1213,7 @@ impl Catalog {
 
             let conflict: Option<String> = tx
                 .query_row(
-                    "SELECT photo_id FROM photos WHERE file_path = ?1",
+                    "SELECT photo_id FROM photos WHERE file_path = ?1 AND copy_index = 0",
                     params![new_path.display().to_string()],
                     |r| r.get(0),
                 )
@@ -1207,9 +1252,311 @@ impl Catalog {
                 params![path_text, file_name, now, id.to_hex()],
             )
             .map_err(map_sqlite)?;
+            // Keep virtual copies of this master on the same original file. Copy display
+            // names stay independent so the grid can still tell them apart.
+            tx.execute(
+                "UPDATE photos SET file_path = ?1, online = 1, last_checked_unix = ?2
+                 WHERE copy_of = ?3 AND copy_index > 0",
+                params![path_text, now, id.to_hex()],
+            )
+            .map_err(map_sqlite)?;
         }
 
         tx.commit().map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Root photo for a virtual copy, or `id` itself when `id` is already a master.
+    pub fn master_id(&self, id: &PhotoId) -> Result<PhotoId> {
+        let row: Option<(Option<String>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT copy_of, copy_index FROM photos WHERE photo_id = ?1",
+                params![id.to_hex()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite)?;
+        match row {
+            None => Err(Error::NotFound(format!("no photo with id {id}"))),
+            Some((Some(master), n)) if n > 0 => PhotoId::parse(&master)
+                .ok_or_else(|| Error::Catalog(format!("stored copy_of {master:?} is not valid hex"))),
+            Some(_) => Ok(*id),
+        }
+    }
+
+    /// Create a virtual copy of `source` that shares the same original file and preview
+    /// payload, with independent ratings/keywords/edits owned by the new photo id.
+    pub fn insert_virtual_copy(&mut self, source: &PhotoId) -> Result<PhotoId> {
+        let record = self
+            .photo(source)?
+            .ok_or_else(|| Error::NotFound(format!("no photo with id {source}")))?;
+        let master = self.master_id(source)?;
+        let next: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(copy_index), 0) + 1 FROM photos WHERE file_path = ?1",
+                params![record.file_path.display().to_string()],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite)?;
+        let copy_index = next.max(1) as u32;
+        let mut copy_id = PhotoId::derive_virtual_copy(&master, copy_index);
+        let mut bump = copy_index;
+        while self.photo(&copy_id)?.is_some() {
+            bump += 1;
+            copy_id = PhotoId::derive_virtual_copy(&master, bump);
+        }
+
+        let stem = Path::new(&record.file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("photo");
+        let ext = Path::new(&record.file_name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let display_name = format!("{stem} — Copy {copy_index}{ext}");
+
+        let tx = self.conn.transaction().map_err(map_sqlite)?;
+        tx.execute(
+            "INSERT INTO photos (
+                photo_id, content_hash, file_path, file_name, file_size, file_mtime_unix,
+                import_mode, imported_at_unix, online, last_checked_unix,
+                make, model, normalized_make, normalized_model, software, lens,
+                iso_speed, shutter_seconds, aperture, focal_length_mm, captured_at_unix,
+                width, height, raw_width, raw_height, colors, raw_bits, black_level, white_level,
+                data_maximum, flip, dng_version, decoder, filters, colour_order, raw_count,
+                is_foveon, cam_xyz, engine_version, rating, color_label, pick_flag,
+                copy_of, copy_index
+             )
+             SELECT
+                ?1, content_hash, file_path, ?2, file_size, file_mtime_unix,
+                import_mode, ?3, online, last_checked_unix,
+                make, model, normalized_make, normalized_model, software, lens,
+                iso_speed, shutter_seconds, aperture, focal_length_mm, captured_at_unix,
+                width, height, raw_width, raw_height, colors, raw_bits, black_level, white_level,
+                data_maximum, flip, dng_version, decoder, filters, colour_order, raw_count,
+                is_foveon, cam_xyz, engine_version, rating, color_label, pick_flag,
+                ?4, ?5
+             FROM photos WHERE photo_id = ?6",
+            params![
+                copy_id.to_hex(),
+                display_name,
+                now_unix(),
+                master.to_hex(),
+                copy_index as i64,
+                source.to_hex()
+            ],
+        )
+        .map_err(map_sqlite)?;
+        tx.execute(
+            "INSERT INTO previews (
+                photo_id, kind, format, width, height, relative_path, byte_size,
+                content_hash, created_at_unix, accessed_at_unix, engine_version
+             )
+             SELECT ?1, kind, format, width, height, relative_path, byte_size,
+                    content_hash, created_at_unix, accessed_at_unix, engine_version
+               FROM previews WHERE photo_id = ?2",
+            params![copy_id.to_hex(), source.to_hex()],
+        )
+        .map_err(map_sqlite)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO photo_keywords (photo_id, keyword_id, added_at_unix)
+             SELECT ?1, keyword_id, added_at_unix FROM photo_keywords WHERE photo_id = ?2",
+            params![copy_id.to_hex(), source.to_hex()],
+        )
+        .map_err(map_sqlite)?;
+        tx.commit().map_err(map_sqlite)?;
+        Ok(copy_id)
+    }
+
+    /// Assigned LUT for a photo, if any.
+    pub fn photo_lut(&self, id: &PhotoId) -> Result<Option<PhotoLut>> {
+        self.conn
+            .query_row(
+                "SELECT lut_path, intensity, color_space FROM photo_luts WHERE photo_id = ?1",
+                params![id.to_hex()],
+                |r| {
+                    Ok(PhotoLut {
+                        path: PathBuf::from(r.get::<_, String>(0)?),
+                        intensity: r.get::<_, f64>(1)? as f32,
+                        color_space: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_sqlite)
+    }
+
+    /// Bind a LUT file to a photo. Intensity is clamped to `0..=1`.
+    pub fn set_photo_lut(&mut self, id: &PhotoId, lut: &PhotoLut) -> Result<()> {
+        if self.photo(id)?.is_none() {
+            return Err(Error::NotFound(format!("no photo with id {id}")));
+        }
+        let intensity = lut.intensity.clamp(0.0, 1.0);
+        self.conn
+            .execute(
+                "INSERT INTO photo_luts (photo_id, lut_path, intensity, color_space)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(photo_id) DO UPDATE SET
+                    lut_path = excluded.lut_path,
+                    intensity = excluded.intensity,
+                    color_space = excluded.color_space",
+                params![
+                    id.to_hex(),
+                    lut.path.display().to_string(),
+                    f64::from(intensity),
+                    lut.color_space
+                ],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Remove a photo's LUT assignment.
+    pub fn clear_photo_lut(&mut self, id: &PhotoId) -> Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM photo_luts WHERE photo_id = ?1",
+                params![id.to_hex()],
+            )
+            .map_err(map_sqlite)?;
+        Ok(())
+    }
+
+    /// Persist a named snapshot of the current edit document and optional LUT.
+    pub fn save_snapshot(&mut self, photo_id: &PhotoId, name: &str, params_json: &str) -> Result<PhotoSnapshot> {
+        if name.trim().is_empty() {
+            return Err(Error::InvalidArgument("snapshot name is empty".into()));
+        }
+        if self.photo(photo_id)?.is_none() {
+            return Err(Error::NotFound(format!("no photo with id {photo_id}")));
+        }
+        let lut = self.photo_lut(photo_id)?;
+        let snapshot_id = {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(photo_id.as_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update(&now_unix().to_le_bytes());
+            hasher.update(params_json.as_bytes());
+            hasher.finalize().to_hex()[..32].to_string()
+        };
+        let created = now_unix();
+        self.conn
+            .execute(
+                "INSERT INTO photo_snapshots (
+                    snapshot_id, photo_id, name, created_at_unix, params_json,
+                    lut_path, lut_intensity, lut_color_space
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    snapshot_id,
+                    photo_id.to_hex(),
+                    name.trim(),
+                    created,
+                    params_json,
+                    lut.as_ref().map(|l| l.path.display().to_string()),
+                    lut.as_ref().map(|l| f64::from(l.intensity)),
+                    lut.as_ref().map(|l| l.color_space.clone()),
+                ],
+            )
+            .map_err(map_sqlite)?;
+        Ok(PhotoSnapshot {
+            snapshot_id,
+            photo_id: *photo_id,
+            name: name.trim().to_string(),
+            created_at_unix: created,
+            params_json: params_json.to_string(),
+            lut,
+        })
+    }
+
+    /// Snapshots for a photo, newest first.
+    pub fn snapshots(&self, photo_id: &PhotoId) -> Result<Vec<PhotoSnapshot>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT snapshot_id, photo_id, name, created_at_unix, params_json,
+                        lut_path, lut_intensity, lut_color_space
+                   FROM photo_snapshots WHERE photo_id = ?1
+                   ORDER BY created_at_unix DESC, snapshot_id DESC",
+            )
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![photo_id.to_hex()], |r| {
+                let lut_path: Option<String> = r.get(5)?;
+                let lut = lut_path.map(|path| PhotoLut {
+                    path: PathBuf::from(path),
+                    intensity: r.get::<_, Option<f64>>(6).ok().flatten().unwrap_or(1.0) as f32,
+                    color_space: r
+                        .get::<_, Option<String>>(7)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "srgb".into()),
+                });
+                Ok(PhotoSnapshot {
+                    snapshot_id: r.get(0)?,
+                    photo_id: parse_id(r.get::<_, String>(1)?)?,
+                    name: r.get(2)?,
+                    created_at_unix: r.get(3)?,
+                    params_json: r.get(4)?,
+                    lut,
+                })
+            })
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    /// One snapshot by id.
+    pub fn snapshot(&self, snapshot_id: &str) -> Result<Option<PhotoSnapshot>> {
+        self.conn
+            .query_row(
+                "SELECT snapshot_id, photo_id, name, created_at_unix, params_json,
+                        lut_path, lut_intensity, lut_color_space
+                   FROM photo_snapshots WHERE snapshot_id = ?1",
+                params![snapshot_id],
+                |r| {
+                    let lut_path: Option<String> = r.get(5)?;
+                    let lut = lut_path.map(|path| PhotoLut {
+                        path: PathBuf::from(path),
+                        intensity: r.get::<_, Option<f64>>(6).ok().flatten().unwrap_or(1.0) as f32,
+                        color_space: r
+                            .get::<_, Option<String>>(7)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| "srgb".into()),
+                    });
+                    Ok(PhotoSnapshot {
+                        snapshot_id: r.get(0)?,
+                        photo_id: parse_id(r.get::<_, String>(1)?)?,
+                        name: r.get(2)?,
+                        created_at_unix: r.get(3)?,
+                        params_json: r.get(4)?,
+                        lut,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_sqlite)
+    }
+
+    /// Delete a named snapshot.
+    pub fn delete_snapshot(&mut self, snapshot_id: &str) -> Result<()> {
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM photo_snapshots WHERE snapshot_id = ?1",
+                params![snapshot_id],
+            )
+            .map_err(map_sqlite)?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("no snapshot {snapshot_id}")));
+        }
         Ok(())
     }
 
@@ -2373,7 +2720,7 @@ fn catalog_key_for(path: &Path) -> String {
 // A symlink or another spelling of the same path is not a distinct copy.
 fn matching_alias(conn: &Connection, path: &Path, hash: &str, exclude: &str) -> Result<Option<String>> {
     let mut stmt = conn.prepare(
-        "SELECT photo_id, file_path FROM photos WHERE content_hash=?1 AND photo_id!=?2"
+        "SELECT photo_id, file_path FROM photos WHERE content_hash=?1 AND photo_id!=?2 AND copy_index=0"
     ).map_err(map_sqlite)?;
     let mut rows = stmt.query(params![hash, exclude]).map_err(map_sqlite)?;
     let target = std::cell::LazyCell::new(|| path.canonicalize().ok());
@@ -3277,6 +3624,10 @@ mod tests {
                      DROP TABLE IF EXISTS duplicate_keepers;
                      DROP INDEX IF EXISTS previews_accessed_at;
                      ALTER TABLE previews DROP COLUMN accessed_at_unix;
+                     DROP TABLE IF EXISTS photo_snapshots; DROP TABLE IF EXISTS photo_luts;
+                     DROP INDEX IF EXISTS photos_path_copy; DROP INDEX IF EXISTS photos_copy_of;
+                     ALTER TABLE photos DROP COLUMN copy_of; ALTER TABLE photos DROP COLUMN copy_index;
+                     CREATE UNIQUE INDEX IF NOT EXISTS photos_path ON photos(file_path);
                      {}
                      INSERT INTO edit_history (photo_id, revision, schema_version, exposure_stops, temperature, tint,
                          contrast, saturation, crop_x, crop_y, crop_width, crop_height, crop_enabled, created_at_unix)
@@ -3387,6 +3738,11 @@ mod tests {
                      ALTER TABLE photos DROP COLUMN pick_flag; \
                      DROP INDEX IF EXISTS previews_accessed_at; \
                      ALTER TABLE previews DROP COLUMN accessed_at_unix; \
+                     DROP TABLE IF EXISTS photo_snapshots; DROP TABLE IF EXISTS photo_luts; \
+                     DROP INDEX IF EXISTS photos_path_copy; DROP INDEX IF EXISTS photos_copy_of; \
+                     ALTER TABLE photos DROP COLUMN copy_of; \
+                     ALTER TABLE photos DROP COLUMN copy_index; \
+                     CREATE UNIQUE INDEX IF NOT EXISTS photos_path ON photos(file_path); \
                      DELETE FROM schema_migrations WHERE version >= 2;",
                 )
                 .unwrap();

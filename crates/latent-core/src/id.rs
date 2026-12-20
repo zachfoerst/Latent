@@ -50,6 +50,23 @@ impl PhotoId {
         PhotoId(bytes)
     }
 
+    /// Derive the ID of a virtual copy of `master`.
+    ///
+    /// Copies share the master's original file but need their own identity so edits,
+    /// ratings and sync stay independent. The derivation is deterministic for a given
+    /// master and `copy_index` (1, 2, …) so recreating the same copy is stable.
+    pub fn derive_virtual_copy(master: &PhotoId, copy_index: u32) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"latent/photo-id/v1-virtual-copy");
+        hasher.update(master.as_bytes());
+        hasher.update(&copy_index.to_le_bytes());
+        let digest = hasher.finalize();
+        let bytes: [u8; 16] = digest.as_bytes()[..16]
+            .try_into()
+            .expect("blake3 digest is at least 16 bytes");
+        PhotoId(bytes)
+    }
+
     /// Parse a 32-character lowercase hex photo ID.
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.as_bytes();

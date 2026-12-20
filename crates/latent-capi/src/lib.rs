@@ -43,7 +43,7 @@ use latent_core::PhotoId;
 
 /// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
 /// against a core whose version does not match.
-pub const ABI_VERSION: i32 = 9;
+pub const ABI_VERSION: i32 = 11;
 
 /// Success.
 pub const LATENT_OK: i32 = 0;
@@ -2645,6 +2645,10 @@ pub struct LatentRenderRequest {
     /// Edit state to apply instead of the stored one, or NULL for "use what is stored".
     /// A slider drag passes a pointer so nothing is written to the catalog per tick.
     pub edits_override: *const LatentEditState,
+    /// Longest edge of an interactive preview, in pixels. `0` keeps the default viewer
+    /// proxy. Capture One and Lightroom size this to the display so a slider tick does
+    /// not tone-map more pixels than the screen can show.
+    pub max_edge: i32,
 }
 
 impl Default for LatentRenderRequest {
@@ -2657,6 +2661,7 @@ impl Default for LatentRenderRequest {
             intent: 0,
             precision: 0,
             edits_override: std::ptr::null(),
+            max_edge: 0,
         }
     }
 }
@@ -2672,8 +2677,10 @@ fn intent(code: i32) -> Result<RenderIntent, String> {
 
 /// Decode a catalogued photo and render it to the display profile.
 ///
-/// This always reads the original file again and runs the real pipeline. It never returns
-/// a cached camera preview, which is the whole point of the distinction this API draws.
+/// The first request for a file decodes the original through the real pipeline. Later
+/// requests for the same file reuse the cached scene-linear working image when the decode
+/// options match, then apply the current edits. This never returns a cached camera preview,
+/// which is the whole point of the distinction this API draws.
 #[no_mangle]
 pub unsafe extern "C" fn latent_library_render(
     handle: *mut c_void,
@@ -2750,11 +2757,17 @@ fn build_request(
     exposure_mode: ExposureMode,
     intent: RenderIntent,
 ) -> Result<RenderRequest, String> {
-    let base = if req.preview_quality != 0 {
-        RenderRequest::preview()
+    let mut base = if req.preview_quality != 0 {
+        RenderRequest::interactive()
     } else {
         RenderRequest::default()
     };
+    if req.preview_quality != 0 && req.max_edge > 0 {
+        base.max_edge = Some(req.max_edge as u32);
+    }
+    // The desktop shell asks for GPU rendering. Library::render falls back to the CPU and
+    // records that in the report if the GPU path cannot run.
+    base.mode = latent_app::RenderMode::Gpu;
     let edits_override = if req.edits_override.is_null() {
         None
     } else {
@@ -4642,6 +4655,448 @@ impl LibraryHandle {
     }
 }
 
+fn json_owned(json: String) -> *mut c_char {
+    match CString::new(json) {
+        Ok(cs) => cs.into_raw(),
+        Err(e) => {
+            set_error(e.to_string());
+            ptr::null_mut()
+        }
+    }
+}
+
+fn cstr_arg(p: *const c_char) -> Result<String, String> {
+    if p.is_null() {
+        return Err("null string argument".into());
+    }
+    unsafe { CStr::from_ptr(p) }
+        .to_str()
+        .map(|s| s.to_string())
+        .map_err(|e| e.to_string())
+}
+
+/// List presets as JSON `[{id,name,category,description}, ...]`.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_presets_json(handle: *mut c_void) -> *mut c_char {
+    match guard("latent_library_presets_json", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let presets = lib.list_presets().map_err(|e| e.to_string())?;
+        let rows: Vec<serde_json::Value> = presets
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "category": p.category,
+                    "description": p.description,
+                })
+            })
+            .collect();
+        serde_json::to_string(&rows).map_err(|e| e.to_string())
+    }) {
+        Ok(json) => json_owned(json),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Apply a preset to a photo and return the new revision, or 0 on error.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_apply_preset(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    preset_id: *const c_char,
+) -> i64 {
+    match guard("latent_library_apply_preset", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        let preset = cstr_arg(preset_id)?;
+        lib.apply_preset(&id, &preset).map_err(|e| e.to_string())
+    }) {
+        Ok(rev) => rev,
+        Err(_) => 0,
+    }
+}
+
+/// Save the photo's current edits as a user preset.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_save_preset_from_photo(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    name: *const c_char,
+) -> i32 {
+    match guard("latent_library_save_preset_from_photo", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        let name = cstr_arg(name)?;
+        lib.save_preset_from_photo(&id, &name, false, false)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Import a `.latentpreset` file.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_import_preset(
+    handle: *mut c_void,
+    path: *const c_char,
+) -> i32 {
+    match guard("latent_library_import_preset", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let path = cstr_to_path(path)?;
+        lib.import_preset(&path).map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Delete a user preset.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_delete_preset(
+    handle: *mut c_void,
+    preset_id: *const c_char,
+) -> i32 {
+    match guard("latent_library_delete_preset", || {
+        let lib = as_library(handle)?.library_ref()?;
+        lib.delete_preset(&cstr_arg(preset_id)?)
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// List export recipes as JSON.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_recipes_json(handle: *mut c_void) -> *mut c_char {
+    match guard("latent_library_recipes_json", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let recipes = lib.list_recipes().map_err(|e| e.to_string())?;
+        let rows: Vec<serde_json::Value> = recipes
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.id,
+                    "name": r.name,
+                    "description": r.description,
+                })
+            })
+            .collect();
+        serde_json::to_string(&rows).map_err(|e| e.to_string())
+    }) {
+        Ok(json) => json_owned(json),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Export one photo with a recipe.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_export_recipe(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    dest: *const c_char,
+    recipe_id: *const c_char,
+    out: *mut LatentExportReport,
+) -> i32 {
+    match guard("latent_library_export_recipe", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        let dest = cstr_to_path(dest)?;
+        let recipe = cstr_arg(recipe_id)?;
+        let report = lib
+            .export_photo_with_recipe(&id, &dest, &recipe)
+            .map_err(|e| e.to_string())?;
+        if !out.is_null() {
+            let mut r = LatentExportReport {
+                bytes: report.bytes as i64,
+                width: report.width as i32,
+                height: report.height as i32,
+                format: [0; LATENT_TEXT_MAX],
+                embedded_profile: [0; LATENT_TEXT_MAX],
+            };
+            write_fixed(r.format.as_mut_ptr(), LATENT_TEXT_MAX, &report.format);
+            write_fixed(
+                r.embedded_profile.as_mut_ptr(),
+                LATENT_TEXT_MAX,
+                &report.embedded_profile,
+            );
+            unsafe { *out = r };
+        }
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Batch-export comma-separated photo ids with a recipe. Returns a JSON report.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_batch_export_json(
+    handle: *mut c_void,
+    photo_ids_csv: *const c_char,
+    dest_dir: *const c_char,
+    recipe_id: *const c_char,
+) -> *mut c_char {
+    match guard("latent_library_batch_export_json", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let csv = cstr_arg(photo_ids_csv)?;
+        let dest = cstr_to_path(dest_dir)?;
+        let recipe = lib
+            .resolve_recipe(&cstr_arg(recipe_id)?)
+            .map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        for part in csv.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            ids.push(PhotoId::parse(part).ok_or_else(|| format!("invalid photo id {part}"))?);
+        }
+        let report = lib
+            .batch_export(&ids, &dest, &recipe, 1)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&serde_json::json!({
+            "recipe_id": report.recipe_id,
+            "total": report.total,
+            "exported": report.exported,
+            "skipped": report.skipped,
+            "failed": report.failed,
+        }))
+        .map_err(|e| e.to_string())
+    }) {
+        Ok(json) => json_owned(json),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Bind a LUT file to a photo.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_lut(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    path: *const c_char,
+    intensity: f32,
+    color_space: *const c_char,
+) -> i32 {
+    match guard("latent_library_set_lut", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        let path = cstr_to_path(path)?;
+        let space = if color_space.is_null() {
+            "srgb".to_string()
+        } else {
+            cstr_arg(color_space)?
+        };
+        lib.set_photo_lut(&id, &path, intensity, &space)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Clear a photo's LUT.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_clear_lut(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+) -> i32 {
+    match guard("latent_library_clear_lut", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        lib.clear_photo_lut(&id).map_err(|e| e.to_string())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Current LUT assignment as JSON, or `null`.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_lut_json(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+) -> *mut c_char {
+    match guard("latent_library_lut_json", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        match lib.photo_lut(&id).map_err(|e| e.to_string())? {
+            Some(lut) => serde_json::to_string(&serde_json::json!({
+                "path": lut.path.display().to_string(),
+                "intensity": lut.intensity,
+                "color_space": lut.color_space,
+            }))
+            .map_err(|e| e.to_string()),
+            None => Ok("null".into()),
+        }
+    }) {
+        Ok(json) => json_owned(json),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Create a virtual copy; writes the new photo id hex into `out_id` (33 bytes).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_create_virtual_copy(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    out_id: *mut c_char,
+) -> i32 {
+    match guard("latent_library_create_virtual_copy", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        let copy = lib.create_virtual_copy(&id).map_err(|e| e.to_string())?;
+        write_fixed(out_id, 33, &copy.to_hex());
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Snapshots JSON for a photo.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_snapshots_json(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+) -> *mut c_char {
+    match guard("latent_library_snapshots_json", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        let snaps = lib.snapshot_records(&id).map_err(|e| e.to_string())?;
+        Ok(latent_app::workflow::snapshots_json(&snaps))
+    }) {
+        Ok(json) => json_owned(json),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Save a named snapshot.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_save_snapshot(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    name: *const c_char,
+) -> i32 {
+    match guard("latent_library_save_snapshot", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        lib.save_snapshot(&id, &cstr_arg(name)?)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }) {
+        Ok(()) => LATENT_OK,
+        Err(code) => code,
+    }
+}
+
+/// Restore a snapshot.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_restore_snapshot(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    snapshot_id: *const c_char,
+) -> i64 {
+    match guard("latent_library_restore_snapshot", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        lib.restore_snapshot(&id, &cstr_arg(snapshot_id)?)
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rev) => rev,
+        Err(_) => 0,
+    }
+}
+
+/// Current edit document JSON (for copy/paste).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_edit_json(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+) -> *mut c_char {
+    match guard("latent_library_edit_json", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        Ok(lib.edit(&id).map_err(|e| e.to_string())?.to_json())
+    }) {
+        Ok(json) => json_owned(json),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Paste an edit JSON document onto a photo (crop preserved).
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_paste_adjustments(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    params_json: *const c_char,
+) -> i64 {
+    match guard("latent_library_paste_adjustments", || {
+        let lib = as_library(handle)?.library_ref_mut()?;
+        let id = parse_id_arg(photo_id)?;
+        let params = latent_edit::EditParams::from_json(&cstr_arg(params_json)?)
+            .map_err(|e| e.to_string())?;
+        lib.paste_adjustments(&id, &params, false)
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rev) => rev,
+        Err(_) => 0,
+    }
+}
+
+/// Compare before/after; writes a side-by-side PNG and returns metrics JSON.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_compare_before_after_json(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    side_by_side_png: *const c_char,
+) -> *mut c_char {
+    match guard("latent_library_compare_before_after_json", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        let view = lib.compare_before_after(&id).map_err(|e| e.to_string())?;
+        if !side_by_side_png.is_null() {
+            let path = cstr_to_path(side_by_side_png)?;
+            view.write_side_by_side(&path).map_err(|e| e.to_string())?;
+        }
+        serde_json::to_string(&view.metrics).map_err(|e| e.to_string())
+    }) {
+        Ok(json) => json_owned(json),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Compare current render against a reference PNG.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_compare_reference_json(
+    handle: *mut c_void,
+    photo_id: *const c_char,
+    reference_png: *const c_char,
+    side_by_side_png: *const c_char,
+) -> *mut c_char {
+    match guard("latent_library_compare_reference_json", || {
+        let lib = as_library(handle)?.library_ref()?;
+        let id = parse_id_arg(photo_id)?;
+        let reference = cstr_to_path(reference_png)?;
+        let view = lib
+            .compare_to_reference_png(&id, &reference)
+            .map_err(|e| e.to_string())?;
+        if !side_by_side_png.is_null() {
+            let path = cstr_to_path(side_by_side_png)?;
+            view.write_side_by_side(&path).map_err(|e| e.to_string())?;
+        }
+        serde_json::to_string(&view.metrics).map_err(|e| e.to_string())
+    }) {
+        Ok(json) => json_owned(json),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4915,6 +5370,21 @@ mod tests {
             .into_owned();
         assert!(text.contains("ACEScg"), "{text}");
         unsafe { latent_render_free(r) };
+
+        // A viewer-sized interactive request must honour max_edge, the way Capture One
+        // and Lightroom size the Develop proxy to the display.
+        let mut preview = LatentRenderRequest::default();
+        preview.preview_quality = 1;
+        preview.max_edge = 8;
+        let preview_handle = unsafe { latent_library_render(h.handle, id.as_ptr(), &preview) };
+        assert!(!preview_handle.is_null(), "preview render failed: {}", h.err());
+        let (mut pw, mut ph) = (0i32, 0i32);
+        assert_eq!(
+            unsafe { latent_render_size(preview_handle, &mut pw, &mut ph) },
+            LATENT_OK
+        );
+        assert!(pw <= 8 && ph <= 8, "interactive preview was {pw}x{ph}");
+        unsafe { latent_render_free(preview_handle) };
 
         // Availability sweep.
         let mut avail = LatentAvailability::default();

@@ -25,4 +25,4 @@ mod shaders;
 mod tests;
 
 pub use context::{GpuContext, GpuError};
-pub use pipeline::{EditUniforms, GpuRenderer};
+pub use pipeline::{EditUniforms, GpuRenderer, RESIDENT_SCENE_PIXELS};

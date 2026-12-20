@@ -264,6 +264,8 @@ files.
   - `crates/latent-edit/src/lut.rs`: pure-Rust `.cube` (1D & 3D, R-fastest) and Autodesk/Lustre `.3dl` (3D, B-fastest with shaper header & bit-depth normalisation) parser with strict domain, colour-space (`srgb`, `ap1-display`, `ap1-scene`), finiteness, and row-count validation; tetrahedral 3D interpolation + linear 1D interpolation; `0..100%` intensity blending; clear line-numbered rejection of malformed files.
   - `crates/latent-edit/src/preset.rs` & `crates/latent-render/src/preset_io.rs`: `EditPreset` (`latent-preset/v1`) with selective field-level merging (preserves untouched exposure, WB, optics, and crop), 5 built-in presets (`clean-daylight`, `soft-portrait`, `vivid-landscape`, `monochrome-classic`, `matte-film`), and directory-backed `PresetLibrary` supporting create, save, import, export, and delete.
   - Wired LUT application into both CPU and Metal/wgpu GPU render paths (`render_with_camera_profile_and_lut`, verified ≤1 8-bit level GPU↔CPU parity) and added CLI commands `latent preset list|create|apply|export|import|delete`, `latent lut inspect <file>`, and `--lut / --lut-intensity / --lut-space / --preset` on `latent render`.
+  - Desktop: catalog schema v9 stores per-photo LUT bindings; C ABI 10 + Qt **Develop** menu applies, saves, and imports presets and binds/clears LUTs. Catalogued renders and JPEG/TIFF/recipe exports apply the bound LUT.
+  - iPhone: mobile C ABI 5 lists and applies the five built-in presets onto smart-preview edits. User LUT files stay a Mac/CLI workflow because the phone has no RAW/LUT catalog.
 
 ### P4-5 Export recipes and batch
 Spec §8. Output profile, bit depth, resize, sharpening, watermark, naming, metadata options,
@@ -273,6 +275,7 @@ batch queue and conflict policy.
   - `crates/latent-render/src/recipe.rs`: `ExportRecipe` (`latent-export-recipe/v1`) covering output colour profile (`srgb`, `display-p3`, `adobe-rgb`, `prophoto`), container & bit depth (`Jpeg { quality }`, `Tiff8`, `Tiff16`), resize (`None`, `LongEdge`, `ShortEdge`, `FitBox`, `ScalePercent` with optional upscale guard), luminance-only Gaussian output sharpening, deterministic bitmap text watermark (position, opacity, margin, scale, drop shadow), tokenised naming template (`{orig}`, `{recipe}`, `{camera}`, `{model}`, `{seq}`, `{seq:N}`), metadata policy, and conflict policy (`fail`, `skip`, `auto-suffix`, `overwrite`, always refusing RAW overwrite); 4 built-in recipes + directory-backed `RecipeLibrary` (`list`, `resolve`, `save`, `import`, `export`, `delete`).
   - `crates/latent-app/src/exporting.rs`: `Library::export_file_with_recipe` and `Library::batch_export` queue runner returning per-item `BatchExportOutcome` (`Exported`, `SkippedConflict`, `Failed`) with atomic temp-file publish and post-processed dimensions embedded in EXIF/XMP metadata.
   - `crates/latent-cli/src/main.rs`: `latent recipe list|show|export|import|delete` and `latent batch-export <recipe> --dest <dir> [--all | <id|file> ...] [--conflict ...] [--max-edge ...] [--watermark ...] [--seq-start ...]`.
+  - Desktop: Qt **Export → Export with Recipe** and **Batch Export Selected** call the same `Library` recipe runner through C ABI 10.
 
 ### P4-6 Reference comparison tooling
 Spec §12. Controlled reference renders, numeric tolerances derived from measured baselines, and
@@ -281,6 +284,7 @@ a side-by-side comparison tool.
 - **Done:**
   - `crates/latent-render/src/compare.rs`: full numeric image comparison (`compare_images` -> `ImageMetrics`: max/mean overall & per-channel error, RMSE, PSNR, luminance SSIM on 8×8 windows, outlier percentages >1/>2/>4 levels, and CIE76 ΔE mean/p99/max); `ComparisonTolerance` with `strict_parity()` and `from_measured_baseline(metrics, headroom)` to derive numeric tolerances directly from measured baselines; `ReferenceBaseline` (`latent-reference-baseline/v1`) JSON manifests with BLAKE3 pixel hashing and regression verification; visual output generators (`render_side_by_side`, `render_diff_heatmap`, `render_triptych`) and PNG RGB8 I/O helpers.
   - `crates/latent-cli/src/main.rs`: `latent compare <ref> <cand>` (accepting PNGs or RAWs directly, emitting `--side-by-side`, `--diff`, `--triptych`, `--json`, and enforcing `--max-diff`/`--min-psnr`/`--min-ssim`/`--max-de` with non-zero exit on failure) and `latent baseline create|verify` for controlled reference-render regression checking.
+  - Desktop: Qt **Develop → Compare Before/After** and **Compare to Reference PNG** write a side-by-side PNG and show max/mean error, RMSE, PSNR, SSIM, and ΔE76.
 
 ---
 
@@ -289,6 +293,11 @@ a side-by-side comparison tool.
 Layers and masks, healing/clone/retouch, blend-mode groundwork, virtual copies, snapshots,
 tethered capture, workspaces, plugin architecture; then local AI denoise and masking with
 verified weights, licences and offline inference (spec §9). All post-0.1.
+
+### P5-1 Virtual copies, snapshots, copy/paste — desktop done
+- **Done:** Schema v9 stores virtual copies as extra `photos` rows sharing `file_path` with a distinct `copy_index`. Copies keep independent ratings, keywords, edits, and LUTs. Named snapshots persist edit documents plus LUT bindings. Copy/paste pastes adjustments while preserving the destination crop.
+- Qt **Edit** menu: Copy/Paste Adjustments, Create Virtual Copy, Save/Restore Snapshot. iPhone editor can copy and paste adjustments (crop preserved) and apply built-in presets.
+- **Remaining:** CLI commands for copies/snapshots; phone virtual copies (Mac catalog remains the owner of originals).
 
 ## P6 — expanded platforms and connectivity
 

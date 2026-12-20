@@ -40,6 +40,7 @@ pub mod profile_io;
 pub mod recipe;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use latent_color::display::{DisplayOutput, DisplayProfile};
@@ -194,6 +195,9 @@ pub struct RenderReport {
     pub scene_linear_range: (f32, f32),
     /// Per-stage timings.
     pub timings: Timings,
+    /// True when this render reused a cached scene-linear working image and did not
+    /// decode the original again.
+    pub working_reused: bool,
 }
 
 impl RenderReport {
@@ -210,6 +214,7 @@ impl RenderReport {
              EXIF: ISO {iso} | {shutter}s | f/{ap} | {fl}mm\n\
              provenance: {prov}\n\
              {decode}\n\
+             {reuse}\
              backend: {backend:?}\n\
              working space: {ws} ({wsv})\n\
              scene-linear range before tone map: [{lo:.6}, {hi:.6}]\n\
@@ -233,6 +238,11 @@ impl RenderReport {
             fl = self.metadata.focal_length_mm,
             prov = self.provenance.label(),
             decode = self.decode.summary(),
+            reuse = if self.working_reused {
+                "working image: reused cached scene-linear decode; the original was not decoded again\n"
+            } else {
+                ""
+            },
             ws = self.working_space,
             wsv = self.working_space_version,
             lo = self.scene_linear_range.0,
@@ -398,6 +408,14 @@ pub struct WorkingImage {
     pub file_info: RawFileInfo,
     /// Timings for the decode and working-space stages.
     pub timings: Timings,
+    /// Identity of this decoded buffer. The GPU keeps a matching scene uploaded so a
+    /// slider tick does not re-send the same pixels.
+    pub cache_id: u64,
+}
+
+fn next_working_cache_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl WorkingImage {
@@ -410,6 +428,26 @@ impl WorkingImage {
             .cam_mul
             .as_ref()
             .and_then(|m| latent_edit::wb::as_shot_kelvin(m, &self.file_info.cam_xyz))
+    }
+
+    /// Box-filter the scene-linear buffer so the longest edge is at most `max_edge`.
+    ///
+    /// Metadata and the original decode report are preserved. The output size after a
+    /// later render is the honest record of the reduced preview resolution.
+    pub fn downscale_to_max_edge(&self, max_edge: u32) -> Result<WorkingImage> {
+        Ok(WorkingImage {
+            image: self.image.downscale_to_max_edge(max_edge)?,
+            decode_report: self.decode_report,
+            metadata: self.metadata.clone(),
+            file_info: self.file_info.clone(),
+            timings: self.timings,
+            cache_id: next_working_cache_id(),
+        })
+    }
+
+    /// Bytes retained by the scene-linear buffer.
+    pub fn byte_len(&self) -> u64 {
+        self.image.data().len() as u64 * 4
     }
 }
 
@@ -499,6 +537,7 @@ pub fn decode_to_working_space_with_profile(
         metadata,
         file_info,
         timings,
+        cache_id: next_working_cache_id(),
     })
 }
 
@@ -620,7 +659,7 @@ pub fn render(
     options: &RenderOptions,
 ) -> Result<RenderResult> {
     let working = decode_to_working_space(path, &options.decode)?;
-    render_working(working, display, options, path)
+    render_working(&working, display, options, path)
 }
 
 /// Decode a file with an explicit camera profile (`.icc`/`.icm` or calibrated `.json`)
@@ -632,7 +671,7 @@ pub fn render_with_camera_profile(
     camera_profile: Option<&CameraProfileFile>,
 ) -> Result<RenderResult> {
     let working = decode_to_working_space_with_profile(path, &options.decode, camera_profile)?;
-    render_working(working, display, options, path)
+    render_working(&working, display, options, path)
 }
 
 /// Decode a file with an optional camera profile and/or creative LUT (`.cube` or `.3dl`)
@@ -645,13 +684,13 @@ pub fn render_with_camera_profile_and_lut(
     lut: Option<(&latent_edit::Lut, f32)>,
 ) -> Result<RenderResult> {
     let working = decode_to_working_space_with_profile(path, &options.decode, camera_profile)?;
-    render_working_with_lut(working, display, options, path, lut)
+    render_working_with_lut(&working, display, options, path, lut)
 }
 
 /// Render an already-decoded working-space image. Use this to re-render without decoding
 /// again.
 pub fn render_working(
-    working: WorkingImage,
+    working: &WorkingImage,
     display: &DisplayProfile,
     options: &RenderOptions,
     path: &Path,
@@ -662,7 +701,7 @@ pub fn render_working(
 /// Render an already-decoded working-space image with an optional `.cube`/`.3dl` LUT and
 /// intensity (`0.0..=1.0`).
 pub fn render_working_with_lut(
-    working: WorkingImage,
+    working: &WorkingImage,
     display: &DisplayProfile,
     options: &RenderOptions,
     path: &Path,
@@ -692,6 +731,7 @@ pub fn render_working_with_lut(
             options.intent,
             options.precision,
             lut,
+            working.cache_id,
         )?,
         RenderMode::Cpu => render_scene_on_with_lut(
             &working.image,
@@ -702,6 +742,7 @@ pub fn render_working_with_lut(
             options.precision,
             None,
             lut,
+            0,
         )?,
     };
     
@@ -715,7 +756,7 @@ pub fn render_working_with_lut(
     let report = RenderReport {
         backend: options.mode,
         path: path.to_path_buf(),
-        metadata: working.metadata,
+        metadata: working.metadata.clone(),
         decode: working.decode_report,
         edits: params,
         provenance: PreviewKind::LatentRender,
@@ -733,6 +774,7 @@ pub fn render_working_with_lut(
         height: output.image.height(),
         scene_linear_range: scene_range,
         timings,
+        working_reused: false,
     };
 
     Ok(RenderResult {
@@ -769,7 +811,27 @@ fn render_scene_on(
     precision: DisplayPrecision,
     gpu: Option<&latent_gpu::GpuRenderer>,
 ) -> Result<DisplayOutput> {
-    render_scene_on_with_lut(image, display, params, exposure_mode, intent, precision, gpu, None)
+    render_scene_on_with_lut(image, display, params, exposure_mode, intent, precision, gpu, None, 0)
+}
+
+fn develop_gpu_scene(
+    renderer: &latent_gpu::GpuRenderer,
+    scene: &[f32],
+    edits: &latent_gpu::EditUniforms,
+    scene_id: u64,
+) -> Result<Vec<f32>> {
+    let mut disp = vec![0.0; scene.len()];
+    if scene.len() / 3 <= latent_gpu::RESIDENT_SCENE_PIXELS {
+        renderer
+            .process_resident_scene(scene, &mut disp, edits, scene_id)
+            .map_err(Error::gpu)?;
+    } else {
+        disp.copy_from_slice(scene);
+        renderer
+            .process_band_edited(&mut disp, edits)
+            .map_err(Error::gpu)?;
+    }
+    Ok(disp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -782,6 +844,7 @@ fn render_scene_on_with_lut(
     precision: DisplayPrecision,
     gpu: Option<&latent_gpu::GpuRenderer>,
     lut: Option<(&latent_edit::Lut, f32)>,
+    scene_id: u64,
 ) -> Result<DisplayOutput> {
     let params = params.sanitised();
     let (exposure_stats, reference_white) =
@@ -874,9 +937,12 @@ fn render_scene_on_with_lut(
                 gp.hsl,
                 gp.curve_lut,
             );
-            renderer
-                .process_band_edited(&mut disp, &edits)
-                .map_err(Error::gpu)?;
+            let resident_id = if std::ptr::eq(scene.as_ptr(), image.data().as_ptr()) {
+                scene_id
+            } else {
+                0
+            };
+            disp = develop_gpu_scene(renderer, scene, &edits, resident_id)?;
             DisplayTransform::clamp_display(&mut disp, &mut stats);
         } else {
             let mut scratch = Vec::with_capacity(out_w as usize * 3);
@@ -915,17 +981,37 @@ fn render_scene_on_with_lut(
             gp.hsl,
             gp.curve_lut,
         );
-        latent_color::display::try_render_bands_with(
-            scene, out_w, out_h, display, intent, precision, &mut out,
-            |band| {
-                renderer
-                    .process_band_edited(band, &edits)
-                    .map_err(Error::gpu)?;
-                let mut stats = ToneStats::default();
-                DisplayTransform::clamp_display(band, &mut stats);
-                Ok(stats)
-            },
-        )?
+        let resident_id = if std::ptr::eq(scene.as_ptr(), image.data().as_ptr()) {
+            scene_id
+        } else {
+            0
+        };
+        let pixel_count = out_w as usize * out_h as usize;
+        if pixel_count <= latent_gpu::RESIDENT_SCENE_PIXELS {
+            // Viewer-sized proxies fit in one dispatch. Keep that scene on the GPU and
+            // only send the new edit uniforms, which is how Capture One and Lightroom
+            // keep a slider attached to the picture.
+            let mut disp = develop_gpu_scene(renderer, scene, &edits, resident_id)?;
+            let mut stats = ToneStats::default();
+            DisplayTransform::clamp_display(&mut disp, &mut stats);
+            latent_color::display::render_bands_with(
+                &disp, out_w, out_h, display, intent, precision, &mut out,
+                |_row| ToneStats::default(),
+            )?;
+            stats
+        } else {
+            latent_color::display::try_render_bands_with(
+                scene, out_w, out_h, display, intent, precision, &mut out,
+                |band| {
+                    renderer
+                        .process_band_edited(band, &edits)
+                        .map_err(Error::gpu)?;
+                    let mut stats = ToneStats::default();
+                    DisplayTransform::clamp_display(band, &mut stats);
+                    Ok(stats)
+                },
+            )?
+        }
     } else {
         let mut scratch = Vec::with_capacity(out_w as usize * 3);
         latent_color::display::render_bands_with(
@@ -955,22 +1041,18 @@ fn try_gpu_render_with_lut(
     intent: RenderIntent,
     precision: DisplayPrecision,
     lut: Option<(&latent_edit::Lut, f32)>,
+    scene_id: u64,
 ) -> Result<DisplayOutput> {
-    use crate::gpu::GpuRenderContext;
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| Error::Gpu(format!("failed to create tokio runtime: {}", e)))?;
-
-    rt.block_on(async {
-        let mut gpu_ctx = GpuRenderContext::new();
-        gpu_ctx
-            .render_scene_with_edits_and_lut(
-                image, display, params, exposure_mode, intent, precision, lut,
-            )
-            .await
-    })
+    crate::gpu::render_with_shared_gpu(
+        image,
+        display,
+        params,
+        exposure_mode,
+        intent,
+        precision,
+        lut,
+        scene_id,
+    )
 }
 
 /// An extracted embedded camera preview, with its provenance attached.

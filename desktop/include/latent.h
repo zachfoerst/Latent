@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* ABI version. Must match LATENT_ABI_VERSION checked by the shell at startup. */
-#define LATENT_ABI_VERSION 9
+#define LATENT_ABI_VERSION 11
 
 /* Status codes. */
 #define LATENT_OK 0
@@ -316,6 +316,8 @@ typedef struct LatentRenderRequest {
     int32_t precision;
     /* Edit state to apply instead of the stored one; NULL means "use what is stored". */
     const LatentEditState *edits_override;
+    /* Longest edge of an interactive preview. 0 keeps the default viewer proxy. */
+    int32_t max_edge;
 } LatentRenderRequest;
 
 typedef struct LatentExportReport {
@@ -616,6 +618,32 @@ void latent_sync_conflict_list_free(void *list);
 int32_t latent_sync_asset_list_count(void *list);
 int32_t latent_sync_asset_list_at(void *list, int32_t index, LatentSyncAsset *out);
 void latent_sync_asset_list_free(void *list);
+
+/* ---- P4/P5 workflow: presets, LUTs, recipes, copies, snapshots, compare ---- */
+char *latent_library_presets_json(void *handle);
+int64_t latent_library_apply_preset(void *handle, const char *photo_id, const char *preset_id);
+int32_t latent_library_save_preset_from_photo(void *handle, const char *photo_id, const char *name);
+int32_t latent_library_import_preset(void *handle, const char *path);
+int32_t latent_library_delete_preset(void *handle, const char *preset_id);
+char *latent_library_recipes_json(void *handle);
+int32_t latent_library_export_recipe(void *handle, const char *photo_id, const char *dest,
+                                     const char *recipe_id, LatentExportReport *out);
+char *latent_library_batch_export_json(void *handle, const char *photo_ids_csv, const char *dest_dir,
+                                       const char *recipe_id);
+int32_t latent_library_set_lut(void *handle, const char *photo_id, const char *path, float intensity,
+                               const char *color_space);
+int32_t latent_library_clear_lut(void *handle, const char *photo_id);
+char *latent_library_lut_json(void *handle, const char *photo_id);
+int32_t latent_library_create_virtual_copy(void *handle, const char *photo_id, char *out_id);
+char *latent_library_snapshots_json(void *handle, const char *photo_id);
+int32_t latent_library_save_snapshot(void *handle, const char *photo_id, const char *name);
+int64_t latent_library_restore_snapshot(void *handle, const char *photo_id, const char *snapshot_id);
+char *latent_library_edit_json(void *handle, const char *photo_id);
+int64_t latent_library_paste_adjustments(void *handle, const char *photo_id, const char *params_json);
+char *latent_library_compare_before_after_json(void *handle, const char *photo_id,
+                                               const char *side_by_side_png);
+char *latent_library_compare_reference_json(void *handle, const char *photo_id,
+                                            const char *reference_png, const char *side_by_side_png);
 
 #ifdef __cplusplus
 } /* extern "C" */
