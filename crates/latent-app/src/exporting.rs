@@ -152,7 +152,7 @@ impl Library {
             precision: DisplayPrecision::High,
             ..Default::default()
         };
-        let result = latent_render::render_working(working, &display, &options, source)?;
+        let result = latent_render::render_working(&working, &display, &options, source)?;
 
         let payloads = if metadata_options.is_strip_all() {
             None

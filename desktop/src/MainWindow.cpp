@@ -4,6 +4,7 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QDateTime>
 #include <QDialog>
@@ -29,6 +30,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QScreen>
 #include <QShowEvent>
@@ -54,11 +56,34 @@
 namespace latent {
 
 namespace {
-// A slider drag emits a change per tick; rendering per tick would queue dozens of 44 MP
-// decodes. Coalesce them: the last change within this window is the one that renders.
-constexpr int kPreviewDebounceMs = 70;
+// A slider drag emits several changes per frame. This only gathers those up: the timer is
+// not restarted by later changes, so the picture keeps following the hand. Renders cannot
+// pile up behind it, because requestRender() keeps just the newest one waiting.
+constexpr int kPreviewIntervalMs = 15;
+// How long a preview has to stand before the full-resolution render starts. Stepping
+// quickly through photos or values should not wait for full renders nobody will see.
+constexpr int kRefineDelayMs = 200;
+constexpr int kSearchDelayMs = 150;
 constexpr int kDisplayChangeDebounceMs = 50;
 constexpr int kExportJpegQuality = 90;
+
+/// Shown while a long job runs. It has no cancel, so it cannot be dismissed early.
+class BusyDialog : public QDialog {
+public:
+    BusyDialog(const QString &text, QWidget *parent) : QDialog(parent) {
+        setWindowTitle(text);
+        auto *layout = new QVBoxLayout(this);
+        layout->addWidget(new QLabel(text, this));
+        auto *bar = new QProgressBar(this);
+        bar->setRange(0, 0);
+        bar->setMinimumWidth(320);
+        layout->addWidget(bar);
+    }
+    void reject() override {}
+
+protected:
+    void closeEvent(QCloseEvent *event) override { event->ignore(); }
+};
 }  // namespace
 
 MainWindow::MainWindow(const QString &catalogPath, const QString &assetDir,
@@ -95,6 +120,7 @@ MainWindow::MainWindow(const QString &catalogPath, const QString &assetDir,
         }
     });
     syncTimer->start(750);
+    resetBackgroundCores();
     reloadGrid();
 
     // Run an automatic consistent backup if enabled and due under the catalog's policy.
@@ -185,6 +211,21 @@ void MainWindow::refreshDisplayProfile(bool forceRerender) {
     setStatus(QStringLiteral("Display profile updated: %1").arg(activeDisplaySummary()));
 }
 
+void MainWindow::cullingChanged(int row, const std::function<void(PhotoEntry &)> &change) {
+    // A reload is only needed when the new value can move the photo or filter it out.
+    const int sort = m_sortCombo->currentData().toInt();
+    const bool affectsList =
+        m_collections->currentData().toLongLong() > 0 || m_ratingFilter->currentData().toInt() > 0 ||
+        m_labelFilter->currentData().toInt() != 0 || m_hideRejectedCheck->isChecked() ||
+        sort == LATENT_SORT_RATING_DESC || sort == LATENT_SORT_RATING_ASC ||
+        sort == LATENT_SORT_COLOR_LABEL;
+    if (affectsList) {
+        reloadGrid();
+    } else {
+        m_model->updateEntry(row, change);
+    }
+}
+
 void MainWindow::keyPressEvent(QKeyEvent *event) {
     // Get the currently selected photo
     const QModelIndexList selected = m_grid->selectionModel()->selectedIndexes();
@@ -193,7 +234,8 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
         return;
     }
     
-    const PhotoEntry *entry = m_model->entryAt(selected.first().row());
+    const int row = selected.first().row();
+    const PhotoEntry *entry = m_model->entryAt(row);
     if (!entry) {
         QMainWindow::keyPressEvent(event);
         return;
@@ -216,7 +258,7 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
         if (!m_core.setColorLabel(photoId, blue, &error)) {
             setStatus(QStringLiteral("Failed to set label: %1").arg(error));
         } else {
-            reloadGrid();
+            cullingChanged(row, [](PhotoEntry &e) { e.colorLabel = blue; });
         }
     }
     else if (!shift && event->key() >= Qt::Key_0 && event->key() <= Qt::Key_5) {
@@ -224,7 +266,7 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
         if (!m_core.setRating(photoId, rating, &error)) {
             setStatus(QStringLiteral("Failed to set rating: %1").arg(error));
         } else {
-            reloadGrid();
+            cullingChanged(row, [rating](PhotoEntry &e) { e.rating = rating; });
         }
     }
     else if (event->key() >= Qt::Key_6 && event->key() <= Qt::Key_9) {
@@ -232,7 +274,7 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
         if (!m_core.setColorLabel(photoId, label, &error)) {
             setStatus(QStringLiteral("Failed to set label: %1").arg(error));
         } else {
-            reloadGrid();
+            cullingChanged(row, [label](PhotoEntry &e) { e.colorLabel = label; });
         }
     }
     // Pick/reject shortcuts
@@ -242,7 +284,7 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
         if (!m_core.setPickFlag(photoId, newFlag, &error)) {
             setStatus(QStringLiteral("Failed to set pick flag: %1").arg(error));
         } else {
-            reloadGrid();
+            cullingChanged(row, [newFlag](PhotoEntry &e) { e.pickFlag = newFlag; });
         }
     }
     else if (event->key() == Qt::Key_X) {
@@ -251,7 +293,7 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
         if (!m_core.setPickFlag(photoId, newFlag, &error)) {
             setStatus(QStringLiteral("Failed to set reject flag: %1").arg(error));
         } else {
-            reloadGrid();
+            cullingChanged(row, [newFlag](PhotoEntry &e) { e.pickFlag = newFlag; });
         }
     }
     else if (event->key() == Qt::Key_U) {
@@ -259,7 +301,7 @@ void MainWindow::keyPressEvent(QKeyEvent *event) {
         if (!m_core.setPickFlag(photoId, 0, &error)) {
             setStatus(QStringLiteral("Failed to clear flag: %1").arg(error));
         } else {
-            reloadGrid();
+            cullingChanged(row, [](PhotoEntry &e) { e.pickFlag = 0; });
         }
     }
     else {
@@ -441,16 +483,26 @@ void MainWindow::buildUi() {
 
     m_previewDebounce = new QTimer(this);
     m_previewDebounce->setSingleShot(true);
-    m_previewDebounce->setInterval(kPreviewDebounceMs);
+    m_previewDebounce->setInterval(kPreviewIntervalMs);
     connect(m_previewDebounce, &QTimer::timeout, this, &MainWindow::onPreviewDebounce);
+
+    m_refineTimer = new QTimer(this);
+    m_refineTimer->setSingleShot(true);
+    m_refineTimer->setInterval(kRefineDelayMs);
+    connect(m_refineTimer, &QTimer::timeout, this, [this] {
+        RenderJob full = m_lastJob;
+        full.preview = false;
+        full.refine = false;
+        requestRender(full);
+    });
 
     m_statusLabel = new QLabel(this);
     m_zoomLabel = new QLabel(QStringLiteral("—"), this);
     statusBar()->addWidget(m_statusLabel, 1);
     statusBar()->addPermanentWidget(m_zoomLabel);
 
-    m_watcher = new QFutureWatcher<RenderedImage>(this);
-    connect(m_watcher, &QFutureWatcher<RenderedImage>::finished, this,
+    m_watcher = new QFutureWatcher<RenderOutcome>(this);
+    connect(m_watcher, &QFutureWatcher<RenderOutcome>::finished, this,
             &MainWindow::onRenderFinished);
     connect(m_grid->selectionModel(), &QItemSelectionModel::selectionChanged, this,
             [this](const QItemSelection &, const QItemSelection &) { onSelectionChanged(); });
@@ -481,7 +533,11 @@ void MainWindow::buildUi() {
     connect(m_ratingFilter, &QComboBox::currentIndexChanged, this, &MainWindow::reloadGrid);
     connect(m_labelFilter, &QComboBox::currentIndexChanged, this, &MainWindow::reloadGrid);
     connect(m_hideRejectedCheck, &QCheckBox::toggled, this, &MainWindow::reloadGrid);
-    connect(m_searchField, &QLineEdit::textChanged, this, &MainWindow::reloadGrid);
+    auto *searchDelay = new QTimer(this);
+    searchDelay->setSingleShot(true);
+    searchDelay->setInterval(kSearchDelayMs);
+    connect(searchDelay, &QTimer::timeout, this, &MainWindow::reloadGrid);
+    connect(m_searchField, &QLineEdit::textChanged, searchDelay, qOverload<>(&QTimer::start));
     connect(m_folderList, &QListWidget::currentRowChanged, this, &MainWindow::onSessionFolderChanged);
 
     updateSessionSidebar();
@@ -671,7 +727,7 @@ void MainWindow::reloadGrid() {
 
     if (count == 0) {
         m_activePhotoId.clear();
-        m_previewDebounce->stop();
+        stopRendering();
         m_view->showMessage(tr("No photos to show. Check the active collection or filters, "
                                "or use File → Import Folder… to add RAW files."));
         m_report->setPlainText(
@@ -697,6 +753,10 @@ void MainWindow::reloadGrid() {
         m_grid->setCurrentIndex(restore);
         m_grid->selectionModel()->select(restore, QItemSelectionModel::ClearAndSelect);
         m_grid->scrollTo(restore);
+        if (m_activePhotoId != keepPhotoId) {
+            // The library was reopened, so the panels and the view still need this photo.
+            onSelectionChanged();
+        }
         return;
     }
 
@@ -724,6 +784,9 @@ bool MainWindow::reopenWithCore(Core &&core, const QString &catalogPath, const Q
         m_folderList->setCurrentRow(0);
     }
     applyThreadPoolFromPrefs();
+    m_activePhotoId.clear();
+    stopRendering();
+    resetBackgroundCores();
     updateSessionSidebar();
     reloadGrid();
     return true;
@@ -861,13 +924,15 @@ void MainWindow::importFolder(bool allowDuplicates) {
         return;
     }
 
-    QApplication::setOverrideCursor(Qt::BusyCursor);
     ImportResult result;
     QString error;
-    const bool ok = m_core.isSession()
-                        ? m_core.importIntoCapture(dir, cfg.verifyDecode, &result, &error)
-                        : m_core.importFolder(dir, cfg, &result, &error);
-    QApplication::restoreOverrideCursor();
+    const bool ok = runWithProgress(
+        tr("Importing photos…"),
+        [&](Core &core) {
+            return core.isSession() ? core.importIntoCapture(dir, cfg.verifyDecode, &result, &error)
+                                    : core.importFolder(dir, cfg, &result, &error);
+        },
+        &error);
 
     if (!ok) {
         QMessageBox::warning(this, QStringLiteral("Import failed"), error);
@@ -1146,10 +1211,11 @@ void MainWindow::onBackups() {
             return;
         }
 
-        // Wait for any in-flight background render worker before closing the live DB.
-        if (m_watcher->isRunning()) {
-            m_watcher->waitForFinished();
-        }
+        // No handle may stay open on the files being swapped, including the ones kept by
+        // the render worker and the grid. Closing waits for whatever they are doing.
+        stopRendering();
+        m_renderCore->close();
+        m_model->closeSource();
         m_core.close();
 
         QApplication::setOverrideCursor(Qt::BusyCursor);
@@ -1162,6 +1228,7 @@ void MainWindow::onBackups() {
         const bool reopened =
             Core::open(m_catalogPath, m_assetPath, m_displayInfo.iccBytes, &m_core, &openErr);
         QApplication::restoreOverrideCursor();
+        resetBackgroundCores();
 
         if (!reopened) {
             showFatal(QStringLiteral("Could not reopen catalog after restore"), openErr);
@@ -1229,8 +1296,9 @@ void MainWindow::onSelectionChanged() {
     if (nextPhotoId == m_activePhotoId && !m_activePhotoId.isEmpty()) {
         return;
     }
-    m_previewDebounce->stop();
+    stopRendering();
     m_activePhotoId = nextPhotoId;
+    showTileWhileRendering(index);
     m_panel->setAsShotKelvin(m_core.asShotKelvin(m_activePhotoId));
     const QString provenance = index.data(ProvenanceRole).toString();
     m_report->setPlainText(QStringLiteral("Grid tile provenance: %1\n\n%2")
@@ -1372,69 +1440,113 @@ void MainWindow::refreshEditPosition() {
     }
 }
 
+void MainWindow::showTileWhileRendering(const QModelIndex &index) {
+    const PhotoEntry *entry = m_model->entryAt(index.row());
+    RenderedImage tile;
+    if (entry == nullptr || !m_model->loadedTile(entry->id, &tile.image, &tile.provenance)) {
+        // Never leave the previous photo up under the new selection.
+        m_view->showMessage(QString());
+        return;
+    }
+    const double scale = double(qMax(entry->width, entry->height)) /
+                         qMax(1, qMax(tile.image.width(), tile.image.height()));
+    m_view->setImage(tile, tile.image.size() * qMax(1.0, scale), entry->id);
+}
+
+void MainWindow::resetBackgroundCores() {
+    // A job still running keeps the old handle alive until it returns.
+    m_renderCore = std::make_shared<BackgroundCore>();
+    m_model->setSource({m_catalogPath, m_assetPath, m_displayInfo.iccBytes});
+}
+
+void MainWindow::stopRendering() {
+    m_previewDebounce->stop();
+    m_refineTimer->stop();
+    m_pendingJob.reset();
+}
+
 void MainWindow::renderSelected(bool previewQuality, bool useOverride) {
-    if (!m_core.isValid()) {
-        return;
-    }
-    const QModelIndexList selected = m_grid->selectionModel()->selectedIndexes();
-    if (selected.isEmpty()) {
-        return;
-    }
-    const QModelIndex index = selected.first();
-    m_activePhotoId = index.data(PhotoIdRole).toString();
-    if (m_activePhotoId.isEmpty()) {
+    if (!m_core.isValid() || m_activePhotoId.isEmpty()) {
         return;
     }
     m_useOverride = useOverride;
+    RenderJob job;
+    job.photoId = m_activePhotoId;
+    job.refine = !previewQuality;
+    if (useOverride) {
+        job.edits = m_overrideEdit;
+    }
+    requestRender(job);
+}
+
+void MainWindow::requestRender(const RenderJob &job) {
+    m_refineTimer->stop();
     m_view->setBusy(true);
+    if (m_watcher->isRunning()) {
+        // One render at a time, and only the newest request waits for it.
+        m_pendingJob = job;
+        return;
+    }
+    m_pendingJob.reset();
+    m_lastJob = job;
 
-    // The worker opens its own Core: the library handle owns a SQLite connection and an
-    // lcms transform, neither of which may be used from two threads at once. The override
-    // state is captured by value so the pointer handed to the C ABI stays valid for the
-    // whole render.
-    const QString catalog = m_catalogPath;
-    const QString assets = m_assetPath;
-    const QByteArray icc = m_displayInfo.iccBytes;
+    const CoreTarget target{m_catalogPath, m_assetPath, m_displayInfo.iccBytes};
     const QString displaySource = m_displayInfo.sourceNote;
-    const LatentRenderRequest base = Core::defaultRequest(previewQuality);
-    const QString photoId = m_activePhotoId;
-    const LatentEditState overrideEdit = m_overrideEdit;
-    const bool applyOverride = useOverride;
-
-    m_watcher->setFuture(QtConcurrent::run(
-        [catalog, assets, icc, displaySource, photoId, base, overrideEdit, applyOverride]() {
-            RenderedImage out;
-            Core worker;
-            QString error;
-            if (!Core::open(catalog, assets, icc, &worker, &error)) {
-                out.provenance = QStringLiteral("render failed");
-                out.report =
-                    QStringLiteral("Could not open a worker catalog handle: %1").arg(error);
-                return out;
-            }
-            LatentRenderRequest request = base;
-            if (applyOverride) {
-                request.edits_override = &overrideEdit;
-            }
-            QElapsedTimer timer;
-            timer.start();
-            if (!worker.render(photoId, request, &out, &error)) {
-                out.provenance = QStringLiteral("render failed");
-                out.report = QStringLiteral("Render failed: %1").arg(error);
-                return out;
-            }
-            out.report = QStringLiteral("Shell-side wall clock for this render: %1 ms\n"
-                                        "Active monitor: %2\n\n%3")
-                             .arg(timer.elapsed())
-                             .arg(displaySource, out.report);
+    m_watcher->setFuture(QtConcurrent::run([job, target, displaySource, worker = m_renderCore] {
+        RenderOutcome out;
+        out.job = job;
+        LatentRenderRequest request = Core::defaultRequest(job.preview);
+        if (job.edits) {
+            request.edits_override = &*job.edits;
+        }
+        QElapsedTimer timer;
+        timer.start();
+        QString error;
+        bool rendered = false;
+        const bool opened = worker->run(target, &error, [&](Core &core) {
+            rendered = core.render(job.photoId, request, &out.image, &error);
+        });
+        if (!opened || !rendered) {
+            out.image = RenderedImage();
+            out.image.provenance = QStringLiteral("render failed");
+            out.image.report = QStringLiteral("Render failed: %1").arg(error);
             return out;
-        }));
+        }
+        out.image.reduced = buildReducedCopies(out.image.image);
+        if (job.preview) {
+            out.image.provenance += QStringLiteral(" · half-resolution preview");
+        }
+        out.image.report = QStringLiteral("Shell-side wall clock for this render: %1 ms\n"
+                                          "Active monitor: %2\n\n%3")
+                               .arg(timer.elapsed())
+                               .arg(displaySource, out.image.report);
+        return out;
+    }));
 }
 
 void MainWindow::onRenderFinished() {
-    m_view->setBusy(false);
-    if (m_activePhotoId.isEmpty() || m_watcher->future().isCanceled()) return;
-    const RenderedImage result = m_watcher->result();
+    const RenderOutcome outcome = m_watcher->result();
+    const RenderJob &job = outcome.job;
+    const RenderedImage &result = outcome.image;
+
+    // Start the waiting job before painting this one, so the two overlap.
+    const bool superseded = m_pendingJob.has_value();
+    if (superseded) {
+        const RenderJob next = *m_pendingJob;
+        requestRender(next);
+    }
+    if (job.photoId != m_activePhotoId) {
+        if (!superseded) {
+            m_view->setBusy(false);
+        }
+        return;
+    }
+    const bool refining = job.refine && !superseded && !result.image.isNull();
+    if (refining) {
+        m_refineTimer->start();
+    } else if (!superseded) {
+        m_view->setBusy(false);
+    }
 
     if (result.image.isNull()) {
         m_view->showMessage(result.report.isEmpty() ? QStringLiteral("Render produced no image")
@@ -1444,17 +1556,44 @@ void MainWindow::onRenderFinished() {
         return;
     }
 
-    m_view->setImage(result.image, result.provenance, result.report);
+    m_view->setImage(result, result.image.size() * (job.preview ? 2 : 1), job.photoId);
     m_report->setPlainText(result.report);
-    setStatus(QStringLiteral("%1 · %2×%3 · %4%5 · display: %6")
+    setStatus(QStringLiteral("%1 · %2×%3 · %4%5%6 · display: %7")
                   .arg(m_activePhotoId.left(12))
                   .arg(result.image.width())
                   .arg(result.image.height())
                   .arg(result.isLatentPipeline ? QStringLiteral("Latent pipeline render")
                                                : QStringLiteral("NOT a Latent render"))
-                  .arg(m_useOverride ? QStringLiteral(" (preview of uncommitted adjustments)")
-                                     : QString())
+                  .arg(refining ? QStringLiteral(" (preview, full resolution to follow)")
+                                : QString())
+                  .arg(job.edits ? QStringLiteral(" (preview of uncommitted adjustments)")
+                                 : QString())
                   .arg(activeDisplaySummary()));
+}
+
+bool MainWindow::runWithProgress(const QString &text, const std::function<bool(Core &)> &job,
+                                 QString *error) {
+    const QString catalog = m_catalogPath;
+    const QString assets = m_assetPath;
+    const QByteArray icc = m_displayInfo.iccBytes;
+    const bool session = m_core.isSession();
+
+    BusyDialog dialog(text, this);
+    QFutureWatcher<bool> watcher;
+    connect(&watcher, &QFutureWatcher<bool>::finished, &dialog, &QDialog::accept);
+    // The job gets its own handle: the window's one stays with the UI thread, which keeps
+    // using it for the sync check while the dialog is up.
+    watcher.setFuture(QtConcurrent::run([&] {
+        Core core;
+        const bool opened =
+            session ? Core::openSession(QFileInfo(catalog).absolutePath(), icc, &core, error)
+                    : Core::open(catalog, assets, icc, &core, error);
+        return opened && job(core);
+    }));
+    dialog.exec();
+    // The job borrows this function's locals, so never return before it is done.
+    watcher.waitForFinished();
+    return watcher.result();
 }
 
 void MainWindow::onZoomChanged(double zoom) {
@@ -1469,9 +1608,10 @@ void MainWindow::onEditStateChanged(const LatentEditState &state, bool committed
     }
     m_overrideEdit = state;
     if (!committed) {
-        // Drag: preview only, and only after the hand settles, so a sweep across a slider
-        // does not queue one 44 MP decode per tick. Nothing is written to the catalog.
-        m_previewDebounce->start();
+        // Drag: preview only. Nothing is written to the catalog.
+        if (!m_previewDebounce->isActive()) {
+            m_previewDebounce->start();
+        }
         m_useOverride = true;
         return;
     }
@@ -1649,12 +1789,15 @@ void MainWindow::exportCurrent(int formatCode, const QString &filter,
         return;
     }
 
-    QApplication::setOverrideCursor(Qt::BusyCursor);
     LatentExportReport report{};
     QString error;
-    const bool ok = m_core.exportImageWithMetadata(photoId, dest, formatCode, kExportJpegQuality,
-                                                   m_exportMetadataPolicy, &report, &error);
-    QApplication::restoreOverrideCursor();
+    const bool ok = runWithProgress(
+        tr("Exporting %1…").arg(QFileInfo(dest).fileName()),
+        [&](Core &core) {
+            return core.exportImageWithMetadata(photoId, dest, formatCode, kExportJpegQuality,
+                                                m_exportMetadataPolicy, &report, &error);
+        },
+        &error);
 
     if (!ok) {
         QMessageBox::warning(this, QStringLiteral("Export failed"), error);
@@ -1752,6 +1895,7 @@ void MainWindow::onPreferences() {
         return;
     }
     applyThreadPoolFromPrefs();
+    resetBackgroundCores();  // the render worker reads its memory budget when it opens
     setStatus(QStringLiteral("Preferences saved"));
 }
 
@@ -1806,6 +1950,7 @@ void MainWindow::onClearCache() {
                              QStringLiteral("Could not clear the cache: %1").arg(error));
         return;
     }
+    resetBackgroundCores();
     reloadGrid();
     setStatus(QStringLiteral("Cache cleared: %1 entr(ies), %2 bytes freed")
                   .arg(before.rows)

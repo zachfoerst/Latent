@@ -17,6 +17,7 @@ namespace {
 constexpr double kMinZoom = 0.02;
 constexpr double kMaxZoom = 32.0;
 constexpr double kZoomStep = 1.25;
+constexpr int kBusyBadgeDelayMs = 250;
 }  // namespace
 
 PhotoView::PhotoView(QWidget *parent) : QWidget(parent) {
@@ -24,30 +25,58 @@ PhotoView::PhotoView(QWidget *parent) : QWidget(parent) {
     setFocusPolicy(Qt::StrongFocus);
     // An opaque background saves Qt from compositing the parent through us on every pan.
     setAttribute(Qt::WA_OpaquePaintEvent, true);
+    m_busyDelay.setSingleShot(true);
+    m_busyDelay.setInterval(kBusyBadgeDelayMs);
+    connect(&m_busyDelay, &QTimer::timeout, this, qOverload<>(&QWidget::update));
 }
 
-void PhotoView::setImage(const QImage &image, const QString &provenance, const QString &report) {
-    m_image = image;
-    m_provenance = provenance;
-    m_report = report;
+void PhotoView::setImage(const RenderedImage &image, const QSize &fullSize,
+                         const QString &photoId) {
+    const QSize old = m_fullSize;
+    const bool samePhoto = !m_image.isNull() && photoId == m_photoId;
+    m_image = image.image;
+    m_reduced = image.reduced;
+    m_provenance = image.provenance;
+    m_report = image.report;
+    m_fullSize = fullSize;
+    m_photoId = photoId;
     m_message.clear();
-    m_busy = false;
-    m_fittedOnce = false;
-    zoomToFit();
+
+    // Half-size decodes round differently, so allow the shape to differ slightly.
+    const double oldAspect = old.isEmpty() ? 0.0 : double(old.width()) / old.height();
+    const double aspect = double(fullSize.width()) / qMax(1, fullSize.height());
+    if (m_fit || !samePhoto || std::abs(aspect / qMax(oldAspect, 1e-9) - 1.0) > 0.01) {
+        zoomToFit();
+    } else if (old != fullSize) {
+        const double ratio = double(fullSize.width()) / old.width();
+        m_topLeft *= ratio;
+        m_zoom /= ratio;
+        clampOffset();
+        emit zoomChanged(m_zoom);
+    }
     update();
 }
 
 void PhotoView::showMessage(const QString &message) {
     m_image = QImage();
+    m_reduced.clear();
+    m_photoId.clear();
     m_provenance.clear();
     m_report.clear();
     m_message = message;
-    m_busy = false;
     update();
 }
 
 void PhotoView::setBusy(bool busy) {
+    if (busy == m_busy) {
+        return;
+    }
     m_busy = busy;
+    if (busy) {
+        m_busyDelay.start();
+    } else {
+        m_busyDelay.stop();
+    }
     update();
 }
 
@@ -55,8 +84,8 @@ double PhotoView::fitZoom() const {
     if (m_image.isNull() || width() <= 0 || height() <= 0) {
         return 1.0;
     }
-    const double zx = static_cast<double>(width()) / m_image.width();
-    const double zy = static_cast<double>(height()) / m_image.height();
+    const double zx = static_cast<double>(width()) / m_fullSize.width();
+    const double zy = static_cast<double>(height()) / m_fullSize.height();
     return std::min(zx, zy);
 }
 
@@ -64,8 +93,8 @@ QRectF PhotoView::imageRect() const {
     if (m_image.isNull()) {
         return QRectF();
     }
-    return QRectF(-m_topLeft.x() * m_zoom, -m_topLeft.y() * m_zoom, m_image.width() * m_zoom,
-                  m_image.height() * m_zoom);
+    return QRectF(-m_topLeft.x() * m_zoom, -m_topLeft.y() * m_zoom, m_fullSize.width() * m_zoom,
+                  m_fullSize.height() * m_zoom);
 }
 
 void PhotoView::clampOffset() {
@@ -73,8 +102,8 @@ void PhotoView::clampOffset() {
         m_topLeft = QPointF(0, 0);
         return;
     }
-    const double imgW = m_image.width();
-    const double imgH = m_image.height();
+    const double imgW = m_fullSize.width();
+    const double imgH = m_fullSize.height();
     const double viewW = width() / m_zoom;
     const double viewH = height() / m_zoom;
 
@@ -91,6 +120,7 @@ void PhotoView::applyZoom(double zoom, QPointF anchorWidgetPos) {
         return;
     }
     // Hold the image point under the anchor fixed on screen.
+    m_fit = false;
     const QPointF imageAtAnchor = m_topLeft + anchorWidgetPos / m_zoom;
     m_zoom = clamped;
     m_topLeft = imageAtAnchor - anchorWidgetPos / m_zoom;
@@ -105,10 +135,10 @@ void PhotoView::zoomToFit() {
     }
     m_zoom = std::clamp(fitZoom(), kMinZoom, kMaxZoom);
     // Centre the image.
-    m_topLeft = QPointF((m_image.width() - width() / m_zoom) / 2.0,
-                        (m_image.height() - height() / m_zoom) / 2.0);
+    m_topLeft = QPointF((m_fullSize.width() - width() / m_zoom) / 2.0,
+                        (m_fullSize.height() - height() / m_zoom) / 2.0);
     clampOffset();
-    m_fittedOnce = true;
+    m_fit = true;
     emit zoomChanged(m_zoom);
     update();
 }
@@ -186,6 +216,7 @@ void PhotoView::mouseMoveEvent(QMouseEvent *event) {
     if (m_panning) {
         const QPoint delta = event->pos() - m_lastMousePos;
         m_lastMousePos = event->pos();
+        m_fit = false;
         m_topLeft -= QPointF(delta.x() / m_zoom, delta.y() / m_zoom);
         clampOffset();
         update();
@@ -237,7 +268,7 @@ void PhotoView::mouseDoubleClickEvent(QMouseEvent *event) {
 
 void PhotoView::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
-    if (!m_image.isNull() && !m_fittedOnce) {
+    if (!m_image.isNull() && m_fit) {
         zoomToFit();
     } else if (!m_image.isNull()) {
         clampOffset();
@@ -254,7 +285,8 @@ void PhotoView::drawProvenanceBanner(QPainter &p) {
     p.setFont(f);
     const QFontMetrics fm(f);
 
-    const bool isLatentRender = m_provenance.contains(QStringLiteral("Latent render"));
+    const bool isLatentRender =
+        m_provenance.startsWith(QStringLiteral("Latent render"), Qt::CaseInsensitive);
     const QColor bg = isLatentRender ? QColor(24, 78, 46, 225) : QColor(120, 74, 16, 225);
     const QString text = QStringLiteral("%1   ·   %2%")
                              .arg(m_provenance)
@@ -273,7 +305,7 @@ void PhotoView::paintEvent(QPaintEvent *) {
     QPainter p(this);
     p.fillRect(rect(), QColor(28, 29, 33));
 
-    if (m_busy) {
+    if (m_busy && m_image.isNull()) {
         p.setPen(QColor(210, 214, 222));
         p.drawText(rect(), Qt::AlignCenter,
                    QStringLiteral("Decoding RAW…\nLibRaw demosaic → ACEScg → display profile"));
@@ -289,9 +321,19 @@ void PhotoView::paintEvent(QPaintEvent *) {
         return;
     }
 
-    p.setRenderHint(QPainter::SmoothPixmapTransform, m_zoom < 1.0);
     const QRectF target = imageRect();
-    p.drawImage(target, m_image);
+    // Paint from the smallest copy that still has a pixel for every screen pixel.
+    const QImage *source = &m_image;
+    for (const QImage &copy : m_reduced) {
+        if (copy.width() < target.width() * devicePixelRatioF()) {
+            break;
+        }
+        source = &copy;
+    }
+    // At 100% and above show real pixels, but smooth a preview that is being enlarged.
+    p.setRenderHint(QPainter::SmoothPixmapTransform,
+                    m_zoom < 1.0 || source->width() < m_fullSize.width());
+    p.drawImage(target, *source);
 
     // A 1px frame makes the image extent obvious when zoomed to fit on a dark background.
     p.setPen(QColor(70, 74, 82));
@@ -300,6 +342,15 @@ void PhotoView::paintEvent(QPaintEvent *) {
 
     drawCropOverlay(p);
     drawProvenanceBanner(p);
+
+    if (m_busy && !m_busyDelay.isActive()) {
+        const QRect badge(8, height() - 34, 96, 26);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(20, 21, 24, 210));
+        p.drawRoundedRect(badge, 4, 4);
+        p.setPen(QColor(210, 214, 222));
+        p.drawText(badge, Qt::AlignCenter, tr("Updating…"));
+    }
 }
 
 }  // namespace latent

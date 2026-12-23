@@ -93,7 +93,13 @@ struct RenderedImage {
     QString provenance;   ///< e.g. "Latent render — LibRaw demosaic + LCMS display transform"
     QString report;       ///< the full multi-line render report
     bool isLatentPipeline = false;
+    /// Successive half-size copies of `image`, for painting it zoomed out. Scaling a 44 MP
+    /// image on every repaint is what makes panning and resizing stutter.
+    QVector<QImage> reduced;
 };
+
+/// Build RenderedImage::reduced. Slow enough on a large image to belong off the UI thread.
+QVector<QImage> buildReducedCopies(const QImage &image);
 
 /// An embedded camera preview, plus the label that must be shown with it.
 struct Thumbnail {
@@ -278,7 +284,8 @@ public:
                             BatchRenamePlanResult *out, QString *error) const;
     bool batchRename(const QStringList &photoIds, const BatchRenameConfig &config,
                      BatchRenameResult *out, QString *error);
-    bool thumbnail(const QString &photoId, Thumbnail *out);
+    /// `maxEdge` > 0 decodes straight to at most that size, far faster than a full decode.
+    bool thumbnail(const QString &photoId, Thumbnail *out, int maxEdge = 0);
     bool render(const QString &photoId, const LatentRenderRequest &request, RenderedImage *out,
                 QString *error);
     bool renderPath(const QString &path, const LatentRenderRequest &request, RenderedImage *out,

@@ -2672,8 +2672,9 @@ fn intent(code: i32) -> Result<RenderIntent, String> {
 
 /// Decode a catalogued photo and render it to the display profile.
 ///
-/// This always reads the original file again and runs the real pipeline. It never returns
-/// a cached camera preview, which is the whole point of the distinction this API draws.
+/// The result always comes from the real pipeline run on the original. Unchanged work (the
+/// decode, or a whole identical render) may be reused from this handle's memory. It never
+/// returns a cached camera preview, which is the point of the distinction this API draws.
 #[no_mangle]
 pub unsafe extern "C" fn latent_library_render(
     handle: *mut c_void,

@@ -13,7 +13,10 @@
 #include <QRectF>
 #include <QPointF>
 #include <QString>
+#include <QTimer>
 #include <QWidget>
+
+#include "LatentCore.h"
 
 namespace latent {
 
@@ -24,12 +27,17 @@ public:
 
     /// Show a decoded image. `provenance` is drawn over the image and must state whether it
     /// came from Latent's pipeline or from the camera.
-    void setImage(const QImage &image, const QString &provenance, const QString &report);
+    ///
+    /// `fullSize` is the size of the full-resolution photo `image` stands for. Zoom and pan
+    /// are measured in those pixels, so replacing a reduced preview with the full render
+    /// does not move the picture. The current zoom and pan are kept when `photoId` is the
+    /// photo already on screen and its shape has not changed.
+    void setImage(const RenderedImage &image, const QSize &fullSize, const QString &photoId);
 
     /// Clear the view and show a message instead.
     void showMessage(const QString &message);
 
-    /// Show or hide the busy overlay while a decode runs in the background.
+    /// Tell the view whether a newer image is on its way. The current one stays visible.
     void setBusy(bool busy);
     bool isBusy() const { return m_busy; }
 
@@ -77,6 +85,9 @@ private:
     void drawProvenanceBanner(QPainter &p);
 
     QImage m_image;
+    QVector<QImage> m_reduced;
+    QSize m_fullSize;
+    QString m_photoId;
     QString m_provenance;
     QString m_report;
     QString m_message;
@@ -85,7 +96,8 @@ private:
     bool m_panning = false;
     QPoint m_lastMousePos;
     bool m_busy = false;
-    bool m_fittedOnce = false;
+    QTimer m_busyDelay;       ///< keeps the badge from flickering during quick updates
+    bool m_fit = true;        ///< follow the window size until the user zooms or pans
     bool m_cropMode = false;
     QPoint m_cropStart;
     QRect m_cropDrag;

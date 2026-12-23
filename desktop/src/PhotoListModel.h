@@ -9,9 +9,17 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QCache>
+#include <QFutureWatcher>
+#include <QHash>
 #include <QPixmap>
+#include <QSet>
 #include <QVector>
 
+#include <functional>
+#include <memory>
+
+#include "BackgroundCore.h"
 #include "LatentCore.h"
 
 namespace latent {
@@ -37,7 +45,13 @@ class PhotoListModel : public QAbstractListModel {
 public:
     explicit PhotoListModel(QObject *parent = nullptr);
 
-    /// Re-read the photo list from the core and (re)load thumbnails.
+    /// Load tiles from this library from now on, forgetting any already loaded.
+    void setSource(const CoreTarget &target);
+    /// Release the library files. Call setSource() to load tiles again.
+    void closeSource();
+
+    /// Re-read the photo list from the core. Tiles load in the background as cells are
+    /// painted, so this stays quick however large the catalog is.
     void reload(Core *core, int sort, const LatentPhotoFilter &filter = {}, qint64 collection = 0);
     /// Re-read photos in one Session folder (Capture / Selects / Output / Trash).
     void reloadSessionFolder(Core *core, int folder, int sort);
@@ -48,17 +62,41 @@ public:
     /// The entry at `row`, or nullptr if out of range.
     const PhotoEntry *entryAt(int row) const;
 
+    /// Change one entry in place, without the reset (and lost scroll position) of a reload.
+    void updateEntry(int row, const std::function<void(PhotoEntry &)> &change);
+
+    /// The photo's tile if it has already been loaded.
+    bool loadedTile(const QString &id, QImage *image, QString *provenance) const;
+
 private:
     /// A tile for a photo that has no embedded preview. Deliberately text-bearing so it
     /// cannot be mistaken for image data.
     static QPixmap placeholderTile(const QString &fileName, bool online);
 
-    struct Cell {
-        PhotoEntry entry;
-        QPixmap tile;
+    struct Tile {
+        QString id;
+        QImage image;
+        QPixmap pixmap;  ///< filled in on the UI thread
         QString provenance;
+        const BackgroundCore *loader = nullptr;  ///< identity only, never dereferenced
     };
-    QVector<Cell> m_cells;
+
+    void setEntries(const QVector<PhotoEntry> &entries);
+    void onTilesLoaded();
+    // Called from data(): asking for a tile is what schedules its loading.
+    QPixmap tileFor(const PhotoEntry &e) const;
+    QString provenanceFor(const PhotoEntry &e) const;
+    void requestTile(const QString &id) const;
+    void loadNextTiles() const;
+
+    QVector<PhotoEntry> m_entries;
+    QHash<QString, int> m_rows;
+    QCache<QString, Tile> m_tiles;
+    QSet<QString> m_failed;
+    mutable QStringList m_wanted;  ///< newest last
+    mutable QFutureWatcher<QVector<Tile>> m_loading;
+    std::shared_ptr<BackgroundCore> m_loader;
+    CoreTarget m_target;
 };
 
 }  // namespace latent

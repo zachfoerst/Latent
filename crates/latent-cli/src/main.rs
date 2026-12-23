@@ -1822,6 +1822,8 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
 
     let mut totals = Vec::new();
     for i in 0..iterations {
+        // Each run measures the whole pipeline, not a hit in the in-memory cache.
+        library.clear_render_cache();
         let rss_before = sample_rss();
         let started = Instant::now();
         let rendered = library

@@ -34,7 +34,7 @@ use latent_core::error::{Error, Result};
 use latent_core::meta::{ImportOutcome, PreviewKind};
 use latent_core::{hash_file, ContentHash, PhotoId};
 use latent_render::{
-    embedded_preview, identify, looks_like_raw, render, RenderOptions, RenderReport, RenderResult,
+    embedded_preview, identify, looks_like_raw, RenderOptions, RenderReport, RenderResult,
 };
 
 // Re-exported so that consumers of the application API (the C ABI, the CLI, later sync) can
@@ -1297,7 +1297,7 @@ impl Library {
             precision: DisplayPrecision::Display8,
             ..Default::default()
         };
-        let output = latent_render::render_working(working, &self.display, &options, path)?;
+        let output = latent_render::render_working(&working, &self.display, &options, path)?;
         let jpeg = latent_render::export::encode_thumbnail_jpeg(
             &output.image,
             prefs.thumbnail_max_edge,
@@ -1385,17 +1385,34 @@ impl Library {
             .photo(id)?
             .ok_or_else(|| Error::NotFound(format!("no photo with id {id} in this catalog")))?;
         let mut request = *request;
+        // A slider drag passes a different override on every tick. Those images are never
+        // asked for again, so caching them would only push out renders that are.
+        let keep_result = request.edits_override.is_none();
         if request.edits_override.is_none() {
             request.edits_override = Some(self.edit(id)?);
         }
-        self.render_path(&record.file_path, &request)
+        self.render_cached(&record.file_path, &request, keep_result)
     }
 
     /// Render a file that is not necessarily in the catalog. Used by the CLI and by tests.
     pub fn render_path(&self, path: &Path, request: &RenderRequest) -> Result<RenderedPhoto> {
-        let key = memory_cache::render_cache_key(path, request, &self.display);
-        if let Ok(mut cache) = self.render_cache.lock() {
-            if let Some((image, provenance, report)) = cache.get(&key) {
+        self.render_cached(path, request, true)
+    }
+
+    fn render_cached(
+        &self,
+        path: &Path,
+        request: &RenderRequest,
+        keep_result: bool,
+    ) -> Result<RenderedPhoto> {
+        // `None` when the file cannot be examined: nothing cached may stand in for an
+        // original that is gone, so fall through and let the decoder report the problem.
+        let source = memory_cache::source_key(path);
+        let key = source
+            .as_ref()
+            .map(|s| memory_cache::render_cache_key(s, request, &self.display));
+        if let (Some(key), Ok(mut cache)) = (&key, self.render_cache.lock()) {
+            if let Some((image, provenance, report)) = cache.get(key) {
                 return Ok(RenderedPhoto {
                     image,
                     provenance,
@@ -1406,19 +1423,49 @@ impl Library {
 
         let mut options = request.to_render_options();
         options.edits = request.edits_override.unwrap_or_default();
-        let RenderResult { image, report } = render(path, &self.display, &options)?;
+
+        // Edits apply after the decode, so changing one only needs the later stages.
+        let scene_key = source.map(|s| memory_cache::scene_cache_key(&s, &request.decode));
+        let held = scene_key
+            .as_ref()
+            .and_then(|k| self.render_cache.lock().ok()?.get_scene(k));
+        let decode_reused = held.is_some();
+        let mut decode_timings = latent_render::Timings::default();
+        let scene = match held {
+            Some(scene) => scene,
+            None => {
+                let mut scene = latent_render::decode_to_working_space(path, &options.decode)?;
+                // The held scene carries no timings: a later render did not spend them.
+                decode_timings = std::mem::take(&mut scene.timings);
+                let scene = Arc::new(scene);
+                if let (Some(k), Ok(mut cache)) = (scene_key, self.render_cache.lock()) {
+                    cache.insert_scene(k, Arc::clone(&scene));
+                }
+                scene
+            }
+        };
+        let RenderResult { image, mut report } =
+            latent_render::render_working(&scene, &self.display, &options, path)?;
+        report.decode_reused = decode_reused;
+        report.timings.identify = decode_timings.identify;
+        report.timings.decode = decode_timings.decode;
+        report.timings.to_working_space = decode_timings.to_working_space;
+        report.timings.total += decode_timings.total;
+
         let rendered = RenderedPhoto {
             image,
             provenance: report.provenance,
             report,
         };
-        if let Ok(mut cache) = self.render_cache.lock() {
-            cache.insert(
-                key,
-                rendered.image.clone(),
-                rendered.provenance,
-                rendered.report.clone(),
-            );
+        if keep_result {
+            if let (Some(key), Ok(mut cache)) = (key, self.render_cache.lock()) {
+                cache.insert(
+                    key,
+                    rendered.image.clone(),
+                    rendered.provenance,
+                    rendered.report.clone(),
+                );
+            }
         }
         Ok(rendered)
     }

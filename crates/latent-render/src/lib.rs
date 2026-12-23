@@ -165,6 +165,9 @@ pub struct RenderReport {
     /// Range of scene-linear values present *before* tone mapping. A max of exactly 1.0
     /// would mean the working space had already clipped, which it must not.
     pub scene_linear_range: (f32, f32),
+    /// True when the scene-linear image came from an earlier decode still held in memory.
+    /// The decode stages then took no time in this render, and `timings` says zero.
+    pub decode_reused: bool,
     /// Per-stage timings.
     pub timings: Timings,
 }
@@ -192,7 +195,8 @@ impl RenderReport {
              colour managed: intent {intent:?} to {prof} at {prec:?} precision\n\
              {intent_note}\n\
              output: {ow}x{oh}\n\
-             timings: {timings}\n",
+             timings: {timings}{reused}\n",
+            reused = if self.decode_reused { " (decode reused from memory)" } else { "" },
             backend = self.backend,
             path = self.path.display(),
             cam = self.metadata.camera(),
@@ -313,6 +317,8 @@ pub fn describe_params(p: &EditParams) -> String {
 pub struct WorkingImage {
     /// Scene-linear ACEScg image. Values may lie outside [0, 1].
     pub image: ImageRgbF32,
+    /// Smallest and largest sample in `image`, measured once at decode time.
+    pub scene_linear_range: (f32, f32),
     /// What the decoder did.
     pub decode_report: DecodeReport,
     /// File metadata.
@@ -389,11 +395,13 @@ pub fn decode_to_working_space(path: &Path, options: &DecodeOptions) -> Result<W
 
     let t = Instant::now();
     let image = to_working_space(&decoded);
+    let scene_linear_range = image.sample_range();
     timings.to_working_space = t.elapsed();
     timings.total = timings.sum();
 
     Ok(WorkingImage {
         image,
+        scene_linear_range,
         decode_report: decoded.report,
         metadata,
         file_info,
@@ -519,20 +527,19 @@ pub fn render(
     options: &RenderOptions,
 ) -> Result<RenderResult> {
     let working = decode_to_working_space(path, &options.decode)?;
-    render_working(working, display, options, path)
+    render_working(&working, display, options, path)
 }
 
 /// Render an already-decoded working-space image. Use this to re-render without decoding
-/// again.
+/// again: the image is only borrowed, so the caller can keep it for the next edit.
 pub fn render_working(
-    working: WorkingImage,
+    working: &WorkingImage,
     display: &DisplayProfile,
     options: &RenderOptions,
     path: &Path,
 ) -> Result<RenderResult> {
-    // Captured before tone mapping mutates the buffer, so the report can prove the working
-    // space still held out-of-range values.
-    let scene_range = working.image.sample_range();
+    // Reported so a render can prove the working space still held out-of-range values.
+    let scene_range = working.scene_linear_range;
 
     // The request's exposure offset stacks on top of the stored parameters' exposure: the
     // stored edit is the photographer's committed adjustment, the offset is a view-time
@@ -571,8 +578,8 @@ pub fn render_working(
     let report = RenderReport {
         backend: options.mode,
         path: path.to_path_buf(),
-        metadata: working.metadata,
-        decode: working.decode_report,
+        metadata: working.metadata.clone(),
+        decode: working.decode_report.clone(),
         edits: params,
         provenance: PreviewKind::LatentRender,
         working_space: WORKING_SPACE_NAME,
@@ -588,6 +595,7 @@ pub fn render_working(
         width: output.image.width(),
         height: output.image.height(),
         scene_linear_range: scene_range,
+        decode_reused: false,
         timings,
     };
 
@@ -665,10 +673,12 @@ fn render_scene_on(
             },
         )?
     } else {
-        let mut scratch = Vec::with_capacity(out_w as usize * 3);
-        latent_color::display::render_bands_with(
+        latent_color::display::render_bands_parallel(
             scene, out_w, out_h, display, intent, precision, &mut out,
-            |row| kernel.process_row(row, &mut scratch),
+            || {
+                let mut scratch = Vec::with_capacity(out_w as usize * 3);
+                move |row: &mut [f32]| kernel.process_row(row, &mut scratch)
+            },
         )?
     };
     Ok(DisplayOutput {

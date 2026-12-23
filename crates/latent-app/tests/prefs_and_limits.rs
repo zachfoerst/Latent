@@ -3,7 +3,7 @@
 mod common;
 
 use common::{neutral_ramp_spec, write_fixture, TestLibrary};
-use latent_app::{ImportOptions, Preferences, RenderRequest};
+use latent_app::{EditParams, ImportOptions, Preferences, RenderRequest};
 
 #[test]
 fn disk_cache_limit_evicts_oldest_previews() {
@@ -134,4 +134,69 @@ fn background_concurrency_preference_round_trips_and_clamps() {
         })
         .unwrap();
     assert_eq!(t.library.background_concurrency(), 3);
+}
+
+#[test]
+fn an_edit_reuses_the_decoded_scene_and_matches_a_fresh_render() {
+    let mut t = TestLibrary::new("scene-reuse");
+    write_fixture(&t.photos(), "a.dng", neutral_ramp_spec());
+    let report = t
+        .library
+        .import_folder(&t.photos(), &ImportOptions::default())
+        .unwrap();
+    let id = report.imported[0].photo_id;
+
+    assert!(!t.library.render(&id, &RenderRequest::preview()).unwrap().report.decode_reused);
+    let edited = RenderRequest {
+        edits_override: Some(EditParams { exposure: 1.0, contrast: 30.0, ..Default::default() }),
+        ..RenderRequest::preview()
+    };
+    let reused = t.library.render(&id, &edited).unwrap();
+    assert!(reused.report.decode_reused);
+    assert!(reused.report.describe().contains("decode reused from memory"));
+    assert_eq!(reused.report.timings.decode, std::time::Duration::ZERO);
+    let stats = t.library.memory_cache_stats();
+    assert_eq!((stats.entries, stats.scenes), (1, 1), "a slider override must not be cached");
+
+    t.library.clear_render_cache();
+    let fresh = t.library.render(&id, &edited).unwrap();
+    assert!(!fresh.report.decode_reused);
+    assert_eq!(fresh.image.data(), reused.image.data());
+}
+
+#[test]
+fn a_changed_or_missing_original_is_never_served_from_memory() {
+    let mut t = TestLibrary::new("scene-stale");
+    write_fixture(&t.photos(), "a.dng", neutral_ramp_spec());
+    let report = t
+        .library
+        .import_folder(&t.photos(), &ImportOptions::default())
+        .unwrap();
+    let id = report.imported[0].photo_id;
+    let req = RenderRequest::preview();
+    let first = t.library.render(&id, &req).unwrap();
+
+    let mut other = neutral_ramp_spec();
+    other.width /= 2;
+    write_fixture(&t.photos(), "a.dng", other);
+    let second = t.library.render(&id, &req).unwrap();
+    assert!(second.image.width() < first.image.width());
+
+    std::fs::remove_file(t.photos().join("a.dng")).unwrap();
+    assert!(t.library.render(&id, &req).is_err());
+}
+
+#[test]
+fn a_scene_larger_than_the_budget_is_not_kept() {
+    let mut t = TestLibrary::new("scene-budget");
+    let mut spec = neutral_ramp_spec();
+    (spec.width, spec.height) = (3200, 2400); // 92 MB as a full-size scene
+    let file = write_fixture(&t.photos(), "a.dng", spec);
+    t.library
+        .set_preferences(&Preferences { memory_budget_mb: Some(64), ..Preferences::default() })
+        .unwrap();
+    t.library.render_path(&file, &RenderRequest::default()).unwrap();
+    let stats = t.library.memory_cache_stats();
+    assert_eq!((stats.entries, stats.scenes), (1, 0));
+    assert!(stats.bytes <= stats.budget_bytes);
 }

@@ -9,6 +9,11 @@
 #include <QMainWindow>
 #include <QString>
 
+#include <functional>
+#include <memory>
+#include <optional>
+
+#include "BackgroundCore.h"
 #include "DisplayProfile.h"
 #include "LatentCore.h"
 
@@ -28,6 +33,21 @@ class EditPanel;
 class MetadataPanel;
 class PhotoListModel;
 class PhotoView;
+
+/// One render to run in the background.
+struct RenderJob {
+    QString photoId;
+    /// Unset means "whatever is stored".
+    std::optional<LatentEditState> edits;
+    bool preview = true;
+    /// Follow this preview with a full-resolution render.
+    bool refine = false;
+};
+
+struct RenderOutcome {
+    RenderJob job;
+    RenderedImage image;
+};
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -91,7 +111,20 @@ private:
     void reloadGrid();
     void updateSessionSidebar();
     bool reopenWithCore(Core &&core, const QString &catalogPath, const QString &assetPath);
+    /// Render the active photo: a quick half-resolution preview, followed by the full
+    /// render unless `previewQuality` says the preview is enough.
     void renderSelected(bool previewQuality, bool useOverride);
+    void requestRender(const RenderJob &job);
+    /// Drop renders that have not started. A running one finishes but is not waited for.
+    void stopRendering();
+    void showTileWhileRendering(const QModelIndex &index);
+    /// Give the render worker and the grid fresh handles on the current library.
+    void resetBackgroundCores();
+    /// Run `job` on a worker thread behind a modal progress dialog, with its own handle.
+    bool runWithProgress(const QString &text, const std::function<bool(Core &)> &job,
+                         QString *error);
+    /// Show a culling change that has been saved for the photo at `row`.
+    void cullingChanged(int row, const std::function<void(PhotoEntry &)> &change);
     void loadStoredEdit();
     void loadMetadata();
     /// Push a state obtained from the catalog (load, undo, redo) into panel, view and render.
@@ -136,7 +169,11 @@ private:
     QCheckBox *m_hideRejectedCheck = nullptr;
     QByteArray m_searchTextUtf8;  // kept alive for the duration of reloadGrid
 
-    QFutureWatcher<RenderedImage> *m_watcher = nullptr;
+    QFutureWatcher<RenderOutcome> *m_watcher = nullptr;
+    std::shared_ptr<BackgroundCore> m_renderCore;
+    std::optional<RenderJob> m_pendingJob;
+    RenderJob m_lastJob;
+    QTimer *m_refineTimer = nullptr;
     QString m_activePhotoId;
     qint64 m_changeSeq = -1;
     qint64 m_revision = 0;
