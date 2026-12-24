@@ -536,8 +536,8 @@ pub fn lcms_version() -> (u32, u32) {
 /// A reusable Little CMS transform.
 ///
 /// **Not `Sync`.** An lcms2 transform keeps internal per-transform state and must not be
-/// applied concurrently from several threads. Phase 1 renders serially; the tile-parallel
-/// renderer in the backlog will need one transform per worker.
+/// applied concurrently from several threads. The parallel renderer in [`crate::display`]
+/// builds one transform per worker.
 pub struct Transform {
     handle: NonNull<c_void>,
     src_format: PixelFormat,

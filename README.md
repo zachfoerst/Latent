@@ -296,6 +296,23 @@ All numbers below are real measurements on an **Apple M6 (`Mac18,5`), 12 cores, 
 
 The GPU figures predate the colour corrections and have not been remeasured.
 
+### Interactive editing in the desktop app
+
+44.3 MP synthetic DNG (8152×5432), measured with an offscreen Qt window before and after the
+colour stage moved to all cores and the app began holding the decoded photo in memory:
+
+| Action | Before | After |
+|---|---:|---:|
+| Select a photo: first render on screen | 4.4 s | 0.27 s (half-resolution preview) |
+| Select a photo: full resolution on screen | 4.4 s | 1.5 s |
+| Picture updates during a 4 s slider drag | 0 | 26 |
+| Release the slider: full resolution on screen | 4.3 s | 1.0 s |
+
+The decoded photo counts against the render memory budget (Settings → Preferences). At most
+two decodes are held, about 660 MB for a photo of this size.
+
+The table below predates this change; its CPU row is the older single-core colour stage.
+
 ### ACES 1.3.1 Pipeline — Real 44.3 MP Panasonic S1R II `.RW2` (8152×5432)
 
 | Backend | `tone + lcms` | Total Render | Peak RSS | Clipped Samples |

@@ -1,8 +1,10 @@
 #include <cstddef>
 #include "LatentCore.h"
 
+#include <QBuffer>
 #include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
 
 #include <cstring>
 
@@ -55,7 +57,43 @@ QImage copyRgb(const uint8_t *data, int width, int height) {
     return img;
 }
 
+/// Average each 2x2 block of `src` into one pixel. `Bytes` is the source pixel size, and
+/// `R`/`B` the offsets of red and blue in it (RGB888 and little-endian RGB32 differ).
+template <int Bytes, int R, int B>
+QImage halve(const QImage &src) {
+    const int w = src.width() / 2;
+    const int h = src.height() / 2;
+    QImage out(w, h, QImage::Format_RGB32);
+    for (int y = 0; y < h; ++y) {
+        const uchar *a = src.constScanLine(2 * y);
+        const uchar *b = src.constScanLine(2 * y + 1);
+        auto *dst = reinterpret_cast<QRgb *>(out.scanLine(y));
+        for (int x = 0; x < w; ++x, a += 2 * Bytes, b += 2 * Bytes) {
+            const auto mean = [a, b](int c) {
+                return (a[c] + a[c + Bytes] + b[c] + b[c + Bytes] + 2) / 4;
+            };
+            dst[x] = qRgb(mean(R), mean(1), mean(B));
+        }
+    }
+    return out;
+}
+
 }  // namespace
+
+QVector<QImage> buildReducedCopies(const QImage &image) {
+    static_assert(Q_BYTE_ORDER == Q_LITTLE_ENDIAN);
+    constexpr int kSmallestEdge = 512;
+    QVector<QImage> out;
+    if (image.format() != QImage::Format_RGB888) {
+        return out;
+    }
+    QImage level = image;
+    while (qMin(level.width(), level.height()) >= 2 * kSmallestEdge) {
+        level = out.isEmpty() ? halve<3, 0, 2>(level) : halve<4, 2, 0>(level);
+        out.append(level);
+    }
+    return out;
+}
 
 QString lastError() {
     char buf[1024];
@@ -695,7 +733,7 @@ bool Core::batchRename(const QStringList &photoIds, const BatchRenameConfig &con
     return true;
 }
 
-bool Core::thumbnail(const QString &photoId, Thumbnail *out) {
+bool Core::thumbnail(const QString &photoId, Thumbnail *out, int maxEdge) {
     const QByteArray id = photoId.toUtf8();
     ThumbHandle thumb(latent_library_thumbnail(m_handle.get(), id.constData()));
     if (!thumb) {
@@ -716,8 +754,15 @@ bool Core::thumbnail(const QString &photoId, Thumbnail *out) {
     if (bytes == nullptr || len == 0) {
         return false;
     }
-    QImage img = QImage::fromData(QByteArray(reinterpret_cast<const char *>(bytes),
-                                             static_cast<int>(len)));
+    QByteArray encoded = QByteArray::fromRawData(reinterpret_cast<const char *>(bytes),
+                                                 static_cast<qsizetype>(len));
+    QBuffer buffer(&encoded);
+    QImageReader reader(&buffer);
+    const QSize full = reader.size();
+    if (maxEdge > 0 && qMax(full.width(), full.height()) > maxEdge) {
+        reader.setScaledSize(full.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio));
+    }
+    const QImage img = reader.read();
     if (img.isNull()) {
         return false;
     }
