@@ -166,7 +166,14 @@ pub enum HighlightMode {
     Blend,
     /// Reconstruct clipped highlights (`-H 3..=9`, clamped; `5` is balanced rebuild).
     Reconstruct(u8),
+    /// Latent's own RAW-domain reconstruction ([`crate::highlight`]), run on the mosaic
+    /// before demosaicing. Experimental and opt-in.
+    RawReconstruct,
 }
+
+/// `highlight_mode` code reported for [`HighlightMode::RawReconstruct`]; outside LibRaw's
+/// own 0..=9 range so a report cannot confuse the two.
+pub const RAW_RECONSTRUCT_CODE: i32 = 100;
 
 impl HighlightMode {
     /// LibRaw `-H` integer code.
@@ -176,6 +183,7 @@ impl HighlightMode {
             HighlightMode::Unclip => 1,
             HighlightMode::Blend => 2,
             HighlightMode::Reconstruct(level) => i32::from(level.clamp(3, 9)),
+            HighlightMode::RawReconstruct => RAW_RECONSTRUCT_CODE,
         }
     }
 
@@ -186,6 +194,7 @@ impl HighlightMode {
             "clip" => Some(HighlightMode::Clip),
             "unclip" => Some(HighlightMode::Unclip),
             "blend" => Some(HighlightMode::Blend),
+            "raw" | "raw-reconstruct" => Some(HighlightMode::RawReconstruct),
             "reconstruct" | "rebuild" => Some(HighlightMode::Reconstruct(5)),
             _ => {
                 let rest = lower
@@ -204,6 +213,7 @@ impl HighlightMode {
             HighlightMode::Unclip => "unclip",
             HighlightMode::Blend => "blend",
             HighlightMode::Reconstruct(_) => "reconstruct",
+            HighlightMode::RawReconstruct => "raw-reconstruct",
         }
     }
 }
@@ -346,6 +356,10 @@ pub struct DecodeReport {
     pub auto_bright_disabled: bool,
     /// Highlight mode (`-H`) actually applied by the decoder.
     pub highlight_mode: i32,
+    /// Multiplier that returns decoded samples to the usual scale, where 1.0 is the level
+    /// the default clipping decode tops out at. 1.0 except for
+    /// [`HighlightMode::RawReconstruct`], which stores samples darker to keep headroom.
+    pub scene_scale: f32,
     /// Whether an external/embedded ICC camera profile was passed to LibRaw.
     pub used_camera_profile: bool,
     /// Gamma exponent applied by the decoder. 1.0 means linear.
@@ -372,6 +386,7 @@ impl DecodeReport {
             used_camera_wb: c.used_camera_wb != 0,
             auto_bright_disabled: c.auto_bright_disabled != 0,
             highlight_mode: c.highlight_mode,
+            scene_scale: 1.0,
             used_camera_profile: c.used_camera_profile != 0,
             gamma_exponent: c.gamma_exponent,
             gamma_slope: c.gamma_slope,

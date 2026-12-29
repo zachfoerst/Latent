@@ -29,6 +29,7 @@
 pub mod capabilities;
 pub mod decode;
 pub(crate) mod ffi;
+pub mod highlight;
 pub mod session;
 
 pub use capabilities::{
@@ -40,4 +41,5 @@ pub use decode::{
     CameraMatrixMode, DecodeOptions, DecodeReport, DecodedRaw, Demosaic, EmbeddedPreview,
     HighlightMode, OutputSpace, ThumbFormat,
 };
+pub use highlight::{HighlightStrategy, RawHighlightParams, RawHighlightReport};
 pub use session::{dng_version_text, RawFile, RawFileInfo};

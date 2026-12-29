@@ -457,6 +457,10 @@ pub struct RenderRequest {
     /// many pixels before tone mapping. Used by the interactive desktop preview so a
     /// slider tick does not tone-map a 44 MP frame. `None` keeps the decoded size.
     pub max_edge: Option<u32>,
+    /// Route negative Highlights through the soft roll-off in the tone stage
+    /// ([`latent_edit::EditKernel::with_soft_highlights`]). Experimental, off by default,
+    /// and rendered on the CPU.
+    pub soft_highlights: bool,
 }
 
 impl Default for RenderRequest {
@@ -470,6 +474,7 @@ impl Default for RenderRequest {
             edits_override: None,
             mode: latent_render::RenderMode::default(),
             max_edge: None,
+            soft_highlights: false,
         }
     }
 }
@@ -515,6 +520,7 @@ impl RenderRequest {
             precision: self.precision,
             edits: self.edits_override.clone().unwrap_or_default(),
             mode: self.mode,
+            soft_highlights: self.soft_highlights,
         }
     }
 }

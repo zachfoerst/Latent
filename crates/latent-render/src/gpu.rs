@@ -122,6 +122,7 @@ impl GpuRenderContext {
             self.renderer.as_deref(),
             lut,
             0,
+            false,
         )
     }
 }
@@ -156,6 +157,7 @@ pub fn render_with_shared_gpu(
         Some(renderer.as_ref()),
         lut,
         scene_id,
+        false,
     )
 }
 

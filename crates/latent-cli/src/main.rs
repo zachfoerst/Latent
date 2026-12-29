@@ -101,6 +101,7 @@ SETTINGS COMMANDS
     thumb  <file> -o <out.jpg>   Extract the embedded camera preview (labelled as such)
     bench  <file>                Measure decode and render time and memory
     demosaic-bench <file>        Benchmark all 7 Bayer demosaic algorithms & highlight modes
+    highlight-spike <file>...    Measure RAW-domain highlight reconstruction on real files
     camera-audit                 Audit LibRaw support for the 6 priority camera models
     lens-profiles [file]         List built-in lens profiles (or match EXIF of <file>)
     preset <subcommand>          Manage reusable presets: list | create | apply | export | import | delete
@@ -139,7 +140,9 @@ RENDER OPTIONS
     --exposure <stops>    Exposure offset in stops (default: 0)
     --ref-white <value>   Fixed reference white; omit to derive one from the image
     --intent <name>       relative | perceptual | absolute (default: relative)
-    --highlight <mode>    clip | unclip | blend | reconstruct[:3..9] (default: clip)
+    --highlight <mode>    clip | unclip | blend | reconstruct[:3..9] | raw (default: clip)
+                          raw = experimental RAW-domain reconstruction
+    --soft-highlights     experimental: negative --highlights uses a soft roll-off (CPU)
     --camera-profile <p>  Calibrated camera profile (.json AP1 matrix or .icc/.icm input)
     --lut <path>          Apply a .cube (1D/3D) or .3dl LUT during render
     --lut-intensity <pct> LUT blend intensity 0..100 (default: 100)
@@ -235,6 +238,7 @@ fn main() {
         "thumb" => cmd_thumb(&args),
         "bench" => cmd_bench(&args),
         "demosaic-bench" => cmd_demosaic_bench(&args),
+        "highlight-spike" => cmd_highlight_spike(&args),
         "camera-audit" => cmd_camera_audit(),
         "lens-profiles" => cmd_lens_profiles(&args),
         "preset" => cmd_preset(&args),
@@ -280,7 +284,9 @@ impl Args {
             let a = &raw[i];
             if let Some(name) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')) {
                 // `-o` and `--out` both take a value; bare `--flag` forms do not.
-                if name != "allow-duplicates" && i + 1 < raw.len() && !raw[i + 1].starts_with('-') {
+                // A negative number is a value (`--highlights -80`), not another flag.
+                let is_value = |v: &str| !v.starts_with('-') || v.parse::<f32>().is_ok();
+                if name != "allow-duplicates" && raw.get(i + 1).is_some_and(|v| is_value(v)) {
                     flags.insert(name.to_string(), raw[i + 1].clone());
                     i += 2;
                     continue;
@@ -1971,6 +1977,7 @@ fn cmd_render(args: &Args) -> Result<(), String> {
             precision: request.precision,
             edits: request.edits_override.unwrap_or_default(),
             mode: request.mode,
+            soft_highlights: request.soft_highlights,
         };
         let lut_ref = lut_spec.as_ref().map(|(l, k)| (l, *k));
         let res = latent_render::render_with_camera_profile_and_lut(
@@ -2122,6 +2129,15 @@ fn cmd_demosaic_bench(args: &Args) -> Result<(), String> {
     let report = latent_render::benchmark_demosaic_and_highlights(&path, &base)
         .map_err(|e| e.to_string())?;
     print!("{}", report.format_table());
+    Ok(())
+}
+
+fn cmd_highlight_spike(args: &Args) -> Result<(), String> {
+    for file in &args.positional[1..] {
+        let report = latent_render::highlight_spike::measure(Path::new(file))
+            .map_err(|e| e.to_string())?;
+        println!("{report}");
+    }
     Ok(())
 }
 
@@ -2527,6 +2543,7 @@ fn load_or_render_image(
         precision: req.precision,
         edits: req.edits_override.unwrap_or_default(),
         mode: req.mode,
+        soft_highlights: req.soft_highlights,
     };
     let rendered = latent_render::render(path, &display, &opts).map_err(|e| e.to_string())?;
     let desc = format!(
@@ -2752,7 +2769,7 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
     let highlight_str = args.flag(&["highlight"]).unwrap_or("clip");
     let highlight = HighlightMode::parse(highlight_str).ok_or_else(|| {
         format!(
-            "unknown highlight mode {highlight_str:?} (try clip, unclip, blend, reconstruct, reconstruct:3..9)"
+            "unknown highlight mode {highlight_str:?} (try clip, unclip, blend, reconstruct, reconstruct:3..9, raw)"
         )
     })?;
     let green_matching = args.boolean(&["green-matching"]);
@@ -2800,6 +2817,7 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
         edits_override: edit_overrides(args)?,
         mode,
         max_edge: None,
+        soft_highlights: args.boolean(&["soft-highlights"]),
     })
 }
 

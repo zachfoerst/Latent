@@ -12,8 +12,12 @@ use std::ptr::NonNull;
 use latent_core::error::{Error, Result};
 use latent_core::meta::SourceMetadata;
 
-use crate::decode::{DecodeOptions, DecodeReport, DecodedRaw, EmbeddedPreview, ThumbFormat};
+use crate::decode::{
+    DecodeOptions, DecodeReport, DecodedRaw, EmbeddedPreview, HighlightMode, ThumbFormat,
+    RAW_RECONSTRUCT_CODE,
+};
 use crate::ffi;
+use crate::highlight::{Mosaic, RawHighlightParams, RawHighlightReport};
 
 /// Size of the error buffer handed to the shim. Generous, because these strings end up
 /// in the UI and in bug reports.
@@ -109,6 +113,42 @@ fn status_error(status: i32, path: &Path, detail: String) -> Error {
             detail,
         },
     }
+}
+
+/// Context handed through the shim to [`mosaic_hook`].
+struct HookJob {
+    params: RawHighlightParams,
+    report: Option<RawHighlightReport>,
+}
+
+/// Bridges LibRaw's mosaic callback to [`crate::highlight::process`].
+///
+/// # Safety
+/// `ctx` must be a live `HookJob`, `image` must hold `iwidth * iheight * 4` samples and
+/// `saturation` four floats; the shim guarantees the last two.
+unsafe extern "C" fn mosaic_hook(
+    ctx: *mut c_void,
+    image: *mut u16,
+    iwidth: u32,
+    iheight: u32,
+    filters: u32,
+    shrunk: i32,
+    saturation: *const f32,
+) {
+    // A panic must not unwind into C++; a missing report becomes an error in the caller.
+    let _ = std::panic::catch_unwind(|| {
+        let job = unsafe { &mut *ctx.cast::<HookJob>() };
+        let len = iwidth as usize * iheight as usize;
+        let mosaic = Mosaic {
+            data: unsafe { std::slice::from_raw_parts_mut(image.cast::<[u16; 4]>(), len) },
+            width: iwidth as usize,
+            height: iheight as usize,
+            filters,
+            shrunk: shrunk != 0,
+            saturation: unsafe { *saturation.cast::<[f32; 4]>() },
+        };
+        job.report = crate::highlight::process(mosaic, &job.params);
+    });
 }
 
 /// An owned LibRaw session handle.
@@ -315,6 +355,52 @@ impl RawFile {
     /// Demosaic with an optional camera input ICC profile path (or `"embed"` to instruct
     /// LibRaw to honour an embedded ICC camera profile when present).
     pub fn decode_with_icc_profile(
+        &mut self,
+        options: &DecodeOptions,
+        camera_profile_icc: Option<&Path>,
+    ) -> Result<DecodedRaw> {
+        if options.highlight == HighlightMode::RawReconstruct {
+            let params = RawHighlightParams::default();
+            return self
+                .decode_with_raw_highlights(options, camera_profile_icc, &params)
+                .map(|(decoded, _)| decoded);
+        }
+        self.decode_inner(options, camera_profile_icc)
+    }
+
+    /// Demosaic with Latent's RAW-domain highlight stage ([`crate::highlight`]) in control
+    /// of saturated samples, returning what that stage saw as well as the image.
+    /// `options.highlight` is ignored.
+    pub fn decode_with_raw_highlights(
+        &mut self,
+        options: &DecodeOptions,
+        camera_profile_icc: Option<&Path>,
+        params: &RawHighlightParams,
+    ) -> Result<(DecodedRaw, RawHighlightReport)> {
+        let mut job = HookJob { params: *params, report: None };
+        let session = self.session.as_ptr();
+        // SAFETY: `job` outlives the decode below, which is the only thing that can call
+        // the hook, and the hook is removed before `job` goes out of scope.
+        unsafe {
+            ffi::latent_raw_session_set_mosaic_hook(
+                session,
+                Some(mosaic_hook),
+                (&mut job as *mut HookJob).cast(),
+            )
+        };
+        let decoded = self.decode_inner(options, camera_profile_icc);
+        unsafe { ffi::latent_raw_session_set_mosaic_hook(session, None, std::ptr::null_mut()) };
+        let mut decoded = decoded?;
+        let report = job.report.ok_or_else(|| Error::Engine {
+            context: format!("decode {}", self.path.display()),
+            detail: "the RAW highlight stage did not run on this file".into(),
+        })?;
+        decoded.report.highlight_mode = RAW_RECONSTRUCT_CODE;
+        decoded.report.scene_scale = report.scene_scale;
+        Ok((decoded, report))
+    }
+
+    fn decode_inner(
         &mut self,
         options: &DecodeOptions,
         camera_profile_icc: Option<&Path>,
