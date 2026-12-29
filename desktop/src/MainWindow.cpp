@@ -237,6 +237,10 @@ void MainWindow::refreshDisplayProfile(bool forceRerender) {
     }
 
     m_displayInfo = next;
+    if (iccChanged) {
+        m_model->setSource({m_catalogPath, m_assetPath, m_displayInfo.iccBytes});
+        m_grid->viewport()->update();
+    }
     if ((iccChanged || forceRerender) && !m_activePhotoId.isEmpty()) {
         renderSelected(/*previewQuality=*/true, m_useOverride);
     }
@@ -441,6 +445,7 @@ void MainWindow::buildUi() {
     splitter->addWidget(m_folderList);
 
     m_model = new PhotoListModel(this);
+    m_model->setSource({m_catalogPath, m_assetPath, m_displayInfo.iccBytes});
     m_grid = new QListView(splitter);
     m_grid->setObjectName("photoGrid");
     m_grid->setModel(m_model);
@@ -828,6 +833,7 @@ bool MainWindow::reopenWithCore(Core &&core, const QString &catalogPath, const Q
     m_core = std::move(core);
     m_catalogPath = catalogPath;
     m_assetPath = assetPath;
+    m_model->setSource({m_catalogPath, m_assetPath, m_displayInfo.iccBytes});
     m_sessionFolder = LATENT_SESSION_CAPTURE;
     if (m_folderList) {
         m_folderList->setCurrentRow(0);
@@ -1274,6 +1280,7 @@ void MainWindow::onBackups() {
         // Wait for any in-flight background render worker before closing the live DB.
         waitForRender();
         closeRenderWorker();
+        m_model->closeSource();
         m_core.close();
 
         QApplication::setOverrideCursor(Qt::BusyCursor);
@@ -1292,6 +1299,7 @@ void MainWindow::onBackups() {
             dialog.reject();
             return;
         }
+        m_model->setSource({m_catalogPath, m_assetPath, m_displayInfo.iccBytes});
         if (!ok) {
             QMessageBox::warning(&dialog, QStringLiteral("Restore failed"), err);
             return;

@@ -335,6 +335,96 @@ pub fn try_render_bands_with<F>(
 where
     F: FnMut(&mut [f32]) -> Result<ToneStats>,
 {
+    check_band_geometry(scene_linear, width, height, image)?;
+    let mut worker = BandWorker::new(display, intent, precision, width as usize, BAND_ROWS as usize)?;
+    let mut stats = ToneStats::default();
+    let band_samples = BAND_ROWS as usize * width as usize * 3;
+    if band_samples == 0 {
+        return Ok(stats);
+    }
+    for (src, out) in scene_linear.chunks(band_samples).zip(image.data_mut().chunks_mut(band_samples)) {
+        add_stats(&mut stats, worker.process(src, out, &mut band_to_display_linear)?);
+    }
+    Ok(stats)
+}
+
+fn add_stats(total: &mut ToneStats, part: ToneStats) {
+    total.total_samples += part.total_samples;
+    total.clipped_high += part.clipped_high;
+    total.clipped_low += part.clipped_low;
+}
+
+/// Rows per band in [`render_bands_parallel`]. Smaller than [`BAND_ROWS`] because every
+/// worker owns its own buffers: 32 rows keeps that to a few megabytes per core, and gives
+/// fast and slow cores enough separate pieces to balance between them.
+const PARALLEL_BAND_ROWS: usize = 32;
+
+/// [`render_bands_with`] spread over the available cores.
+///
+/// `make_row_fn` is called once on each worker thread, so the row function it returns may
+/// own scratch space. Every pixel is computed independently, so the image and statistics
+/// are identical to the serial renderer's whatever the core count. One core is left free
+/// so that a render does not starve the UI thread.
+#[allow(clippy::too_many_arguments)]
+pub fn render_bands_parallel<M, F>(
+    scene_linear: &[f32],
+    width: u32,
+    height: u32,
+    display: &DisplayProfile,
+    intent: RenderIntent,
+    precision: DisplayPrecision,
+    image: &mut ImageRgb8,
+    make_row_fn: M,
+) -> Result<ToneStats>
+where
+    M: Fn() -> F + Sync,
+    F: FnMut(&mut [f32]) -> ToneStats,
+{
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = cores.saturating_sub(1).clamp(1, (height as usize).div_ceil(PARALLEL_BAND_ROWS).max(1));
+    if threads == 1 || width == 0 {
+        return render_bands_with(
+            scene_linear, width, height, display, intent, precision, image, make_row_fn(),
+        );
+    }
+    check_band_geometry(scene_linear, width, height, image)?;
+
+    let row_samples = width as usize * 3;
+    let band_samples = PARALLEL_BAND_ROWS * row_samples;
+    let bands = std::sync::Mutex::new(
+        scene_linear.chunks(band_samples).zip(image.data_mut().chunks_mut(band_samples)),
+    );
+    let run = || -> Result<ToneStats> {
+        // An lcms2 transform must not be applied from two threads, so each worker has one.
+        let mut worker =
+            BandWorker::new(display, intent, precision, width as usize, PARALLEL_BAND_ROWS)?;
+        let mut row_fn = make_row_fn();
+        let mut stats = ToneStats::default();
+        loop {
+            let next = bands.lock().expect("band queue").next();
+            let Some((src, out)) = next else { return Ok(stats) };
+            let part = worker.process(src, out, &mut |band: &mut [f32]| {
+                let mut band_stats = ToneStats::default();
+                for row in band.chunks_exact_mut(row_samples) {
+                    add_stats(&mut band_stats, row_fn(row));
+                }
+                Ok(band_stats)
+            })?;
+            add_stats(&mut stats, part);
+        }
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(&run)).collect();
+        let mut total = ToneStats::default();
+        for worker in workers {
+            let part = worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            add_stats(&mut total, part);
+        }
+        Ok(total)
+    })
+}
+
+fn check_band_geometry(scene_linear: &[f32], width: u32, height: u32, image: &ImageRgb8) -> Result<()> {
     let expected = width as usize * height as usize * 3;
     if scene_linear.len() != expected || image.width() != width || image.height() != height {
         return Err(Error::InvalidArgument(format!(
@@ -344,64 +434,84 @@ where
             image.height()
         )));
     }
-    let encoded_input = matches!(precision, DisplayPrecision::Display8);
-    let (src_profile, src_format) = if encoded_input {
-        (
-            Some(crate::cms::working_space_display_referred_profile()?),
-            PixelFormat::U8,
-        )
-    } else {
-        // 16-bit linear input, 8-bit output.
-        (None, PixelFormat::U16)
-    };
-    let xform = Transform::new(src_profile.as_ref(), display.icc(), intent, src_format, PixelFormat::U8)?;
+    Ok(())
+}
 
-    let row_pixels = width as usize;
-    let band_pixels = (BAND_ROWS as usize) * row_pixels;
-    // One reusable buffer for whatever numeric format the chosen precision hands to lcms2.
-    let mut pixel_buf: Vec<u8> = vec![0u8; band_pixels * 3 * if encoded_input { 1 } else { 2 }];
-    let mut band_buf: Vec<f32> = vec![0.0; band_pixels * 3];
-    let lut = if encoded_input { Some(srgb_oetf_lut()) } else { None };
-    let mut stats = ToneStats::default();
+/// The Little CMS transform and reusable buffers needed to render one band at a time.
+struct BandWorker {
+    xform: Transform,
+    encoded_input: bool,
+    /// Whatever numeric format the chosen precision hands to lcms2: 8-bit encoded or
+    /// 16-bit linear. Only the matching buffer is allocated.
+    buf8: Vec<u8>,
+    buf16: Vec<u16>,
+    band: Vec<f32>,
+}
 
-    for y0 in (0..height).step_by(BAND_ROWS as usize) {
-        let rows = BAND_ROWS.min(height - y0) as usize;
-        let pixels = rows * row_pixels;
-        let band_start = (y0 as usize) * row_pixels * 3;
-        let band = &mut band_buf[..pixels * 3];
-        band.copy_from_slice(&scene_linear[band_start..band_start + pixels * 3]);
-        let clipped = band_to_display_linear(band)?;
-        stats.total_samples += clipped.total_samples;
-        stats.clipped_high += clipped.clipped_high;
-        stats.clipped_low += clipped.clipped_low;
+impl BandWorker {
+    fn new(
+        display: &DisplayProfile,
+        intent: RenderIntent,
+        precision: DisplayPrecision,
+        row_pixels: usize,
+        max_rows: usize,
+    ) -> Result<Self> {
+        let encoded_input = matches!(precision, DisplayPrecision::Display8);
+        let (src_profile, src_format) = if encoded_input {
+            (
+                Some(crate::cms::working_space_display_referred_profile()?),
+                PixelFormat::U8,
+            )
+        } else {
+            // 16-bit linear input, 8-bit output.
+            (None, PixelFormat::U16)
+        };
+        let xform =
+            Transform::new(src_profile.as_ref(), display.icc(), intent, src_format, PixelFormat::U8)?;
+        let samples = row_pixels * max_rows * 3;
+        Ok(BandWorker {
+            xform,
+            encoded_input,
+            buf8: vec![0; if encoded_input { samples } else { 0 }],
+            buf16: vec![0; if encoded_input { 0 } else { samples }],
+            band: vec![0.0; samples],
+        })
+    }
 
-        let out_rows = &mut image.data_mut()[band_start..band_start + pixels * 3];
-        if let Some(lut) = lut {
+    /// Render the scene-linear samples `src` into the same-sized 8-bit `out`.
+    fn process<F>(&mut self, src: &[f32], out: &mut [u8], to_display_linear: &mut F) -> Result<ToneStats>
+    where
+        F: FnMut(&mut [f32]) -> Result<ToneStats>,
+    {
+        let samples = src.len();
+        let pixels = (samples / 3) as u32;
+        let band = &mut self.band[..samples];
+        band.copy_from_slice(src);
+        let stats = to_display_linear(band)?;
+        if self.encoded_input {
             // Encode display-linear to sRGB-encoded 8-bit through the LUT. The index is the
             // linear value at 16-bit resolution, far finer than the 8-bit perceptual output.
-            for (out, value) in pixel_buf[..pixels * 3].iter_mut().zip(band.iter()) {
+            let lut = srgb_oetf_lut();
+            let buf = &mut self.buf8[..samples];
+            for (slot, value) in buf.iter_mut().zip(band.iter()) {
                 let idx = (*value * 65535.0).round().clamp(0.0, 65535.0) as usize;
-                *out = lut[idx];
+                *slot = lut[idx];
             }
-            xform.apply(&pixel_buf[..pixels * 3], out_rows, pixels as u32)?;
+            self.xform.apply(buf, out, pixels)?;
         } else {
             // Quantise display-linear floats to 16-bit samples. `TYPE_RGB_16` is used
             // without lcms2's byte-swap flag, so samples are handed over in the host's
             // native byte order — see the byte-order test in `cms.rs`, which pins this
             // against the real library. Byte-swapping here would not fail loudly; it would
             // render 18% grey as roughly 30% and look like a broken tone curve.
-            let u16_buf: &mut [u16] = unsafe {
-                std::slice::from_raw_parts_mut(pixel_buf.as_mut_ptr().cast::<u16>(), pixels * 3)
-            };
-            for (out, value) in u16_buf.iter_mut().zip(band.iter()) {
-                let scaled = (*value * 65535.0).round();
-                *out = scaled.clamp(0.0, 65535.0) as u16;
+            let buf = &mut self.buf16[..samples];
+            for (slot, value) in buf.iter_mut().zip(band.iter()) {
+                *slot = (*value * 65535.0).round().clamp(0.0, 65535.0) as u16;
             }
-            xform.apply_u16_to_rgb8(u16_buf, out_rows, pixels as u32)?;
+            self.xform.apply_u16_to_rgb8(buf, out, pixels)?;
         }
+        Ok(stats)
     }
-
-    Ok(stats)
 }
 
 fn render_bands(
@@ -414,13 +524,12 @@ fn render_bands(
 ) -> Result<ToneStats> {
     let width = scene_linear.width();
     let height = scene_linear.height();
-    let mut scratch: Vec<f32> = Vec::with_capacity(width as usize * 3);
     let precision = if encoded_input {
         DisplayPrecision::Display8
     } else {
         DisplayPrecision::High
     };
-    render_bands_with(
+    render_bands_parallel(
         scene_linear.data(),
         width,
         height,
@@ -428,10 +537,13 @@ fn render_bands(
         intent,
         precision,
         image,
-        |row| {
-            scratch.clear();
-            scratch.extend_from_slice(row);
-            tone.apply_slice(&scratch, row)
+        || {
+            let mut scratch: Vec<f32> = Vec::with_capacity(width as usize * 3);
+            move |row: &mut [f32]| {
+                scratch.clear();
+                scratch.extend_from_slice(row);
+                tone.apply_slice(&scratch, row)
+            }
         },
     )
 }
@@ -587,6 +699,31 @@ mod tests {
             px.copy_from_slice(&[v, v * 0.8, v * 0.6]);
         }
         img
+    }
+
+    #[test]
+    fn parallel_bands_match_the_serial_renderer_exactly() {
+        // 101 rows: several parallel bands plus a partial one at the end.
+        let scene = gradient(67, 101);
+        let tone = DisplayTransform { reference_white: 0.5, ..Default::default() };
+        let row_fn = || {
+            let mut scratch = Vec::new();
+            move |row: &mut [f32]| {
+                scratch.clear();
+                scratch.extend_from_slice(row);
+                tone.apply_slice(&scratch, row)
+            }
+        };
+        let display = DisplayProfile::srgb_fallback();
+        for precision in [DisplayPrecision::Display8, DisplayPrecision::High] {
+            let intent = RenderIntent::RelativeColorimetric;
+            let mut serial = ImageRgb8::new(67, 101);
+            let mut parallel = ImageRgb8::new(67, 101);
+            let a = render_bands_with(scene.data(), 67, 101, &display, intent, precision, &mut serial, row_fn()).unwrap();
+            let b = render_bands_parallel(scene.data(), 67, 101, &display, intent, precision, &mut parallel, row_fn).unwrap();
+            assert_eq!(serial, parallel, "{precision:?}");
+            assert_eq!(a, b, "{precision:?}");
+        }
     }
 
     #[test]
