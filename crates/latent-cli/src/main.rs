@@ -142,6 +142,8 @@ RENDER OPTIONS
     --intent <name>       relative | perceptual | absolute (default: relative)
     --highlight <mode>    clip | unclip | blend | reconstruct[:3..9] | raw (default: clip)
                           raw = experimental RAW-domain reconstruction
+                          Also applies to export, batch-export, import thumbnails,
+                          bench, compare, baseline and info --decode
     --soft-highlights     experimental: negative --highlights uses a soft roll-off (CPU)
     --camera-profile <p>  Calibrated camera profile (.json AP1 matrix or .icc/.icm input)
     --lut <path>          Apply a .cube (1D/3D) or .3dl LUT during render
@@ -348,11 +350,28 @@ impl Args {
     }
 
     fn open_library(&self) -> Result<Library, String> {
+        let highlight = self.highlight()?;
         let icc = self.display_icc()?;
-        if let Some(session) = self.flag(&["session"]) {
-            return Library::open_session(Path::new(session), icc).map_err(|e| e.to_string());
+        let mut library = match self.flag(&["session"]) {
+            Some(session) => Library::open_session(Path::new(session), icc),
+            None => Library::open(&self.catalog(), &self.assets(), icc),
         }
-        Library::open(&self.catalog(), &self.assets(), icc).map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        library.set_highlight_mode(highlight);
+        Ok(library)
+    }
+
+    /// `--highlight`, which means the same thing to every command that decodes a RAW file.
+    fn highlight(&self) -> Result<HighlightMode, String> {
+        const MODES: &str = "clip, unclip, blend, reconstruct, reconstruct:3..9, raw";
+        if self.boolean(&["highlight"]) {
+            return Err(format!("--highlight needs a mode ({MODES})"));
+        }
+        let Some(name) = self.flag(&["highlight"]) else {
+            return Ok(HighlightMode::default());
+        };
+        HighlightMode::parse(name)
+            .ok_or_else(|| format!("unknown highlight mode {name:?} (try {MODES})"))
     }
 
     fn sessions_root(&self) -> PathBuf {
@@ -1704,7 +1723,7 @@ fn cmd_info(args: &Args) -> Result<(), String> {
         println!("Decoding (this reads the whole file)...");
         let library = args.open_library()?;
         let rendered = library
-            .render_path(&path, &RenderRequest::default())
+            .render_path(&path, &RenderRequest::default().with_highlight(library.highlight_mode()))
             .map_err(|e| e.to_string())?;
         print!("{}", rendered.report.describe());
     }
@@ -2766,12 +2785,7 @@ fn render_request(args: &Args) -> Result<RenderRequest, String> {
             "unknown demosaic {demosaic_str:?} (try fast, vng, ppg, ahd, dcb, dht, aahd, best)"
         )
     })?;
-    let highlight_str = args.flag(&["highlight"]).unwrap_or("clip");
-    let highlight = HighlightMode::parse(highlight_str).ok_or_else(|| {
-        format!(
-            "unknown highlight mode {highlight_str:?} (try clip, unclip, blend, reconstruct, reconstruct:3..9, raw)"
-        )
-    })?;
+    let highlight = args.highlight()?;
     let green_matching = args.boolean(&["green-matching"]);
     let intent = match args.flag(&["intent"]).unwrap_or("relative") {
         "relative" => RenderIntent::RelativeColorimetric,

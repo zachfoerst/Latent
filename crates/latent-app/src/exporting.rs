@@ -23,7 +23,7 @@ use latent_render::export::{export_image_with_metadata, ExportFormat};
 use latent_render::recipe::{
     apply_recipe_postprocess, ExportConflictPolicy, ExportRecipe,
 };
-use latent_render::{decode_to_working_space, DecodeOptions};
+use latent_render::decode_to_working_space;
 
 use crate::Library;
 
@@ -215,7 +215,7 @@ impl Library {
         if dest.exists() && latent_render::identify(dest).is_ok() {
             return Err(Error::io(dest, "the export destination is an original image"));
         }
-        let working = decode_to_working_space(source, &DecodeOptions::full_quality())?;
+        let working = decode_to_working_space(source, &self.full_quality_decode())?;
 
         // The profile embedded in the file is the same bytes the transform renders against.
         let icc = profile.icc_bytes()?;
@@ -312,7 +312,7 @@ impl Library {
         if dest.exists() && latent_render::identify(dest).is_ok() {
             return Err(Error::io(dest, "the export destination is an original image"));
         }
-        let working = decode_to_working_space(source, &DecodeOptions::full_quality())?;
+        let working = decode_to_working_space(source, &self.full_quality_decode())?;
 
         let profile = recipe.profile.to_export_profile();
         let format = recipe.container.to_export_format();

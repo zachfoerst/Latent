@@ -11,7 +11,7 @@ use latent_app::Library;
 use latent_color::exposure::analyse_default;
 use latent_core::PhotoId;
 use latent_edit::{EditParams, OutputSpace};
-use latent_render::{decode_to_working_space, DecodeOptions};
+use latent_render::{decode_to_working_space, DecodeOptions, HighlightMode};
 use latent_smartpreview::SourceInfo;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -70,10 +70,11 @@ pub struct ShareReport {
 }
 
 /// Build the smart preview for one original and return its bytes and report pieces.
-pub fn build_smart_preview(path: &Path, asset_id: &str, long_edge: u32) -> Result<(Vec<u8>, ShareReport), String> {
+pub fn build_smart_preview(path: &Path, asset_id: &str, long_edge: u32, highlight: HighlightMode) -> Result<(Vec<u8>, ShareReport), String> {
+    let decode = DecodeOptions { highlight, ..DecodeOptions::full_quality() };
     let t = Instant::now();
     // Same decode the desktop full-quality render uses, so the proxy carries the same light.
-    let working = decode_to_working_space(path, &DecodeOptions::full_quality()).map_err(|e| e.to_string())?;
+    let working = decode_to_working_space(path, &decode).map_err(|e| e.to_string())?;
     let decode_ms = t.elapsed().as_millis();
     let stats = analyse_default(&working.image);
     let content_hash = latent_core::hash_file(path).map_err(|e| e.to_string())?;
@@ -161,8 +162,9 @@ pub fn render_preview(lsp: &Path, params: &EditParams, max: u32) -> Result<laten
 /// Render the synchronised edits of an asset from its **original** at full resolution,
 /// through the same edit kernel. This is the Mac-side proof that a phone edit lands on the
 /// real RAW (spec §2 acceptance step 6), pending the desktop export path from phase 2.
-pub fn render_full(original: &Path, params: &EditParams) -> Result<latent_edit::Rendered, String> {
-    let working = decode_to_working_space(original, &DecodeOptions::full_quality()).map_err(|e| e.to_string())?;
+pub fn render_full(original: &Path, params: &EditParams, highlight: HighlightMode) -> Result<latent_edit::Rendered, String> {
+    let decode = DecodeOptions { highlight, ..DecodeOptions::full_quality() };
+    let working = decode_to_working_space(original, &decode).map_err(|e| e.to_string())?;
     let rw = analyse_default(&working.image).reference_white;
     let scene = latent_edit::SceneImage { width: working.image.width(), height: working.image.height(), data: working.image.data(), reference_white: rw };
     Ok(latent_edit::render(&scene, params, u32::MAX, u32::MAX, OutputSpace::Srgb))

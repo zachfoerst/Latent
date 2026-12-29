@@ -43,7 +43,7 @@ use latent_core::PhotoId;
 
 /// ABI version. Bumped for any breaking change to this interface; the shell refuses to run
 /// against a core whose version does not match.
-pub const ABI_VERSION: i32 = 11;
+pub const ABI_VERSION: i32 = 12;
 
 /// Success.
 pub const LATENT_OK: i32 = 0;
@@ -388,6 +388,30 @@ pub unsafe extern "C" fn latent_library_open_session(
     match result {
         Ok(b) => Box::into_raw(b).cast::<c_void>(),
         Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Set the highlight mode for every decode this handle starts: renders, exports, generated
+/// thumbnails and smart previews. `mode` takes the CLI's `--highlight` names. The default is
+/// `clip`; the setting is not stored.
+#[no_mangle]
+pub unsafe extern "C" fn latent_library_set_highlight(
+    handle: *mut c_void,
+    mode: *const c_char,
+) -> i32 {
+    match guard("latent_library_set_highlight", || {
+        let name = cstr_to_str(mode)?;
+        let mode = latent_app::HighlightMode::parse(&name).ok_or_else(|| {
+            format!(
+                "unknown highlight mode {name:?} (try clip, unclip, blend, reconstruct, \
+                 reconstruct:3..9, raw)"
+            )
+        })?;
+        as_library(handle)?.library_ref_mut()?.set_highlight_mode(mode);
+        Ok(LATENT_OK)
+    }) {
+        Ok(v) => v,
+        Err(c) => c,
     }
 }
 
@@ -2701,7 +2725,7 @@ pub unsafe extern "C" fn latent_library_render(
             ExposureMode::Auto
         };
         let rendered = lib
-            .render(&id, &build_request(&req, exposure_mode, intent(req.intent)?)?)
+            .render(&id, &build_request(&req, exposure_mode, intent(req.intent)?, lib.highlight_mode())?)
             .map_err(|e| e.to_string())?;
         let report_text = CString::new(rendered.report.describe()).map_err(|e| e.to_string())?;
         Ok(Box::new(RenderHandle {
@@ -2737,7 +2761,7 @@ pub unsafe extern "C" fn latent_library_render_path(
             ExposureMode::Auto
         };
         let rendered = lib
-            .render_path(&p, &build_request(&req, exposure_mode, intent(req.intent)?)?)
+            .render_path(&p, &build_request(&req, exposure_mode, intent(req.intent)?, lib.highlight_mode())?)
             .map_err(|e| e.to_string())?;
         let report_text = CString::new(rendered.report.describe()).map_err(|e| e.to_string())?;
         Ok(Box::new(RenderHandle {
@@ -2756,6 +2780,7 @@ fn build_request(
     req: &LatentRenderRequest,
     exposure_mode: ExposureMode,
     intent: RenderIntent,
+    highlight: latent_app::HighlightMode,
 ) -> Result<RenderRequest, String> {
     let mut base = if req.preview_quality != 0 {
         RenderRequest::interactive()
@@ -2784,7 +2809,7 @@ fn build_request(
         intent,
         precision,
         edits_override,
-        ..base
+        ..base.with_highlight(highlight)
     })
 }
 
@@ -5395,6 +5420,85 @@ mod tests {
         assert_eq!(avail.checked, 2);
         assert_eq!(avail.online, 2);
         assert_eq!(avail.missing, 0);
+    }
+
+    /// The desktop shell renders and exports through these calls.
+    #[test]
+    fn the_highlight_mode_reaches_renders_and_exports_and_defaults_to_clip() {
+        let h = Harness::new("highlight");
+        let path = h.photo("a.dng", 8000);
+        let spec = FixtureSpec {
+            width: 128,
+            height: 96,
+            cfa: Cfa::Grbg,
+            pattern: Pattern::HueSweep { max: 16383 },
+            white_level: 16383,
+            as_shot_neutral: [0.5, 1.0, 0.6],
+            ..Default::default()
+        };
+        latent_dng_fixture::write_dng(&path, &spec).unwrap();
+        let id = CString::new(h.first_id(h.import())).unwrap();
+        let dest = h.dir.join("out.tif");
+        let c_dest = CString::new(dest.display().to_string()).unwrap();
+        let c_path = CString::new(path.display().to_string()).unwrap();
+        let set = |mode: &str| {
+            let mode = CString::new(mode).unwrap();
+            unsafe { latent_library_set_highlight(h.handle, mode.as_ptr()) }
+        };
+        // Full, interactive and by-path renders, then an export.
+        let outputs = || {
+            let preview = LatentRenderRequest { preview_quality: 1, ..Default::default() };
+            let full = LatentRenderRequest::default();
+            let handles = unsafe {
+                [
+                    latent_library_render(h.handle, id.as_ptr(), &full),
+                    latent_library_render(h.handle, id.as_ptr(), &preview),
+                    latent_library_render_path(h.handle, c_path.as_ptr(), &full),
+                ]
+            };
+            let mut out: Vec<Vec<u8>> = handles
+                .into_iter()
+                .map(|r| {
+                    assert!(!r.is_null(), "render failed: {}", h.err());
+                    let mut len = 0usize;
+                    let pixels = unsafe {
+                        std::slice::from_raw_parts(latent_render_rgb(r, &mut len), len).to_vec()
+                    };
+                    unsafe { latent_render_free(r) };
+                    pixels
+                })
+                .collect();
+            let rc = unsafe {
+                latent_library_export_with_metadata(
+                    h.handle,
+                    id.as_ptr(),
+                    c_dest.as_ptr(),
+                    LATENT_EXPORT_TIFF16,
+                    0,
+                    LATENT_META_STRIP_ALL,
+                    LATENT_EXPORT_PROFILE_SRGB,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, LATENT_OK, "{}", h.err());
+            let mut bytes = fs::read(&dest).unwrap();
+            // Zero the embedded profile's creation time, which differs between runs.
+            let at = bytes.windows(4).position(|w| w == b"acsp").expect("an ICC profile");
+            bytes[at - 12..at].fill(0);
+            out.push(bytes);
+            out
+        };
+
+        let default = outputs();
+        assert_eq!(set("raw"), LATENT_OK, "{}", h.err());
+        let raw = outputs();
+        for (i, (before, after)) in default.iter().zip(&raw).enumerate() {
+            assert_ne!(before, after, "output {i} ignored the highlight mode");
+        }
+        assert_eq!(set("nope"), LATENT_ERR);
+        assert!(h.err().contains("unknown highlight mode"), "{}", h.err());
+        assert_eq!(set("clip"), LATENT_OK);
+        assert_eq!(outputs(), default);
     }
 
     #[test]

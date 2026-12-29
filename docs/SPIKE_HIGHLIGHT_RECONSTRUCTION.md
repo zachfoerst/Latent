@@ -56,6 +56,30 @@ are colour error before → after; luminance error in stops before → after.
 
 Decode time on P1022779, one run each with nothing else of ours running: 0.64 s default, 0.69 s with reconstruction.
 
+## Where the flag applies
+
+`--highlight <mode>` has one meaning everywhere, defaults to `clip`, and is not stored.
+
+| Program | Paths |
+|---|---|
+| `latent` | render, export, batch-export, recipes, import thumbnails, bench, compare, baseline, `info --decode` |
+| `latent-syncd` | import thumbnails, share, share-all, render-full |
+| Desktop app (`Latent --highlight raw`) | interactive and full renders, exports, comparisons, import thumbnails, sharing |
+
+Things to know:
+
+- Thumbnails and smart previews already made keep their mode. Share a photo again to replace its
+  smart preview. The iPhone app and `latent-syncd render` draw whatever the smart preview holds.
+- Camera-embedded previews are not Latent renders, so the flag does not affect them.
+- The import option that verifies files can be decoded keeps the default, so an unsupported sensor
+  layout is not reported as a damaged file.
+- `demosaic-bench` compares fixed modes and ignores the flag.
+- `--soft-highlights` is unchanged: `latent render`, `bench`, `compare` and `baseline` only.
+
+Default output was compared with commit 9c7fa6f on the six test files (CLI render at full and half
+size, 16-bit TIFF export, smart preview, `render-full`, and both desktop render sizes): 42 of 42
+byte-identical, ignoring the creation time in exported ICC profiles. With `raw`, all 42 changed.
+
 ## What did not work
 
 - **The soft roll-off is not better than the existing Highlights slider.** On the P1022779 sky at
@@ -73,7 +97,6 @@ Decode time on P1022779, one run each with nothing else of ours running: 0.64 s 
 - Bayer only. Other sensors return an error in this mode. One camera model tested.
 - Samples are stored about 4x darker in LibRaw's 16-bit buffers to make headroom, so roughly one
   output code per raw code. Effect on deep shadows not measured.
-- Export, sync, smart previews and the desktop UI still use the default decode.
 - The GPU path has no soft roll-off; those renders run on the CPU and the report says so.
 
 ## Licensing
@@ -84,8 +107,8 @@ callback API, under its existing LGPL-2.1/CDDL-1.0 terms. No new dependency.
 ## Recommendation
 
 Take the reconstruction forward and drop the soft roll-off. Before making it the default: test more
-cameras and saturated coloured lights, measure shadow precision, and route export, sync and previews
-through the same decode so they match.
+cameras and saturated coloured lights, and measure shadow precision. All six test files are from one
+camera, so files from others are still needed.
 
 ## Backing out
 

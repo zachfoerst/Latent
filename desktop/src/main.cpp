@@ -61,6 +61,13 @@ int main(int argc, char *argv[]) {
         QStringLiteral("dir"));
     parser.addOption(catalogOpt);
     parser.addOption(assetsOpt);
+    const QCommandLineOption highlightOpt(
+        QStringLiteral("highlight"),
+        QStringLiteral("Highlight handling for renders, exports, thumbnails and shared previews: "
+                       "clip, unclip, blend, reconstruct[:3..9] or raw (experimental RAW-domain "
+                       "reconstruction). Default: clip."),
+        QStringLiteral("mode"));
+    parser.addOption(highlightOpt);
     parser.process(app);
 
     QString abiDetail;
@@ -78,6 +85,10 @@ int main(int argc, char *argv[]) {
     // inspects the specific monitor hosting the window and re-reads the ICC profile
     // automatically whenever the window moves between displays or a profile changes.
     const latent::DisplayProfileInfo initialDisplay = latent::macosMainDisplayProfile();
+
+    if (parser.isSet(highlightOpt)) {
+        latent::Core::setHighlightMode(parser.value(highlightOpt));
+    }
 
     QDir().mkpath(QFileInfo(catalogPath).absolutePath());
     QDir().mkpath(assetDir);
