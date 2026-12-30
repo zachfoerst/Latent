@@ -11,6 +11,7 @@
 #include <QListView>
 #include <QMessageBox>
 #include <QProcess>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QElapsedTimer>
 #include <QTableWidget>
@@ -206,4 +207,26 @@ int main(int argc, char **argv) {
                more);
     CHECK(grid->model()->rowCount() == 3);
     QThreadPool::globalInstance()->waitForDone();
+
+    // The highlight mode reaches the viewer's own render handle, and only when asked for.
+    const auto reportSays = [&](const QString &text) {
+        MainWindow viewer(catalog, assets, {}, {});
+        viewer.show();
+        auto *photos = viewer.findChild<QListView *>("photoGrid");
+        photos->setCurrentIndex(photos->model()->index(0, 0));
+        const bool found = waitFor([&] {
+            for (auto *pane : viewer.findChildren<QPlainTextEdit *>())
+                if (pane->toPlainText().contains(text)) return true;
+            return false;
+        });
+        QThreadPool::globalInstance()->waitForDone();
+        return found;
+    };
+    CHECK(reportSays("highlight=-H 0,"));
+    Core::setHighlightMode("raw");
+    CHECK(reportSays("highlight=-H 100,"));
+    Core::setHighlightMode("nope");
+    Core rejected;
+    CHECK(!Core::open(catalog, assets, {}, &rejected, &error));
+    CHECK(error.contains("unknown highlight mode"));
 }

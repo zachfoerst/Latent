@@ -295,6 +295,10 @@ public:
     Core(Core &&) = default;
     Core &operator=(Core &&) = default;
 
+    /// Highlight mode (`--highlight` names) for every handle opened from now on, so the UI,
+    /// render and background handles agree. Call before opening any. Unset means default.
+    static void setHighlightMode(const QString &mode);
+
     /// Open a catalog. On failure returns false and sets `error`.
     static bool open(const QString &catalogPath, const QString &assetDir,
                      const QByteArray &displayIcc, Core *out, QString *error);

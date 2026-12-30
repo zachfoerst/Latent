@@ -938,6 +938,7 @@ fn all_highlight_recovery_modes_decode_and_report_accurately() {
         latent_raw::HighlightMode::Reconstruct(3),
         latent_raw::HighlightMode::Reconstruct(5),
         latent_raw::HighlightMode::Reconstruct(9),
+        latent_raw::HighlightMode::RawReconstruct,
     ];
     for mode in modes {
         let opts = DecodeOptions {

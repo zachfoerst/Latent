@@ -66,9 +66,14 @@ fn find_photo(lib: &Library, needle: &str) -> Result<PhotoSummary> {
     }
 }
 
-fn build_smart_preview(path: &Path, asset_id: &str, long_edge: u32) -> Result<(Vec<u8>, ShareReport)> {
+fn build_smart_preview(
+    path: &Path,
+    asset_id: &str,
+    long_edge: u32,
+    decode: &DecodeOptions,
+) -> Result<(Vec<u8>, ShareReport)> {
     let t = Instant::now();
-    let working = decode_to_working_space(path, &DecodeOptions::full_quality())
+    let working = decode_to_working_space(path, decode)
         .map_err(|e| Error::InvalidArgument(e.to_string()))?;
     let decode_ms = t.elapsed().as_millis();
     let stats = analyse_default(&working.image);
@@ -183,7 +188,8 @@ impl Library {
     pub fn share_photo(&mut self, needle: &str, long_edge: u32) -> Result<ShareReport> {
         let photo = find_photo(self, needle)?;
         let id = photo.photo_id.to_hex();
-        let (bytes, report) = build_smart_preview(&photo.path, &id, long_edge)?;
+        let (bytes, report) =
+            build_smart_preview(&photo.path, &id, long_edge, &self.full_quality_decode())?;
         let dir = previews_dir(&self.edit_store_path);
         latent_sync::create_state_dir(&dir).map_err(|e| Error::io(&dir, e))?;
         let out = dir.join(format!("{id}.lsp"));

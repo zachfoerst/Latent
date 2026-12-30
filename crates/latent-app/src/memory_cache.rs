@@ -169,6 +169,9 @@ pub fn render_cache_key(
         RenderMode::Cpu => 0,
         RenderMode::Gpu => 1,
     });
+    // Highlight mode, green matching and the camera matrix also change the pixels.
+    payload.extend_from_slice(format!("{:?}", request.decode).as_bytes());
+    payload.push(u8::from(request.soft_highlights));
     let edits = request.edits_override.unwrap_or_default();
     payload.extend_from_slice(edits.to_json().as_bytes());
     payload.push(0);
@@ -324,6 +327,20 @@ mod tests {
         fn has(&self, key: &str) -> bool {
             self.entries.contains_key(key)
         }
+    }
+
+    #[test]
+    fn render_key_separates_highlight_settings() {
+        let key = |request: &RenderRequest| {
+            render_cache_key(Path::new("/a.rw2"), request, &DisplayProfile::srgb_fallback())
+        };
+        let base = RenderRequest::default();
+        let mut raw = base;
+        raw.decode.highlight = latent_render::HighlightMode::RawReconstruct;
+        let soft = RenderRequest { soft_highlights: true, ..base };
+        assert_eq!(key(&base), key(&base));
+        assert_ne!(key(&base), key(&raw));
+        assert_ne!(key(&base), key(&soft));
     }
 
     #[test]

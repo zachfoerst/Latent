@@ -244,6 +244,19 @@ impl EditKernel {
         }
     }
 
+    /// Drive recovery with the tone stage's soft roll-off instead of the fixed ±1.25-stop
+    /// highlights zone. Only negative Highlights change; positive values and every other
+    /// control behave as before. Experimental and CPU-only: the GPU shader has no
+    /// equivalent, so [`Self::gpu_parts`] does not describe a kernel built this way.
+    pub fn with_soft_highlights(mut self) -> Self {
+        if self.highlights < 0.0 {
+            self.tone.highlight_rolloff = (-self.highlights).min(1.0);
+            self.highlights = 0.0;
+            self.has_tonal = self.shadows != 0.0 || self.whites != 0.0 || self.blacks != 0.0;
+        }
+        self
+    }
+
     /// Scene-linear AP1 in → display-linear AP1 (0..1) out, in place on a row of RGB.
     /// Returns the tone/clamp statistics for the row, so a caller that bands its
     /// Little CMS transform can still report what clipped.

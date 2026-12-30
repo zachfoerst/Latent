@@ -87,3 +87,50 @@ fn library_commands_persist_between_processes() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn highlight_flag_reaches_export_and_is_validated() {
+    let root = std::env::temp_dir().join(format!("latent-cli-highlight-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_latent"))
+            .current_dir(&root)
+            .env("LATENT_DATA_DIR", root.join("data"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let spec = latent_dng_fixture::FixtureSpec {
+        width: 128,
+        height: 96,
+        pattern: latent_dng_fixture::Pattern::HueSweep { max: 16383 },
+        white_level: 16383,
+        as_shot_neutral: [0.5, 1.0, 0.6],
+        ..Default::default()
+    };
+    fs::create_dir(root.join("photos")).unwrap();
+    latent_dng_fixture::write_dng(&root.join("photos/a.dng"), &spec).unwrap();
+    assert!(run(&["import", "photos"]).status.success());
+    let export = |name: &str, extra: &[&str]| {
+        let mut args = vec!["export", "photos/a.dng", "-o", name, "--strip-metadata"];
+        args.extend(extra);
+        let result = run(&args);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let mut bytes = fs::read(root.join(name)).unwrap();
+        // Zero the embedded profile's creation time, which differs between runs.
+        let at = bytes.windows(4).position(|w| w == b"acsp").expect("an ICC profile");
+        bytes[at - 12..at].fill(0);
+        bytes
+    };
+    let default = export("default.tif", &[]);
+    assert_eq!(default, export("clip.tif", &["--highlight", "clip"]));
+    assert_ne!(default, export("raw.tif", &["--highlight", "raw"]));
+    for bad in [&["--highlight", "nope"][..], &["--highlight"][..]] {
+        let mut args = vec!["export", "photos/a.dng", "-o", "bad.tif"];
+        args.extend(bad);
+        assert!(!run(&args).status.success(), "{bad:?} was accepted");
+        assert!(!root.join("bad.tif").exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}

@@ -457,6 +457,10 @@ pub struct RenderRequest {
     /// many pixels before tone mapping. Used by the interactive desktop preview so a
     /// slider tick does not tone-map a 44 MP frame. `None` keeps the decoded size.
     pub max_edge: Option<u32>,
+    /// Route negative Highlights through the soft roll-off in the tone stage
+    /// ([`latent_edit::EditKernel::with_soft_highlights`]). Experimental, off by default,
+    /// and rendered on the CPU.
+    pub soft_highlights: bool,
 }
 
 impl Default for RenderRequest {
@@ -470,6 +474,7 @@ impl Default for RenderRequest {
             edits_override: None,
             mode: latent_render::RenderMode::default(),
             max_edge: None,
+            soft_highlights: false,
         }
     }
 }
@@ -506,6 +511,13 @@ impl RenderRequest {
         self.decode.half_size
     }
 
+    /// The same request with another highlight mode. Requests are explicit: to follow the
+    /// library's setting, pass [`Library::highlight_mode`].
+    pub fn with_highlight(mut self, highlight: HighlightMode) -> Self {
+        self.decode.highlight = highlight;
+        self
+    }
+
     fn to_render_options(&self) -> RenderOptions {
         RenderOptions {
             decode: self.decode,
@@ -515,6 +527,7 @@ impl RenderRequest {
             precision: self.precision,
             edits: self.edits_override.clone().unwrap_or_default(),
             mode: self.mode,
+            soft_highlights: self.soft_highlights,
         }
     }
 }
@@ -547,6 +560,8 @@ pub struct Library {
     working_cache: Mutex<memory_cache::WorkingImageCache>,
     /// Shared background-task concurrency gate (P2-7).
     background_limit: Arc<ConcurrencyLimit>,
+    /// See [`Library::set_highlight_mode`].
+    highlight: HighlightMode,
 }
 
 impl Library {
@@ -606,6 +621,7 @@ impl Library {
                 u64::from(AUTOMATIC_MEMORY_BUDGET_MB) * 1024 * 1024,
             )),
             background_limit: ConcurrencyLimit::new(DEFAULT_BACKGROUND_CONCURRENCY),
+            highlight: HighlightMode::default(),
         };
         lib.import_legacy_edits()?;
         let prefs = prefs::Preferences::load(&lib)?;
@@ -650,6 +666,23 @@ impl Library {
         )?;
         lib.session = Some(SessionContext { paths });
         Ok(lib)
+    }
+
+    /// Highlight handling for every decode this library starts itself: exports, smart
+    /// previews, generated thumbnails and comparisons. Set from `--highlight`.
+    pub fn highlight_mode(&self) -> HighlightMode {
+        self.highlight
+    }
+
+    /// Change [`Library::highlight_mode`]. It lasts as long as this handle and is not
+    /// stored; thumbnails and smart previews already made keep the mode they were made with.
+    pub fn set_highlight_mode(&mut self, mode: HighlightMode) {
+        self.highlight = mode;
+    }
+
+    /// Decode options for final output, with this library's highlight mode.
+    pub(crate) fn full_quality_decode(&self) -> DecodeOptions {
+        DecodeOptions { highlight: self.highlight, ..DecodeOptions::full_quality() }
     }
 
     /// Session context when this library is a Session; `None` for a free catalog.
@@ -1198,6 +1231,8 @@ impl Library {
             }
         }
         if options.verify_decode {
+            // Asks only whether the file can be read, so it keeps the default highlight mode:
+            // a sensor layout the chosen mode rejects does not make the file damaged.
             if let Err(e) = latent_render::decode_to_working_space(
                 path,
                 &latent_render::DecodeOptions::preview(),
@@ -1327,7 +1362,7 @@ impl Library {
         let prefs = prefs::Preferences::load(self)?;
         let working = latent_render::decode_to_working_space(
             path,
-            &latent_render::DecodeOptions::preview(),
+            &DecodeOptions { highlight: self.highlight, ..DecodeOptions::preview() },
         )?;
         let options = latent_render::RenderOptions {
             exposure_mode: ExposureMode::Auto,

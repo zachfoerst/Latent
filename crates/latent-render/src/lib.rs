@@ -35,6 +35,7 @@ pub mod benchmark;
 pub mod compare;
 pub mod export;
 pub mod gpu;
+pub mod highlight_spike;
 pub mod preset_io;
 pub mod profile_io;
 pub mod recipe;
@@ -294,6 +295,10 @@ pub struct RenderOptions {
     pub edits: EditParams,
     /// Rendering backend: CPU or GPU.
     pub mode: RenderMode,
+    /// Route negative Highlights through the soft roll-off in the tone stage
+    /// ([`latent_edit::EditKernel::with_soft_highlights`]). Experimental, off by default,
+    /// and rendered on the CPU.
+    pub soft_highlights: bool,
 }
 
 impl Default for RenderOptions {
@@ -306,6 +311,7 @@ impl Default for RenderOptions {
             precision: DisplayPrecision::default(),
             edits: EditParams::default(),
             mode: RenderMode::default(),
+            soft_highlights: false,
         }
     }
 }
@@ -633,7 +639,7 @@ fn to_working_space(decoded: &DecodedRaw) -> ImageRgbF32 {
     let matrix: Mat3f = prophoto_to_acescg().to_f32();
     let pixels = decoded.pixel_count();
     let mut data = vec![0f32; pixels * 3];
-    let scale = 1.0 / U16_MAX;
+    let scale = decoded.report.scene_scale / U16_MAX;
 
     // Iterate in fixed 3-sample chunks: the decoder guarantees interleaved RGB, and
     // `validate_decode` has already checked the length.
@@ -722,7 +728,11 @@ pub fn render_working_with_lut(
     let mut timings = working.timings;
     let t = Instant::now();
     
-    let output = match options.mode {
+    // The GPU shader has no soft roll-off yet, so those renders run on the CPU and the
+    // report says so.
+    let soft = options.soft_highlights && params.highlights < 0.0;
+    let mode = if soft { RenderMode::Cpu } else { options.mode };
+    let output = match mode {
         RenderMode::Gpu => try_gpu_render_with_lut(
             &working.image,
             display,
@@ -743,6 +753,7 @@ pub fn render_working_with_lut(
             None,
             lut,
             0,
+            options.soft_highlights,
         )?,
     };
     
@@ -754,7 +765,7 @@ pub fn render_working_with_lut(
     timings.total = timings.sum();
 
     let report = RenderReport {
-        backend: options.mode,
+        backend: mode,
         path: path.to_path_buf(),
         metadata: working.metadata.clone(),
         decode: working.decode_report,
@@ -811,7 +822,7 @@ fn render_scene_on(
     precision: DisplayPrecision,
     gpu: Option<&latent_gpu::GpuRenderer>,
 ) -> Result<DisplayOutput> {
-    render_scene_on_with_lut(image, display, params, exposure_mode, intent, precision, gpu, None, 0)
+    render_scene_on_with_lut(image, display, params, exposure_mode, intent, precision, gpu, None, 0, false)
 }
 
 fn develop_gpu_scene(
@@ -845,6 +856,7 @@ fn render_scene_on_with_lut(
     gpu: Option<&latent_gpu::GpuRenderer>,
     lut: Option<(&latent_edit::Lut, f32)>,
     scene_id: u64,
+    soft_highlights: bool,
 ) -> Result<DisplayOutput> {
     let params = params.sanitised();
     let (exposure_stats, reference_white) =
@@ -913,7 +925,10 @@ fn render_scene_on_with_lut(
             cropped
         };
     let scene: &[f32] = spatial_buf.as_deref().unwrap_or(image.data());
-    let kernel = EditKernel::new(&params, reference_white);
+    let mut kernel = EditKernel::new(&params, reference_white);
+    if soft_highlights {
+        kernel = kernel.with_soft_highlights();
+    }
     let mut out = ImageRgb8::new(out_w, out_h);
     let tone_stats = if out_w == 0 || out_h == 0 {
         ToneStats::default()
@@ -1119,6 +1134,7 @@ mod tests {
                 output_space: 4, // linear ProPhoto
                 demosaic_quality: 3,
                 highlight_mode: 0,
+                scene_scale: 1.0,
                 half_size: false,
                 bits: 16,
                 colors: EXPECTED_CHANNELS,
@@ -1271,6 +1287,43 @@ mod tests {
             assert!(worst <= 1, "{precision:?}: worst difference {worst} levels");
             assert_eq!(composed.tone.reference_white, v1.tone.reference_white);
         }
+    }
+
+    #[test]
+    fn soft_highlights_only_act_on_negative_highlights_above_the_knee() {
+        let mut scene = ImageRgbF32::new(64, 1);
+        for (i, px) in scene.data_mut().chunks_exact_mut(3).enumerate() {
+            px.copy_from_slice(&[0.05 * (i + 1) as f32; 3]);
+        }
+        let render = |highlights: f32, soft: bool| {
+            let params = EditParams { highlights, ..Default::default() };
+            render_scene_on_with_lut(
+                &scene,
+                &DisplayProfile::srgb_fallback(),
+                &params,
+                ExposureMode::Fixed(1.0),
+                RenderIntent::RelativeColorimetric,
+                DisplayPrecision::High,
+                None,
+                None,
+                0,
+                soft,
+            )
+            .unwrap()
+            .image
+        };
+        assert_eq!(render(0.0, true).data(), render(0.0, false).data());
+        assert_eq!(render(40.0, true).data(), render(40.0, false).data());
+        let (neutral, soft) = (render(0.0, false), render(-100.0, true));
+        for (i, (n, s)) in neutral.data().chunks(3).zip(soft.data().chunks(3)).enumerate() {
+            if 0.05 * (i + 1) as f32 <= 0.5 {
+                assert_eq!(n, s, "level {i} is below the knee and must not move");
+            } else {
+                assert!(s[0] <= n[0], "level {i} got brighter");
+            }
+        }
+        assert!(soft.data()[63 * 3] < neutral.data()[63 * 3]);
+        assert!(soft.data().chunks(3).map(|p| p[0]).is_sorted(), "roll-off reversed tones");
     }
 
     #[test]

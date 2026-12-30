@@ -3,6 +3,7 @@
 //! Every command goes through the application API (`latent_app::Library`) or the sync
 //! store's API; nothing here writes SQL. Run `latent-syncd help` for usage.
 
+use latent_app::HighlightMode;
 use latent_edit::{EditParams, Field};
 use latent_sync::channel::{device_id, fingerprint, Identity};
 use latent_sync::server::{serve, Faults, ServerConfig};
@@ -16,7 +17,11 @@ use std::time::Duration;
 
 const USAGE: &str = "latent-syncd — Latent Mac sync endpoint (LAN only, paired devices only)
 
-USAGE: latent-syncd [--catalog FILE] [--assets DIR] [--state DIR] <command> [args]
+USAGE: latent-syncd [--catalog FILE] [--assets DIR] [--state DIR] [--highlight MODE] <command> [args]
+
+--highlight clip | unclip | blend | reconstruct[:3..9] | raw (default: clip) applies to
+import thumbnails, share, share-all and render-full. raw = experimental RAW-domain
+reconstruction. An existing smart preview keeps its mode until the photo is shared again.
 
 Catalog
   import <folder>                       add RAW originals in place (read-only)
@@ -67,6 +72,15 @@ fn main() -> ExitCode {
     if let Some(v) = take(&mut args, "--state") {
         paths.state = PathBuf::from(v);
     }
+    let highlight = match take(&mut args, "--highlight") {
+        Some(v) => HighlightMode::parse(&v),
+        None if args.iter().any(|a| a == "--highlight") => None,
+        None => Some(HighlightMode::default()),
+    };
+    let Some(highlight) = highlight else {
+        eprintln!("error: --highlight needs clip, unclip, blend, reconstruct, reconstruct:3..9 or raw");
+        return ExitCode::FAILURE;
+    };
     if args.is_empty() || args[0] == "help" || args[0] == "--help" {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -75,7 +89,7 @@ fn main() -> ExitCode {
         eprintln!("error: cannot create {}: {e}", paths.state.display());
         return ExitCode::FAILURE;
     }
-    match run(&paths, &mut args, take) {
+    match run(&paths, highlight, &mut args, take) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -95,8 +109,10 @@ fn identity(p: &Paths) -> Result<Identity, String> {
     Identity::from_hex(&hex).ok_or_else(|| "stored identity is malformed".to_string())
 }
 
-fn library(p: &Paths) -> Result<latent_app::Library, String> {
-    latent_app::Library::open_with_edit_store(&p.catalog, &p.assets, None, &p.store()).map_err(|e| e.to_string())
+fn library(p: &Paths, highlight: HighlightMode) -> Result<latent_app::Library, String> {
+    let mut lib = latent_app::Library::open_with_edit_store(&p.catalog, &p.assets, None, &p.store()).map_err(|e| e.to_string())?;
+    lib.set_highlight_mode(highlight);
+    Ok(lib)
 }
 
 fn asset_id(s: &ServerStore, needle: &str) -> Result<String, String> {
@@ -149,19 +165,19 @@ fn parse_change(kv: &str) -> Result<(Field, serde_json::Value), String> {
     Ok((f, val))
 }
 
-fn run(p: &Paths, args: &mut Vec<String>, take: impl Fn(&mut Vec<String>, &str) -> Option<String>) -> Result<(), String> {
+fn run(p: &Paths, highlight: HighlightMode, args: &mut Vec<String>, take: impl Fn(&mut Vec<String>, &str) -> Option<String>) -> Result<(), String> {
     let cmd = args.remove(0);
     match cmd.as_str() {
         "import" => {
             let dir = args.first().ok_or("import <folder>")?;
-            let mut lib = library(p)?;
+            let mut lib = library(p, highlight)?;
             let r = lib.import_folder(std::path::Path::new(dir), &latent_app::ImportOptions::default()).map_err(|e| e.to_string())?;
             println!("{}", r.summary());
         }
         "share" | "share-all" => {
             let long_edge = take(args, "--long-edge").map(|v| v.parse::<u32>()).transpose().map_err(|e| e.to_string())?;
             let long_edge = long_edge.unwrap_or(latent_smartpreview::DEFAULT_LONG_EDGE);
-            let mut lib = library(p)?;
+            let mut lib = library(p, highlight)?;
             let needles: Vec<String> = if cmd == "share-all" {
                 lib.photos(latent_app::SortOrder::ImportOrderAsc).map_err(|e| e.to_string())?.iter().map(|x| x.photo_id.to_hex()).collect()
             } else {
@@ -335,9 +351,9 @@ fn run(p: &Paths, args: &mut Vec<String>, take: impl Fn(&mut Vec<String>, &str) 
                 let (path, _, _) = s.preview_file(&id).map_err(|e| e.to_string())?.ok_or("asset is not shared")?;
                 latent_syncd::render_preview(&path, &params, max)?
             } else {
-                let lib = library(p)?;
+                let lib = library(p, highlight)?;
                 let photo = latent_syncd::find_photo(&lib, &id)?;
-                latent_syncd::render_full(&photo.path, &params)?
+                latent_syncd::render_full(&photo.path, &params, highlight)?
             };
             latent_syncd::write_png(std::path::Path::new(&out), &r)?;
             println!(

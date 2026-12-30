@@ -122,7 +122,23 @@ pub struct DecodeReportC {
     pub bytes: u64,
 }
 
+/// See `latent_raw_mosaic_hook` in the shim.
+pub type MosaicHook = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    image: *mut u16,
+    iwidth: u32,
+    iheight: u32,
+    filters: u32,
+    shrunk: i32,
+    saturation: *const f32,
+);
+
 extern "C" {
+    pub fn latent_raw_session_set_mosaic_hook(
+        session: *mut c_void,
+        hook: Option<MosaicHook>,
+        ctx: *mut c_void,
+    );
     pub fn latent_raw_libraw_version() -> *const c_char;
     pub fn latent_raw_libraw_version_number() -> i32;
     pub fn latent_raw_camera_count() -> i32;

@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 /* ABI version. Must match LATENT_ABI_VERSION checked by the shell at startup. */
-#define LATENT_ABI_VERSION 11
+#define LATENT_ABI_VERSION 12
 
 /* Status codes. */
 #define LATENT_OK 0
@@ -370,6 +370,9 @@ void *latent_library_open(const char *catalog_path, const char *asset_dir,
                           const uint8_t *display_icc, size_t display_icc_len);
 void *latent_library_open_session(const char *session_dir,
                                   const uint8_t *display_icc, size_t display_icc_len);
+/* Highlight mode for every decode this handle starts (renders, exports, generated
+ * thumbnails, smart previews): the CLI's --highlight names. Defaults to "clip"; not stored. */
+int32_t latent_library_set_highlight(void *handle, const char *mode);
 int32_t latent_session_create(const char *sessions_root, const char *name,
                               char *out_path, size_t out_len);
 int32_t latent_library_is_session(void *handle);

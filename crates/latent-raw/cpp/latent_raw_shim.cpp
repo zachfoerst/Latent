@@ -186,6 +186,40 @@ typedef struct LatentRawDecodeReport {
 } LatentRawDecodeReport;
 
 /* --------------------------------------------------------------------------- */
+/* Mosaic hook (highlight reconstruction spike)                                 */
+/* --------------------------------------------------------------------------- */
+
+/* Called once per decode with LibRaw's working mosaic after black subtraction and white
+ * balance but before demosaicing. `image` is iwidth * iheight * 4 samples. When `shrunk`
+ * is 0 only the site's own CFA channel is populated; when it is 1 (half-size decode) each
+ * entry holds one whole Bayer quad. `saturation` is the value at which each channel's
+ * sensor saturation lands after scaling. The callee must not throw or unwind. */
+typedef void (*latent_raw_mosaic_hook)(void *ctx, uint16_t *image, uint32_t iwidth,
+                                       uint32_t iheight, uint32_t filters, int32_t shrunk,
+                                       const float *saturation);
+
+class LatentLibRaw : public LibRaw {
+public:
+    LatentLibRaw() : LibRaw(LIBRAW_OPTIONS_NONE), hook(NULL), hook_ctx(NULL) {}
+    latent_raw_mosaic_hook hook;
+    void *hook_ctx;
+
+    /* LibRaw's documented process-step callback; ctx is the LibRaw object itself. */
+    static void on_scaled_mosaic(void *ctx) {
+        LatentLibRaw *self = static_cast<LatentLibRaw *>(static_cast<LibRaw *>(ctx));
+        libraw_data_t &d = self->imgdata;
+        if (self->hook == NULL || d.image == NULL) return;
+        float sat[4];
+        for (int c = 0; c < 4; ++c) sat[c] = d.color.pre_mul[c] * 65535.0f;
+        if (!(sat[3] > 0.0f)) sat[3] = sat[1];
+        self->hook(self->hook_ctx, &d.image[0][0], d.sizes.iwidth, d.sizes.iheight,
+                   d.idata.filters, d.sizes.iwidth != d.sizes.width ? 1 : 0, sat);
+    }
+
+    void arm() { callbacks.pre_preinterpolate_cb = hook ? &on_scaled_mosaic : NULL; }
+};
+
+/* --------------------------------------------------------------------------- */
 /* Helpers                                                                      */
 /* --------------------------------------------------------------------------- */
 
@@ -398,7 +432,7 @@ void latent_raw_options_default(LatentRawOptions *out) {
 void *latent_raw_session_new(char *err, size_t err_len) {
     LibRaw *lr = NULL;
     try {
-        lr = new LibRaw(LIBRAW_OPTIONS_NONE);
+        lr = new LatentLibRaw();
     } catch (const std::bad_alloc &) {
         set_err(err, err_len, "out of memory allocating a LibRaw session");
         return NULL;
@@ -410,6 +444,16 @@ void *latent_raw_session_new(char *err, size_t err_len) {
         return NULL;
     }
     return static_cast<void *>(lr);
+}
+
+/* Install (or, with NULL, remove) the mosaic hook used by the next decode. While one is
+ * installed the decoder runs in its unclipped scaling mode and the hook owns highlights. */
+void latent_raw_session_set_mosaic_hook(void *session, latent_raw_mosaic_hook hook, void *ctx) {
+    if (session == NULL) return;
+    LatentLibRaw *lr = static_cast<LatentLibRaw *>(static_cast<LibRaw *>(session));
+    lr->hook = hook;
+    lr->hook_ctx = ctx;
+    lr->arm();
 }
 
 void latent_raw_session_destroy(void *session) {
@@ -544,7 +588,7 @@ int32_t latent_raw_session_decode(void *session, const LatentRawOptions *opts,
         p.use_auto_wb = 0;
         p.use_camera_matrix = o.use_camera_matrix;
         p.user_qual = o.demosaic_quality;
-        p.highlight = o.highlight_mode;
+        p.highlight = static_cast<LatentLibRaw *>(lr)->hook != NULL ? 1 : o.highlight_mode;
         p.half_size = o.half_size ? 1 : 0;
         p.four_color_rgb = o.four_color_rgb ? 1 : 0;
         p.user_flip = o.user_flip;

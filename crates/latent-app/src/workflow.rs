@@ -280,6 +280,12 @@ impl Library {
         self.set_edit(photo_id, &next)
     }
 
+    /// A full-quality request with this library's highlight mode, so comparisons show what an
+    /// export would contain.
+    fn output_request(&self) -> RenderRequest {
+        RenderRequest::default().with_highlight(self.highlight_mode())
+    }
+
     /// Compare the current edited render against the unedited "before" render.
     pub fn compare_before_after(&self, photo_id: &PhotoId) -> Result<CompareView> {
         let before = self.render(
@@ -287,24 +293,24 @@ impl Library {
             &RenderRequest {
                 edits_override: Some(EditParams::default()),
                 mode: RenderMode::Cpu,
-                ..Default::default()
+                ..self.output_request()
             },
         )?;
-        let after = self.render(photo_id, &RenderRequest::default())?;
+        let after = self.render(photo_id, &self.output_request())?;
         compare_pair(&before.image, &after.image)
     }
 
     /// Compare the photo's current render against a reference PNG.
     pub fn compare_to_reference_png(&self, photo_id: &PhotoId, png: &Path) -> Result<CompareView> {
         let reference = load_png_rgb8(png)?;
-        let current = self.render(photo_id, &RenderRequest::default())?;
+        let current = self.render(photo_id, &self.output_request())?;
         compare_pair(&reference, &current.image)
     }
 
     /// Compare two catalogued photos at the current display profile.
     pub fn compare_photos(&self, left: &PhotoId, right: &PhotoId) -> Result<CompareView> {
-        let a = self.render(left, &RenderRequest::default())?;
-        let b = self.render(right, &RenderRequest::default())?;
+        let a = self.render(left, &self.output_request())?;
+        let b = self.render(right, &self.output_request())?;
         compare_pair(&a.image, &b.image)
     }
 
@@ -314,14 +320,14 @@ impl Library {
             photo_id,
             &RenderRequest {
                 mode: RenderMode::Cpu,
-                ..Default::default()
+                ..self.output_request()
             },
         )?;
         let gpu = self.render(
             photo_id,
             &RenderRequest {
                 mode: RenderMode::Gpu,
-                ..Default::default()
+                ..self.output_request()
             },
         )?;
         compare_pair(&cpu.image, &gpu.image)

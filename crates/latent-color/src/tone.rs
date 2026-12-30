@@ -70,6 +70,32 @@ pub struct DisplayTransform {
     /// Working-space luminance that should map to display white. 1.0 means "no
     /// normalisation" — sensor saturation is display white.
     pub reference_white: f32,
+    /// Strength of the extra scene-linear highlight roll-off ahead of the ACES curve,
+    /// `0..=1`. 0 (the default) leaves the transform exactly as it was. Experimental.
+    pub highlight_rolloff: f32,
+}
+
+/// Scene luminance (after the exposure gain) where [`DisplayTransform::highlight_rolloff`]
+/// starts to act: one stop below reference white, above skin and mid-tones.
+pub const ROLLOFF_KNEE: f32 = 0.5;
+
+/// Compress scene light above [`ROLLOFF_KNEE`], keeping channel ratios.
+///
+/// With `e` stops above the knee, the result is `e / (1 + a e)` stops: slope 1 at the knee
+/// (no visible join), strictly increasing, and never more than `1 / a` stops over it. At
+/// full strength `a = 0.5`, so any highlight lands within two stops of the knee.
+#[inline]
+pub fn roll_off_highlights(scene: &mut [f32; 3], amount: f32) {
+    let l = crate::acescg_luma();
+    let y = l[0] * scene[0] + l[1] * scene[1] + l[2] * scene[2];
+    if amount <= 0.0 || !y.is_finite() || y <= ROLLOFF_KNEE {
+        return;
+    }
+    let stops = (y / ROLLOFF_KNEE).log2();
+    let scale = (stops / (1.0 + 0.5 * amount * stops) - stops).exp2();
+    for c in scene.iter_mut() {
+        *c *= scale;
+    }
 }
 
 impl Default for DisplayTransform {
@@ -77,6 +103,7 @@ impl Default for DisplayTransform {
         DisplayTransform {
             exposure_stops: 0.0,
             reference_white: 1.0,
+            highlight_rolloff: 0.0,
         }
     }
 }
@@ -164,6 +191,7 @@ impl DisplayTransform {
             }
         }
 
+        roll_off_highlights(&mut scene, self.highlight_rolloff);
         let display = aces.scene_ap1_to_display_ap1(scene);
         px.copy_from_slice(&display);
         Self::clamp_display(px, stats);
@@ -200,6 +228,31 @@ mod tests {
             px.copy_from_slice(&rgb);
         }
         img
+    }
+
+    #[test]
+    fn highlight_rolloff_is_smooth_monotonic_and_keeps_ratios() {
+        for amount in [0.25, 0.6, 1.0] {
+            let at = |y: f32| {
+                let mut px = [y, y, y];
+                roll_off_highlights(&mut px, amount);
+                px[0]
+            };
+            assert_eq!(at(0.18), 0.18, "mid-grey must not move");
+            let mut last = 0.0;
+            for i in 1..4000 {
+                let y = i as f32 * 0.005;
+                let v = at(y);
+                assert!(v > last && v <= y * 1.00001, "amount {amount}: {y} -> {v} after {last}");
+                last = v;
+            }
+            let slope = (at(ROLLOFF_KNEE * 1.002) - ROLLOFF_KNEE) / (ROLLOFF_KNEE * 0.002);
+            assert!((slope - 1.0).abs() < 0.01, "slope {slope} at the knee");
+        }
+        let mut px = [4.0, 2.0, 1.0];
+        roll_off_highlights(&mut px, 1.0);
+        assert!((px[0] / px[1] - 2.0).abs() < 1e-4 && (px[1] / px[2] - 2.0).abs() < 1e-4);
+        assert!(px[0] < 4.0);
     }
 
     #[test]

@@ -151,6 +151,26 @@ LatentRenderRequest Core::defaultRequest(bool previewQuality) {
     return req;
 }
 
+namespace {
+
+QByteArray highlightMode;
+
+/// Give a freshly opened library handle the process-wide highlight mode.
+bool configure(void *handle, QString *error) {
+    if (highlightMode.isEmpty() ||
+        latent_library_set_highlight(handle, highlightMode.constData()) == LATENT_OK) {
+        return true;
+    }
+    if (error != nullptr) {
+        *error = lastError();
+    }
+    return false;
+}
+
+}  // namespace
+
+void Core::setHighlightMode(const QString &mode) { highlightMode = mode.toUtf8(); }
+
 bool Core::open(const QString &catalogPath, const QString &assetDir, const QByteArray &displayIcc,
                 Core *out, QString *error) {
     if (out == nullptr) {
@@ -171,7 +191,11 @@ bool Core::open(const QString &catalogPath, const QString &assetDir, const QByte
         }
         return false;
     }
-    *out = Core(LibraryHandle(handle));
+    LibraryHandle opened(handle);
+    if (!configure(opened.get(), error)) {
+        return false;
+    }
+    *out = Core(std::move(opened));
     return true;
 }
 
@@ -194,7 +218,11 @@ bool Core::openSession(const QString &sessionDir, const QByteArray &displayIcc, 
         }
         return false;
     }
-    *out = Core(LibraryHandle(handle));
+    LibraryHandle opened(handle);
+    if (!configure(opened.get(), error)) {
+        return false;
+    }
+    *out = Core(std::move(opened));
     return true;
 }
 
